@@ -1,0 +1,34 @@
+name: A game sounds wrong or has no music
+description: Wrong songs, missing songs, wrong names, or a crash with one game
+title: "[Console] Game"
+body:
+  - type: markdown
+    attributes:
+      value: Please never attach or link games, music or keys.
+  - type: input
+    id: game
+    attributes:
+      label: Game and region
+      placeholder: Super Metroid (Japan, USA)
+    validations:
+      required: true
+  - type: input
+    id: console
+    attributes:
+      label: Console and kind of file
+      placeholder: Super Nintendo, .sfc in a .zip
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: Which songs, and what they should sound like. Song numbers or names help.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version and phone
+      description: Settings, About
+      placeholder: 0.5, Android 15

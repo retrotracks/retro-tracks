@@ -1,0 +1,8 @@
+Musashi 68000 emulator (Karl Stenerud; MIT licence, see readme.txt), for the Saturn music player
+(music/src/main/cpp/gamemusic/saturn_music.cpp): it runs a game's own sound driver on the Saturn's sound CPU.
+
+Taken from github.com/kstenerud/Musashi (master, December 2026). Changed by Retro Tracks:
+- m68kconf.h: 68010/EC020/020/030/040 and the PMMU turned off (the Saturn has a plain 68000).
+- m68kops.c / m68kops.h: made by Musashi's own m68kmake from m68k_in.c (not kept here), unchanged.
+- m68kcpu.c / m68kcpu.h: no floating point and no memory management unit (m68kfpu.c, m68kmmu.h and softfloat/ of Musashi are
+  left out, also because of their terms): the 68000 has neither.

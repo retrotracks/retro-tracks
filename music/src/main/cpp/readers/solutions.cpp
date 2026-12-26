@@ -1,0 +1,603 @@
+#include "solutions.h"
+#include "answers.h"
+
+#include "../gamemusic/n64_music.h"
+
+#include "Lzma2Dec.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+#ifdef _WIN32
+#include <fstream>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace gamemusic {
+
+// solutions_data.cpp, written by tools/soundtracks/solutions.py
+extern const char kSolutionData[];       // LZMA2
+extern const size_t kSolutionData_, kSolutionText_;  // packed, unpacked
+extern const int kDatabase[5];                       // its version, games, games with music, songs, names
+
+namespace {
+
+std::atomic<bool> gUse{true};
+
+std::vector<std::string> split(const std::string& text, char at) {
+  std::vector<std::string> parts;
+  size_t from = 0;
+  for (size_t to; (to = text.find(at, from)) != std::string::npos; from = to + 1) parts.push_back(text.substr(from, to - from));
+  parts.push_back(text.substr(from));
+  return parts;
+}
+
+int readerOf(const std::string& note) { return note.size() > 1 && note[0] == 'r' ? std::atoi(note.c_str() + 1) : 0; }
+
+bool number(const std::string& text, int64_t most, int base = 10) {
+  if (text.empty() || text.size() > 15) return false;
+  for (char c : text) if (base == 16 ? !std::isxdigit(static_cast<unsigned char>(c)) : !std::isdigit(static_cast<unsigned char>(c))) return false;
+  return std::strtoll(text.c_str(), nullptr, base) <= most;
+}
+
+// Is this a line this reader can follow? Lines come from other people too: every place is looked at before it is used,
+// and what is not of the known ways is refused as a whole.
+bool sound(const std::vector<std::string>& parts) {
+  if (parts.size() < 8 || parts.size() > 20 || parts[0].size() != 16 || !number(parts[0].substr(0, 8), INT64_MAX, 16) || !number(parts[0].substr(8), INT64_MAX, 16)) return false;
+  if (parts[1].empty() || parts[1].size() > 12 || parts[2].size() > 24 || parts[3].size() > 250 || !number(parts[4], 5000) || !number(parts[5], 5000)) return false;
+  if (parts[4] == "0" || parts[6].empty()) return false;
+  for (const std::string& way : split(parts[6], '|')) {
+    const size_t space = way.find(' ');
+    const std::string kind = way.substr(0, space);
+    if (way == "scores" || way == "saturn") continue;
+    if (kind == "n64" && way.size() < 4000 && way.find('/') != std::string::npos) continue;  // (told for people: the cartridge is read whole)
+    if (space == std::string::npos || way.size() < space + 3) return false;
+    const auto in = split(way.substr(space + 1), ':');
+    if (in[0].empty() || in[0].size() > 600) return false;
+    if (kind == "engine" || kind == "files") {
+      if (in.size() != 1) return false;
+    } else if (kind == "carved") {
+      if (in.size() != 2) return false;
+      for (const std::string& place : split(in[1], ',')) {
+        const size_t dash = place.find('-'), dot = place.find('.');
+        if (dash == std::string::npos || dot == std::string::npos || dot < dash || place.size() - dot > 12 || place.find('/') != std::string::npos) return false;
+        if (!number(place.substr(0, dash), int64_t(1) << 40) || !number(place.substr(dash + 1, dot - dash - 1), int64_t(1) << 40)) return false;
+      }
+    } else if (kind == "notes") {
+      if (in.size() != 2) return false;
+      for (const std::string& place : split(in[1], ',')) {
+        if (place.empty() || place.size() > 400 || std::string("qsnvkhtbcdewm").find(place[0]) == std::string::npos || place.find_first_not_of("0123456789abcdefhkmnqstvw~-#") != std::string::npos) return false;
+      }
+    } else if (kind == "chip") {
+      // What calls the song, then the songs: "m12..50781.1596" (kind and number . after . how long . where it goes round).
+      if (in.size() != 3 || in[1].size() > 200 || in[2].size() > 12000 || (split(in[1], '.').size() != 11 && !(in[0] == "rom.md" && in[1] == "xgm") && !(in[0] == "rom.sfc" && (split(in[1], '.').size() == 5 || split(in[1], '.').size() == 7 || split(in[1], '.').size() == 10)) && !((in[0] == "rom.sfc" || in[0] == "rom.gba") && split(in[1], '.').size() == 8)) || (in[1] != "xgm" && in[1].find_first_not_of("0123456789abcdef.") != std::string::npos)) return false;
+      for (const std::string& song : split(in[2], ',')) {
+        if (song.size() < 4 || song.size() > 60 || (song[0] != 'm' && song[0] != 's') || song.find_first_not_of("0123456789.-", 1) != std::string::npos || split(song, '.').size() < 3) return false;
+      }
+    } else if (kind == "raw") {
+      if (in.size() != 3) return false;
+      char codec = 0;
+      int rate = 0, channels = 0, block = 0;
+      long long period = 0, skip = 0;
+      const int said = std::sscanf(in[1].c_str(), "%c%dx%di%dk%lld+%lld", &codec, &rate, &channels, &block, &period, &skip);
+      if (said < 4 || rate < 1000 || rate > 192000 || channels < 1 || channels > 8 || block < 0 || block > (4 << 20) || period < 0 || period > (8 << 20) || skip < 0 || skip > (8 << 20)) return false;
+      for (const std::string& place : split(in[2], ',')) {
+        const size_t plus = place.find('+'), mark = place.find('#');
+        if (plus == std::string::npos || !number(place.substr(0, plus), int64_t(1) << 40, 16) || !number(place.substr(plus + 1, mark == std::string::npos ? mark : mark - plus - 1), int64_t(1) << 40, 16)) return false;
+        if (mark != std::string::npos && !number(place.substr(mark + 1), 1000000)) return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Lines by print, and by family; a line is only taken apart when its game turns up.
+struct Book {
+  std::unordered_map<std::string, std::string> lines, families;  // families: the print of the release that gave most
+  std::unordered_map<std::string, int> given;                    // the songs of that release
+  std::unordered_map<std::string, std::vector<std::string>> moves;  // by print: songs moved by hand
+  std::unordered_map<std::string, std::string> names;               // by print: real names of songs (knownNames())
+  std::set<std::string> loose;                                      // game codes that only homebrew has
+  std::set<std::string> altered;                                    // prints of hacks and pirate copies
+  bool putMove(const std::string& line) {
+    const auto parts = split(line, '\t');
+    if (line.size() > 2000 || parts.size() < 9 || parts[1].size() != 16 || (parts[4] != "m" && parts[4] != "s" && parts[4] != "j" && parts[4] != "x")) return false;
+    auto& mine = moves[parts[1]];
+    if (std::find(mine.begin(), mine.end(), line) != mine.end()) return false;
+    mine.push_back(line);
+    return true;
+  }
+  bool put(const std::string& line, bool check, std::string* kept = nullptr) {
+    const auto parts = split(line, '\t');
+    if (check ? !sound(parts) : parts.size() < 8) return false;
+    const int music = std::atoi(parts[4].c_str()), reader = readerOf(parts[7]);
+    // "Nothing" or "little" said by a reader that knew less is no answer.
+    if (music < kLittle && reader < readerFor(parts[1])) return false;
+    if (const auto was = lines.find(parts[0]); was != lines.end()) {
+      const auto old = split(was->second, '\t');
+      const int had = std::atoi(old[4].c_str());
+      if (had >= music) return false;
+    }
+    lines[parts[0]] = line;
+    if (parts.size() > 12 && !parts[12].empty()) {
+      if (music > given[parts[12]]) given[parts[12]] = music, families[parts[12]] = parts[0];
+    }
+    if (kept) *kept = line;
+    return true;
+  }
+  void putAll(const std::string& text, bool check, std::vector<std::string>* taken, int* count) {
+    for (size_t from = 0; from < text.size();) {
+      size_t to = text.find('\n', from);
+      if (to == std::string::npos) to = text.size();
+      std::string line = text.substr(from, to - from), kept;
+      from = to + 1;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty() || line[0] == '#' || line.size() > (4 << 20)) continue;
+      if (line.rfind("@name\t", 0) == 0) {
+        // (Only from this build: print, seconds, the reader's name, the real one.)
+        if (!check && line.size() > 24) names[line.substr(6, 16)] += line.substr(23) + "\n";
+        continue;
+      }
+      if (line.rfind("@hack\t", 0) == 0) {
+        if (!check && line.size() == 22) altered.insert(line.substr(6));
+        continue;
+      }
+      if (line.rfind("@loose\t", 0) == 0) {
+        if (!check) loose.insert(line.substr(7));
+        continue;
+      }
+      if (line.rfind("@move\t", 0) == 0) {
+        if (!putMove(line)) continue;
+        kept = std::move(line);
+      } else if (!put(line, check, &kept)) {
+        continue;
+      }
+      if (count) ++*count;
+      if (taken) taken->push_back(std::move(kept));
+    }
+  }
+};
+
+bool readBook(Book& book, const void* packed, size_t size, size_t plain) {
+  if (!plain || plain > (size_t(512) << 20)) return false;
+  std::string text(plain, '\0');
+  static const ISzAlloc memory{[](ISzAllocPtr, size_t n) { return std::malloc(n); }, [](ISzAllocPtr, void* p) { std::free(p); }};
+  SizeT got = plain, in = size;
+  ELzmaStatus status;
+  if (Lzma2Decode(reinterpret_cast<Byte*>(text.data()), &got, static_cast<const Byte*>(packed), &in, 40, LZMA_FINISH_ANY, &status, &memory) != SZ_OK || got != plain) return false;
+  book.putAll(text, false, nullptr, nullptr);
+  return true;
+}
+
+// (Read when it is first asked for. When a newer database takes its place it stays in memory: someone may be reading it.)
+std::mutex gBookLock;
+std::atomic<const Book*> gBook{nullptr};
+struct FileBase { const uint8_t* packed = nullptr; size_t size = 0, plain = 0; DatabaseInfo info; } gFile;
+const Book& built() {
+  if (const Book* book = gBook.load()) return *book;
+  std::lock_guard lock(gBookLock);
+  if (const Book* book = gBook.load()) return *book;
+  auto* book = new Book;
+  if (!gFile.packed || !readBook(*book, gFile.packed, gFile.size, gFile.plain)) *book = {}, readBook(*book, kSolutionData, kSolutionData_, kSolutionText_);
+  gBook.store(book);
+  return *book;
+}
+
+// The whole file, for good: as pages of the file where the system can do that.
+const uint8_t* wholeFile(const std::string& path, size_t& size) {
+#ifdef _WIN32
+  std::ifstream in(path, std::ios::binary);
+  auto* all = new std::string((std::istreambuf_iterator<char>(in)), {});
+  size = all->size();
+  return reinterpret_cast<const uint8_t*>(all->data());
+#else
+  const int file = ::open(path.c_str(), O_RDONLY);
+  if (file < 0) return nullptr;
+  struct stat about {};
+  void* at = ::fstat(file, &about) || about.st_size <= 0 ? MAP_FAILED : ::mmap(nullptr, size_t(about.st_size), PROT_READ, MAP_PRIVATE, file, 0);
+  ::close(file);
+  size = size_t(about.st_size);
+  return at == MAP_FAILED ? nullptr : static_cast<const uint8_t*>(at);
+#endif
+}
+
+std::mutex gAddedLock;
+Book& added() {
+  static Book book;
+  return book;
+}
+
+// Names can hold any sign: the ones that divide a line are written as %XX.
+std::string safe(const std::string& text) {
+  std::string out;
+  for (unsigned char c : text) {
+    if (c < 32 || c == '%' || c == '|' || c == ':' || c == 127) {
+      char hex[8];
+      std::snprintf(hex, sizeof hex, "%%%02X", c);
+      out += hex;
+    } else {
+      out += char(c);
+    }
+  }
+  return out;
+}
+std::string plain(const std::string& text) {
+  std::string out;
+  for (size_t i = 0; i < text.size(); ++i) {
+    unsigned code = 0;
+    if (text[i] == '%' && i + 2 < text.size() && std::sscanf(text.c_str() + i + 1, "%2X", &code) == 1) out += char(code), i += 2;
+    else out += text[i];
+  }
+  return out;
+}
+
+std::string patternOf(const std::string& path) {
+  const size_t slash = path.find_last_of('/'), from = slash == std::string::npos ? 0 : slash + 1, dot = path.rfind('.');
+  // (WayForward: hundreds of volumes with a song in some of them.)
+  if (from > 5 && lowerCase(path.substr(from - 5, 5)) == ".vol/") return "*.vol/*" + (dot == std::string::npos || dot < from ? "" : lowerCase(path.substr(dot)));
+  return path.substr(0, from) + (dot == std::string::npos || dot < from ? path.substr(from) : "*" + lowerCase(path.substr(dot)));
+}
+
+std::string titled(std::string name) {
+  name = name.substr(name.find_last_of('/') + 1);
+  const size_t dot = name.rfind('.');
+  if (dot != std::string::npos && dot > 0) name.resize(dot);
+  std::replace(name.begin(), name.end(), '_', ' ');
+  return name;
+}
+
+} // namespace
+
+static std::atomic<bool> gDeeply{false};
+void searchDeeply(bool on) { gDeeply = on; }
+bool searchingDeeply() { return gDeeply; }
+void useSolutions(bool on) { gUse = on; }
+
+bool usingSolutions() { return gUse; }
+
+DatabaseInfo databaseInfo() {
+  std::lock_guard lock(gBookLock);
+  return gFile.packed ? gFile.info : DatabaseInfo{kDatabase[0], kDatabase[1], kDatabase[2], kDatabase[3], kDatabase[4]};
+}
+
+// "GMDB", then numbers of 4 bytes: 2 (the kind of file), the ways it needs, its version, games, games with music, songs, names, how long the
+// games' lines are (packed, unpacked), how long the finished lists are, and one that is 0; then those two (see answers.cpp).
+bool useDatabase(const std::string& path) {
+  size_t size = 0;
+  const uint8_t* at = wholeFile(path, size);
+  auto word = [&](int i) { const uint8_t* p = at + 4 + size_t(i) * 4; return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
+  if (!at || size < 48 || std::memcmp(at, "GMDB", 4) || word(0) != 2 || word(1) > uint32_t(kWays)) return false;
+  FileBase file;
+  file.info = {int(word(2)), int(word(3)), int(word(4)), int(word(5)), int(word(6))};
+  file.packed = at + 48, file.size = word(7), file.plain = word(8);
+  const size_t lists = word(9);
+  if (uint64_t(48) + file.size + lists != size || file.info.version <= databaseInfo().version) return false;
+  if (!useAnswerLists(at + 48 + file.size, lists)) return false;
+  std::lock_guard lock(gBookLock);
+  gFile = file;
+  gBook.store(nullptr);
+  return true;
+}
+
+int addSolutions(const std::string& text, std::vector<std::string>* taken) {
+  std::lock_guard lock(gAddedLock);
+  int count = 0;
+  std::vector<std::string> all;
+  const Book& base = built();
+  added().putAll(text, true, &all, nullptr);
+  for (std::string& line : all) {
+    if (line[0] == '@') {
+      const auto was = base.moves.find(line.substr(6, 16));
+      if (was != base.moves.end() && std::find(was->second.begin(), was->second.end(), line) != was->second.end()) continue;
+      ++count;
+      if (taken) taken->push_back(std::move(line));
+      continue;
+    }
+    // (What this build knows just as well is not news.)
+    const auto was = base.lines.find(line.substr(0, 16));
+    if (was != base.lines.end() && std::atoi(split(was->second, '\t')[4].c_str()) >= std::atoi(split(line, '\t')[4].c_str())) {
+      added().lines.erase(line.substr(0, 16));
+      continue;
+    }
+    ++count;
+    if (taken) taken->push_back(std::move(line));
+  }
+  return count;
+}
+
+void forgetSolutions() {
+  std::lock_guard lock(gAddedLock);
+  added() = {};
+}
+
+void countSolutions(int& in, int& more) {
+  in = int(built().lines.size());
+  std::lock_guard lock(gAddedLock);
+  more = int(added().lines.size());
+}
+
+const Solution* solutionFor(Container& container) {
+  if (!gUse) return nullptr;
+  {
+    std::lock_guard lock(container.noteLock);
+    if (const auto& kept = container.notes["solution"]) {
+      const auto* solution = static_cast<const Solution*>(kept.get());
+      return solution->print.empty() ? nullptr : solution;
+    }
+  }
+  auto solution = std::make_shared<Solution>();
+  const std::string print = gamePrint(container);
+  std::string line;
+  auto look = [&](const Book& book, const std::string& key) {
+    const auto found = book.lines.find(key);
+    if (found != book.lines.end()) line = found->second;
+    return !line.empty();
+  };
+  {
+    std::lock_guard lock(gAddedLock);
+    if (!look(added(), print)) look(built(), print);
+  }
+  if (line.empty()) {
+    // The same game from another region, or another version of it.
+    const GameIdentity id = gameIdentity(container);
+    if (!id.family.empty()) {
+      std::lock_guard lock(gAddedLock);
+      for (const Book* book : {static_cast<const Book*>(&added()), &built()}) {
+        const auto found = book->families.find(id.family);
+        if (found != book->families.end() && look(*book, found->second)) break;
+      }
+    }
+    if (!line.empty()) {
+      solution->kin = true;
+      // Places inside a file are this release's own; names hold for all of them.
+      for (const std::string& way : split(split(line, '\t')[6], '|'))
+        if (way != "scores" && way != "saturn" && way.rfind("engine ", 0) != 0 && way.rfind("files ", 0) != 0 && way.rfind("n64 ", 0) != 0) line.clear();
+    }
+  }
+  if (const auto parts = split(line, '\t'); parts.size() >= 7) {
+    solution->print = parts[0], solution->console = parts[1], solution->serial = parts[2], solution->title = parts[3];
+    solution->music = std::atoi(parts[4].c_str()), solution->sounds = std::atoi(parts[5].c_str());
+    if (!parts[6].empty()) solution->where = split(parts[6], '|');
+    if (parts.size() > 7) solution->note = parts[7];
+  }
+  std::lock_guard lock(container.noteLock);
+  container.notes["solution"] = solution;
+  return solution->print.empty() ? nullptr : solution.get();
+}
+
+bool hasMusicThere(Container& container) {
+  if (!gUse) return false;
+  const Book& book = built();
+  const auto own = book.lines.find(gamePrint(container));
+  return own != book.lines.end() && std::atoi(split(own->second, '\t')[4].c_str()) > 0;
+}
+
+std::vector<Moved> movedIn(Container& container) {
+  std::vector<Moved> out;
+  if (!gUse) return out;
+  std::vector<std::string> prints = {gamePrint(container)};
+  if (const Solution* s = solutionFor(container); s && s->print != prints[0]) prints.push_back(s->print);
+  for (const std::string& print : prints) if (out = movedOf(print); !out.empty()) break;
+  return out;
+}
+
+std::vector<Moved> movedOf(const std::string& print) {
+  std::vector<Moved> out;
+  std::lock_guard lock(gAddedLock);
+  for (const Book* book : {&built(), static_cast<const Book*>(&added())}) {
+    const auto found = book->moves.find(print);
+    if (found == book->moves.end()) continue;
+    for (const std::string& line : found->second) {
+      const auto p = split(line, '\t');
+      out.push_back(Moved{p[4] != "s", std::atof(p[5].c_str()), p[6], p[7], std::atoi(p[8].c_str()), p[4] == "j", p[4] == "x"});
+    }
+  }
+  return out;
+}
+
+std::string knownNames(const std::string& print) {
+  const Book& book = built();
+  const auto found = book.names.find(print);
+  return found == book.names.end() ? std::string() : found->second;
+}
+
+std::string releaseLine(Container& container) {
+  const GameIdentity id = gameIdentity(container);
+  const Book& book = built();
+  int known = 0;
+  std::string title;
+  if (const auto own = book.lines.find(id.print); own != book.lines.end()) known = 1, title = split(own->second, '\t')[3];
+  if (book.altered.count(id.print)) known = 2;
+  bool family = false;
+  if (const auto kin = book.families.find(id.family); !id.family.empty() && kin != book.families.end()) {
+    family = !book.loose.count(id.family);
+    if (title.empty()) if (const auto line = book.lines.find(kin->second); line != book.lines.end()) title = split(line->second, '\t')[3];
+  }
+  return id.print + "\t" + id.family + "\t" + id.region + "\t" + id.version + "\t" + std::to_string(known) + "\t" + (family ? "1" : "0") + "\t" + title;
+}
+
+bool solutionWants(const Solution& solution, const std::string& path) {
+  if (hasSuffix(path, ".n64")) for (const std::string& way : solution.where) if (way.rfind("n64 ", 0) == 0) return true;
+  const std::string pattern = "files " + safe(patternOf(path));
+  return std::find(solution.where.begin(), solution.where.end(), pattern) != solution.where.end();
+}
+
+std::vector<std::string> solutionFiles(const std::string& way) {
+  std::vector<std::string> names;
+  const auto parts = split(way.substr(7), ':');
+  if (parts.size() == 2) for (const std::string& place : split(parts[1], ',')) names.push_back(plain(parts[0]) + "/@" + place);
+  return names;
+}
+
+bool followSolution(Container& container, const Solution& solution, std::vector<Track>& tracks) {
+  for (const std::string& way : solution.where) {
+    if (way.rfind("engine ", 0) == 0) {
+      if (!ps2Named(container, tracks)) return false;
+    } else if (way == "scores") {
+      ps2Scores(container, tracks);
+    } else if (way == "saturn") {
+      addSaturn(container, tracks);
+    } else if (way.rfind("chip ", 0) == 0) {
+      if (!followChips(container, way, tracks)) return false;
+    } else if (way.rfind("notes ", 0) == 0) {
+      const auto parts = split(way.substr(6), ':');
+      if (parts.size() != 2) return false;
+      for (const std::string& place : split(parts[1], ',')) {
+        if (scanStopped()) return true;
+        const size_t mark = place.find('#');
+        const std::string path = plain(parts[0]) + "/@score~notes~" + place.substr(0, mark) + ".ps2score";
+        const auto score = openScore(container, path);
+        if (!score) return false;
+        const std::string number = mark == std::string::npos ? std::to_string(tracks.size() + 1) : place.substr(mark + 1);
+        scoreTrack(path, score, psxNotes(path) ? psxTitle(container, place, number) : "Music " + number, tracks);
+      }
+    } else if (way.rfind("heads ", 0) == 0) {
+      const auto parts = split(way.substr(6), ':');
+      std::vector<int64_t> at;
+      if (parts.size() == 2) for (const std::string& place : split(parts[1], ',')) at.push_back(std::strtoll(place.c_str(), nullptr, 16));
+      if (at.empty() || !koeiAt(container, plain(parts[0]), at, tracks)) return false;
+    } else if (way.rfind("raw ", 0) == 0) {
+      const auto parts = split(way.substr(4), ':');
+      if (parts.size() != 3) return false;
+      const std::string file = plain(parts[0]);
+      const Entry* entry = container.find(file);
+      RawSound shape;
+      long long period = 0, skip = 0;
+      const int said = std::sscanf(parts[1].c_str(), "%c%dx%di%dk%lld+%lld", &shape.codec, &shape.rate, &shape.channels, &shape.block, &period, &skip);
+      if (!entry || said < 4 || shape.channels < 1 || shape.channels > 8 || shape.rate < 1000 || shape.block < 0) return false;
+      if (said == 6) shape.period = period, shape.skip = skip;
+      for (const std::string& place : split(parts[2], ',')) {
+        unsigned long long at = 0, size = 0;
+        int number = 0;
+        if (std::sscanf(place.c_str(), "%llx+%llx#%d", &at, &size, &number) < 2 || !size || at > uint64_t(entry->size) || size > uint64_t(entry->size) - at) return false;
+        RawSound sound = shape;
+        sound.offset = int64_t(at), sound.size = int64_t(size), sound.guessed = true;
+        tracks.push_back(rawTrack(file, sound, (file == kWholeDisc ? std::string("Disc") : titled(file)) + (number ? " " + std::to_string(number) : "")));
+      }
+    }
+  }
+  return true;
+}
+
+std::string solutionFormats(const std::vector<Track>& tracks) {
+  std::map<std::string, int> count;
+  for (const Track& t : tracks) {
+    if (!t.music || t.jingle) continue;
+    std::string codec = t.codec;
+    for (char& c : codec) if (c == '\t' || c == ';' || static_cast<unsigned char>(c) < 32) c = ' ';
+    ++count[codec + ", " + std::to_string(t.sampleRate) + " Hz, " + std::to_string(t.channels) + " ch"];
+  }
+  std::vector<std::pair<std::string, int>> all(count.begin(), count.end());
+  std::stable_sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+  std::string out;
+  for (size_t i = 0; i < all.size() && i < 6; ++i) out += (i ? "; " : "") + all[i].first + ": " + std::to_string(all[i].second);
+  return out;
+}
+
+std::string solutionLine(Container& container, const std::vector<Track>& tracks, const std::string& engine) {
+  const GameIdentity id = gameIdentity(container);
+  std::string where;
+  int music = 0;
+  bool scores = false, saturn = false;
+  std::vector<std::string> order;             // ways, as they turn up
+  std::map<std::string, std::string> places;  // of "raw", "heads" and "carved"
+  std::map<std::string, int> lists;           // does this file say itself where its songs are?
+  auto way = [&](const std::string& text) { if (std::find(order.begin(), order.end(), text) == order.end()) order.push_back(text); };
+  if (!engine.empty()) way("engine " + engine);
+  for (const Track& t : tracks) {
+    music += t.music && !t.jingle;  // (the short tunes are not counted: the numbers stay what they were)
+    if (!engine.empty()) continue;
+    std::string path = t.file;
+    if (hasSuffix(path, ".eapieces")) path.resize(madeUp(path));
+    const size_t mark = madeUp(path);
+    if (mark == std::string::npos && hasSuffix(path, ".n64")) {
+      if (!order.empty()) continue;
+      const Entry* entry = container.find(path);
+      auto source = entry ? container.open(*entry) : nullptr;
+      const auto rom = source ? n64Rom(*source) : nullptr;
+      way(rom ? "n64 " + n64Found(*rom) : "files " + safe(patternOf(path)));
+      continue;
+    }
+    if (mark == std::string::npos) {
+      way("files " + safe(patternOf(path)));
+      continue;
+    }
+    const std::string file = path.substr(0, mark), rest = path.substr(mark + 2);
+    char text[80];
+    RawSound sound;
+    if (std::string song, key = chipWay(path, song); !key.empty()) {
+      way(key);
+      std::string& list = places[key];
+      list += (list.empty() ? "" : ",") + song;
+    } else if (hasSuffix(rest, ".ps2score") && rest.rfind("score~notes~", 0) == 0) {
+      const std::string key = "notes " + safe(file) + ":";
+      way(key);
+      std::string& list = places[key];
+      list += (list.empty() ? "" : ",") + rest.substr(12, rest.size() - 12 - 9) + "#" + ((rest[12] == 'v' || rest[12] == 'h' || rest[12] == 't' || rest[12] == 'c' || rest[12] == 'd' || rest[12] == 'e' || rest[12] == 'w') && (t.title.rfind(' ') == std::string::npos || !std::isdigit(static_cast<unsigned char>(t.title.back()))) ? "0" : t.title.substr(t.title.rfind(' ') + 1));
+    } else if (hasSuffix(rest, ".ps2score")) {
+      if (!scores) scores = true, way("scores");
+    } else if (rest.rfind("film~", 0) == 0) {
+      way("files " + safe(patternOf(file)));  // (its films are looked at again when it has few songs: filmSongs)
+    } else if (hasSuffix(rest, ".satseq")) {
+      if (!saturn) saturn = true, way("saturn");
+    } else if (hasSuffix(rest, ".genh") && rawFrom(rest, sound) && sound.codec == 'd') {
+      // (GameCube sound from a game's own kind of file: that file is read again, which gives every song back whole.)
+      way("files " + safe(patternOf(file)));
+    } else if (hasSuffix(rest, ".genh") && rawFrom(rest, sound) && sound.codec == 'p' && sound.count > 0 && !sound.guessed) {
+      // Koei's songs with a head each: the file is read again if it says itself where they are, else where the heads lie is kept.
+      auto& listed = lists.try_emplace(file, -1).first->second;
+      std::vector<Track> none;
+      if (listed < 0) listed = container.find(file) && koeiStreams(container, *container.find(file), none);
+      if (listed) {
+        way("files " + safe(patternOf(file)));
+        continue;
+      }
+      std::snprintf(text, sizeof text, "%llx", static_cast<unsigned long long>(sound.offset - 0x800));
+      way("heads " + safe(file) + ":");
+      std::string& list = places["heads " + safe(file) + ":"];
+      list += (list.empty() ? "" : ",") + std::string(text);
+    } else if (hasSuffix(rest, ".genh") && rawFrom(rest, sound)) {
+      std::snprintf(text, sizeof text, ":%c%dx%di%d", sound.codec, sound.rate, sound.channels, sound.block);
+      std::string key = "raw " + safe(file) + text;
+      if (sound.period) key += "k" + std::to_string(sound.period) + "+" + std::to_string(sound.skip);
+      key += ":";
+      const size_t space = t.title.rfind(' ');
+      const int number = space == std::string::npos || titled(file) == t.title ? 0 : std::atoi(t.title.c_str() + space + 1);
+      std::snprintf(text, sizeof text, number ? "%llx+%llx#%d" : "%llx+%llx", static_cast<unsigned long long>(sound.offset), static_cast<unsigned long long>(sound.size), number);
+      way(key);
+      std::string& list = places[key];
+      list += (list.empty() ? "" : ",") + std::string(text);
+    } else if (hasSuffix(file, ".bytes") && rest.rfind("000000000000-", 0) == 0) {
+      // (A Unity file read whole under the name it had, Melody of Memory's .sab.bytes: the file itself, named as the
+      // game names it.)
+      const Entry* own = container.find(file);
+      way("files " + safe(patternOf(own ? own->path : file)));
+    } else {
+      const std::string key = "carved " + safe(file) + ":";
+      const std::string place = rest.substr(0, rest.find('/'));
+      way(key);
+      std::string& list = places[key];
+      if (("," + list + ",").find("," + place + ",") == std::string::npos) list += (list.empty() ? "" : ",") + place;
+    }
+  }
+  for (const std::string& one : order) {
+    const auto list = places.find(one);
+    where += (where.empty() ? "" : "|") + one + (list == places.end() ? "" : list->second);
+  }
+  // (Title, languages and disc are for whoever keeps the line: they only stand in the name of the file.)
+  return id.print + "\t" + id.console + "\t" + id.serial + "\t\t" + std::to_string(music) + "\t" + std::to_string(int(tracks.size()) - music) + "\t" + where + "\tr" + std::to_string(readerFor(id.console)) + "\t" +
+         id.region + "\t\t" + id.version + "\t\t" + id.family + "\t" + id.ids + "\t\t" + solutionFormats(tracks);
+}
+
+} // namespace gamemusic

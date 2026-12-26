@@ -1,0 +1,10 @@
+The Saturn's sound chip (Yamaha SCSP, YMF292) for the Saturn music player (music/src/main/cpp/gamemusic/saturn_music.cpp).
+
+scsp.c, scspdsp.c, scspdsp.h, scsplfo.c: from libvgm (github.com/ValleyBell/libvgm, emu/cores), MAME's SCSP by ElSemi,
+R. Belmont and kingshriek, BSD-3-Clause. libvgm plays SCSP register logs, so it left out what a sound CPU needs. Put
+back by Retro Tracks, after MAME's own scsp.cpp:
+- the three timers, their interrupts (SCIEB / SCIPD / SCIRE / SCILV) and the level they raise on the 68000;
+- sound memory DMA, the master volume, sound memory kept in the 68000's (big-endian) byte order;
+- sample reads kept inside the 512 KB of sound memory; the DSP's ring buffer kept inside it too;
+- the libvgm device glue taken out; a small C interface in saturn_scsp.h; the DSP functions renamed satSCSPDSP_*
+  so they don't clash with libvgm's own copy in the same program.

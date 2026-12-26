@@ -1,0 +1,1347 @@
+{
+ "systems": [
+  {
+   "id": "nes",
+   "name": "Nintendo Entertainment System",
+   "group": "Nintendo",
+   "extensions": [
+    "nes",
+    "unf",
+    "unif"
+   ],
+   "folders": [
+    "nes",
+    "famicom"
+   ],
+   "databases": [
+    "Nintendo - Nintendo Entertainment System"
+   ]
+  },
+  {
+   "id": "fds",
+   "name": "Famicom Disk System",
+   "group": "Nintendo",
+   "extensions": [
+    "fds"
+   ],
+   "folders": [
+    "fds"
+   ],
+   "databases": [
+    "Nintendo - Family Computer Disk System"
+   ]
+  },
+  {
+   "id": "snes",
+   "name": "Super Nintendo",
+   "group": "Nintendo",
+   "extensions": [
+    "sfc",
+    "smc",
+    "fig",
+    "swc",
+    "bs",
+    "st"
+   ],
+   "folders": [
+    "snes",
+    "sfc",
+    "snesna",
+    "satellaview",
+    "sufami"
+   ],
+   "databases": [
+    "Nintendo - Super Nintendo Entertainment System",
+    "Nintendo - Satellaview",
+    "Nintendo - Sufami Turbo"
+   ]
+  },
+  {
+   "id": "gb",
+   "name": "Game Boy",
+   "group": "Nintendo",
+   "extensions": [
+    "gb",
+    "dmg",
+    "sgb"
+   ],
+   "folders": [
+    "gb"
+   ],
+   "databases": [
+    "Nintendo - Game Boy"
+   ]
+  },
+  {
+   "id": "gbc",
+   "name": "Game Boy Color",
+   "group": "Nintendo",
+   "extensions": [
+    "gbc",
+    "cgb"
+   ],
+   "folders": [
+    "gbc"
+   ],
+   "databases": [
+    "Nintendo - Game Boy Color"
+   ]
+  },
+  {
+   "id": "gba",
+   "name": "Game Boy Advance",
+   "group": "Nintendo",
+   "extensions": [
+    "gba"
+   ],
+   "folders": [
+    "gba"
+   ],
+   "databases": [
+    "Nintendo - Game Boy Advance"
+   ]
+  },
+  {
+   "id": "vb",
+   "name": "Virtual Boy",
+   "group": "Nintendo",
+   "extensions": [
+    "vb",
+    "vboy"
+   ],
+   "folders": [
+    "virtualboy"
+   ],
+   "databases": [
+    "Nintendo - Virtual Boy"
+   ]
+  },
+  {
+   "id": "pokemini",
+   "name": "Pokémon Mini",
+   "group": "Nintendo",
+   "extensions": [
+    "min"
+   ],
+   "folders": [
+    "pokemini"
+   ],
+   "databases": [
+    "Nintendo - Pokemon Mini"
+   ]
+  },
+  {
+   "id": "gw",
+   "name": "Game & Watch",
+   "group": "Nintendo",
+   "extensions": [
+    "mgw"
+   ],
+   "folders": [
+    "gameandwatch"
+   ],
+   "databases": [
+    "Handheld Electronic Game"
+   ]
+  },
+  {
+   "id": "n64",
+   "name": "Nintendo 64",
+   "group": "Nintendo",
+   "extensions": [
+    "n64",
+    "v64",
+    "z64"
+   ],
+   "folders": [
+    "n64"
+   ],
+   "databases": [
+    "Nintendo - Nintendo 64"
+   ]
+  },
+  {
+   "id": "psx",
+   "name": "PlayStation",
+   "group": "Sony",
+   "extensions": [
+    "cue",
+    "chd",
+    "pbp",
+    "iso",
+    "img",
+    "m3u",
+    "exe"
+   ],
+   "folders": [
+    "psx",
+    "ps1",
+    "playstation"
+   ],
+   "databases": [
+    "Sony - PlayStation"
+   ]
+  },
+  {
+   "id": "sg1000",
+   "name": "SG-1000",
+   "group": "Sega",
+   "extensions": [
+    "sg"
+   ],
+   "folders": [
+    "sg-1000",
+    "sg1000"
+   ],
+   "databases": [
+    "Sega - SG-1000"
+   ]
+  },
+  {
+   "id": "sms",
+   "name": "Master System",
+   "group": "Sega",
+   "extensions": [
+    "sms"
+   ],
+   "folders": [
+    "mastersystem",
+    "mark3"
+   ],
+   "databases": [
+    "Sega - Master System - Mark III"
+   ]
+  },
+  {
+   "id": "gg",
+   "name": "Game Gear",
+   "group": "Sega",
+   "extensions": [
+    "gg"
+   ],
+   "folders": [
+    "gamegear"
+   ],
+   "databases": [
+    "Sega - Game Gear"
+   ]
+  },
+  {
+   "id": "genesis",
+   "name": "Genesis / Mega Drive",
+   "group": "Sega",
+   "extensions": [
+    "md",
+    "gen",
+    "smd",
+    "bin",
+    "68k",
+    "sgd"
+   ],
+   "folders": [
+    "genesis",
+    "megadrive",
+    "megadrivejp"
+   ],
+   "databases": [
+    "Sega - Mega Drive - Genesis"
+   ]
+  },
+  {
+   "id": "segacd",
+   "name": "Sega CD / Mega-CD",
+   "group": "Sega",
+   "extensions": [
+    "cue",
+    "chd",
+    "iso",
+    "m3u"
+   ],
+   "folders": [
+    "segacd",
+    "megacd",
+    "megacdjp"
+   ],
+   "databases": [
+    "Sega - Mega-CD - Sega CD"
+   ]
+  },
+  {
+   "id": "32x",
+   "name": "Sega 32X",
+   "group": "Sega",
+   "extensions": [
+    "32x",
+    "cue",
+    "chd"
+   ],
+   "folders": [
+    "sega32x",
+    "sega32xjp",
+    "sega32xna"
+   ],
+   "databases": [
+    "Sega - 32X"
+   ]
+  },
+  {
+   "id": "saturn",
+   "name": "Sega Saturn",
+   "group": "Sega",
+   "extensions": [
+    "cue",
+    "chd",
+    "ccd",
+    "iso",
+    "mds",
+    "m3u"
+   ],
+   "folders": [
+    "saturn",
+    "saturnjp"
+   ],
+   "databases": [
+    "Sega - Saturn"
+   ]
+  },
+  {
+   "id": "dreamcast",
+   "name": "Dreamcast",
+   "group": "Sega",
+   "extensions": [
+    "chd",
+    "cdi",
+    "gdi",
+    "cue",
+    "m3u"
+   ],
+   "folders": [
+    "dreamcast"
+   ],
+   "databases": [
+    "Sega - Dreamcast"
+   ]
+  },
+  {
+   "id": "arcade",
+   "name": "Arcade",
+   "group": "Arcade",
+   "extensions": [
+    "zip"
+   ],
+   "folders": [
+    "arcade",
+    "fbneo",
+    "fba",
+    "mame",
+    "cps",
+    "cps1",
+    "cps2",
+    "cps3"
+   ],
+   "databases": [
+    "FBNeo - Arcade Games",
+    "MAME 2003-Plus"
+   ]
+  },
+  {
+   "id": "neogeo",
+   "name": "Neo Geo",
+   "group": "Arcade",
+   "extensions": [
+    "zip"
+   ],
+   "folders": [
+    "neogeo"
+   ],
+   "databases": [
+    "SNK - Neo Geo"
+   ]
+  },
+  {
+   "id": "neocd",
+   "name": "Neo Geo CD",
+   "group": "Arcade",
+   "extensions": [
+    "cue",
+    "chd"
+   ],
+   "folders": [
+    "neogeocd",
+    "neogeocdjp"
+   ],
+   "databases": [
+    "SNK - Neo Geo CD"
+   ]
+  },
+  {
+   "id": "a2600",
+   "name": "Atari 2600",
+   "group": "Atari",
+   "extensions": [
+    "a26",
+    "bin"
+   ],
+   "folders": [
+    "atari2600"
+   ],
+   "databases": [
+    "Atari - 2600"
+   ]
+  },
+  {
+   "id": "a5200",
+   "name": "Atari 5200",
+   "group": "Atari",
+   "extensions": [
+    "a52",
+    "bin"
+   ],
+   "folders": [
+    "atari5200"
+   ],
+   "databases": [
+    "Atari - 5200"
+   ]
+  },
+  {
+   "id": "a7800",
+   "name": "Atari 7800",
+   "group": "Atari",
+   "extensions": [
+    "a78",
+    "bin"
+   ],
+   "folders": [
+    "atari7800"
+   ],
+   "databases": [
+    "Atari - 7800"
+   ]
+  },
+  {
+   "id": "lynx",
+   "name": "Atari Lynx",
+   "group": "Atari",
+   "extensions": [
+    "lnx",
+    "o"
+   ],
+   "folders": [
+    "atarilynx"
+   ],
+   "databases": [
+    "Atari - Lynx"
+   ]
+  },
+  {
+   "id": "jaguar",
+   "name": "Atari Jaguar",
+   "group": "Atari",
+   "extensions": [
+    "j64",
+    "jag",
+    "rom",
+    "abs",
+    "cof"
+   ],
+   "folders": [
+    "atarijaguar"
+   ],
+   "databases": [
+    "Atari - Jaguar"
+   ]
+  },
+  {
+   "id": "atari800",
+   "name": "Atari 8-bit computers",
+   "group": "Atari",
+   "extensions": [
+    "atr",
+    "xex",
+    "xfd",
+    "dcm",
+    "cas",
+    "car",
+    "atx",
+    "bin",
+    "rom",
+    "com",
+    "m3u"
+   ],
+   "folders": [
+    "atari800",
+    "atarixe"
+   ],
+   "databases": [
+    "Atari - 8-bit"
+   ]
+  },
+  {
+   "id": "atarist",
+   "name": "Atari ST",
+   "group": "Atari",
+   "extensions": [
+    "st",
+    "stx",
+    "msa",
+    "dim",
+    "ipf",
+    "m3u"
+   ],
+   "folders": [
+    "atarist"
+   ],
+   "databases": [
+    "Atari - ST"
+   ]
+  },
+  {
+   "id": "cdi",
+   "name": "Philips CD-i",
+   "group": "Other",
+   "extensions": [
+    "chd",
+    "cue",
+    "iso"
+   ],
+   "folders": [
+    "cdimono1",
+    "cdi"
+   ],
+   "databases": [
+    "Philips - CD-i"
+   ]
+  },
+  {
+   "id": "pce",
+   "name": "PC Engine / TurboGrafx-16",
+   "group": "NEC",
+   "extensions": [
+    "pce"
+   ],
+   "folders": [
+    "pcengine",
+    "tg16"
+   ],
+   "databases": [
+    "NEC - PC Engine - TurboGrafx 16"
+   ]
+  },
+  {
+   "id": "sgx",
+   "name": "SuperGrafx",
+   "group": "NEC",
+   "extensions": [
+    "sgx"
+   ],
+   "folders": [
+    "supergrafx"
+   ],
+   "databases": [
+    "NEC - PC Engine SuperGrafx"
+   ]
+  },
+  {
+   "id": "pcecd",
+   "name": "PC Engine CD / TurboGrafx-CD",
+   "group": "NEC",
+   "extensions": [
+    "cue",
+    "chd",
+    "ccd",
+    "m3u"
+   ],
+   "folders": [
+    "pcenginecd",
+    "tg-cd"
+   ],
+   "databases": [
+    "NEC - PC Engine CD - TurboGrafx-CD"
+   ]
+  },
+  {
+   "id": "coleco",
+   "name": "ColecoVision",
+   "group": "Early consoles",
+   "extensions": [
+    "col",
+    "cv",
+    "rom"
+   ],
+   "folders": [
+    "colecovision"
+   ],
+   "databases": [
+    "Coleco - ColecoVision"
+   ]
+  },
+  {
+   "id": "intv",
+   "name": "Intellivision",
+   "group": "Early consoles",
+   "extensions": [
+    "int",
+    "bin",
+    "rom"
+   ],
+   "folders": [
+    "intellivision"
+   ],
+   "databases": [
+    "Mattel - Intellivision"
+   ]
+  },
+  {
+   "id": "odyssey2",
+   "name": "Odyssey² / Videopac",
+   "group": "Early consoles",
+   "extensions": [
+    "bin"
+   ],
+   "folders": [
+    "odyssey2",
+    "videopac"
+   ],
+   "databases": [
+    "Magnavox - Odyssey2"
+   ]
+  },
+  {
+   "id": "vectrex",
+   "name": "Vectrex",
+   "group": "Early consoles",
+   "extensions": [
+    "vec",
+    "bin"
+   ],
+   "folders": [
+    "vectrex"
+   ],
+   "databases": [
+    "GCE - Vectrex"
+   ]
+  },
+  {
+   "id": "channelf",
+   "name": "Fairchild Channel F",
+   "group": "Early consoles",
+   "extensions": [
+    "chf",
+    "bin"
+   ],
+   "folders": [
+    "channelf"
+   ],
+   "databases": [
+    "Fairchild - Channel F"
+   ]
+  },
+  {
+   "id": "ngp",
+   "name": "Neo Geo Pocket",
+   "group": "Handhelds",
+   "extensions": [
+    "ngp"
+   ],
+   "folders": [
+    "ngp"
+   ],
+   "databases": [
+    "SNK - Neo Geo Pocket"
+   ]
+  },
+  {
+   "id": "ngpc",
+   "name": "Neo Geo Pocket Color",
+   "group": "Handhelds",
+   "extensions": [
+    "ngc",
+    "ngpc"
+   ],
+   "folders": [
+    "ngpc"
+   ],
+   "databases": [
+    "SNK - Neo Geo Pocket Color"
+   ]
+  },
+  {
+   "id": "ws",
+   "name": "WonderSwan",
+   "group": "Handhelds",
+   "extensions": [
+    "ws"
+   ],
+   "folders": [
+    "wonderswan"
+   ],
+   "databases": [
+    "Bandai - WonderSwan"
+   ]
+  },
+  {
+   "id": "wsc",
+   "name": "WonderSwan Color",
+   "group": "Handhelds",
+   "extensions": [
+    "wsc",
+    "pc2"
+   ],
+   "folders": [
+    "wonderswancolor"
+   ],
+   "databases": [
+    "Bandai - WonderSwan Color"
+   ]
+  },
+  {
+   "id": "supervision",
+   "name": "Watara Supervision",
+   "group": "Handhelds",
+   "extensions": [
+    "sv"
+   ],
+   "folders": [
+    "supervision"
+   ],
+   "databases": [
+    "Watara - Supervision"
+   ]
+  },
+  {
+   "id": "arduboy",
+   "name": "Arduboy",
+   "group": "Handhelds",
+   "extensions": [
+    "hex",
+    "arduboy"
+   ],
+   "folders": [
+    "arduboy"
+   ],
+   "databases": [
+    "Arduboy Inc - Arduboy"
+   ]
+  },
+  {
+   "id": "n64dd",
+   "name": "Nintendo 64DD",
+   "group": "Nintendo",
+   "extensions": [
+    "ndd",
+    "n64",
+    "z64",
+    "v64"
+   ],
+   "folders": [
+    "n64dd"
+   ],
+   "databases": [
+    "Nintendo - Nintendo 64DD"
+   ]
+  },
+  {
+   "id": "atomiswave",
+   "name": "Atomiswave",
+   "group": "Arcade",
+   "extensions": [
+    "zip"
+   ],
+   "folders": [
+    "atomiswave"
+   ],
+   "databases": [
+    "Atomiswave"
+   ]
+  },
+  {
+   "id": "naomi",
+   "name": "Sega Naomi",
+   "group": "Arcade",
+   "extensions": [
+    "zip",
+    "chd",
+    "lst",
+    "dat"
+   ],
+   "folders": [
+    "naomi",
+    "naomi2",
+    "naomigd"
+   ],
+   "databases": [
+    "Sega - Naomi",
+    "Sega - Naomi 2"
+   ]
+  },
+  {
+   "id": "3do",
+   "name": "3DO",
+   "group": "Other",
+   "extensions": [
+    "iso",
+    "bin",
+    "chd",
+    "cue"
+   ],
+   "folders": [
+    "3do"
+   ],
+   "databases": [
+    "The 3DO Company - 3DO"
+   ]
+  },
+  {
+   "id": "arcadia",
+   "name": "Emerson Arcadia 2001",
+   "group": "Early consoles",
+   "extensions": [
+    "bin"
+   ],
+   "folders": [
+    "arcadia"
+   ],
+   "databases": [
+    "Emerson - Arcadia 2001"
+   ]
+  },
+  {
+   "id": "amiga",
+   "name": "Commodore Amiga",
+   "group": "Computers",
+   "extensions": [
+    "adf",
+    "adz",
+    "dms",
+    "fdi",
+    "ipf",
+    "hdf",
+    "hdz",
+    "lha",
+    "uae",
+    "m3u"
+   ],
+   "folders": [
+    "amiga",
+    "amiga600",
+    "amiga1200"
+   ],
+   "databases": [
+    "Commodore - Amiga"
+   ]
+  },
+  {
+   "id": "cd32",
+   "name": "Amiga CD32",
+   "group": "Computers",
+   "extensions": [
+    "cue",
+    "ccd",
+    "iso",
+    "chd",
+    "nrg",
+    "mds",
+    "m3u"
+   ],
+   "folders": [
+    "amigacd32"
+   ],
+   "databases": [
+    "Commodore - CD32"
+   ]
+  },
+  {
+   "id": "cdtv",
+   "name": "Commodore CDTV",
+   "group": "Computers",
+   "extensions": [
+    "cue",
+    "ccd",
+    "iso",
+    "chd",
+    "nrg",
+    "mds",
+    "m3u"
+   ],
+   "folders": [
+    "cdtv"
+   ],
+   "databases": [
+    "Commodore - CDTV"
+   ]
+  },
+  {
+   "id": "c64",
+   "name": "Commodore 64",
+   "group": "Computers",
+   "extensions": [
+    "d64",
+    "d71",
+    "d81",
+    "g64",
+    "t64",
+    "tap",
+    "prg",
+    "p00",
+    "crt",
+    "m3u",
+    "nib"
+   ],
+   "folders": [
+    "c64"
+   ],
+   "databases": [
+    "Commodore - 64"
+   ]
+  },
+  {
+   "id": "vic20",
+   "name": "Commodore VIC-20",
+   "group": "Computers",
+   "extensions": [
+    "d64",
+    "t64",
+    "tap",
+    "prg",
+    "crt",
+    "20",
+    "40",
+    "60",
+    "a0",
+    "b0",
+    "rom",
+    "m3u"
+   ],
+   "folders": [
+    "vic20"
+   ],
+   "databases": [
+    "Commodore - VIC-20"
+   ]
+  },
+  {
+   "id": "plus4",
+   "name": "Commodore Plus/4 and C16",
+   "group": "Computers",
+   "extensions": [
+    "d64",
+    "t64",
+    "tap",
+    "prg",
+    "crt",
+    "m3u"
+   ],
+   "folders": [
+    "plus4",
+    "c16"
+   ],
+   "databases": [
+    "Commodore - Plus-4"
+   ]
+  },
+  {
+   "id": "cpc",
+   "name": "Amstrad CPC",
+   "group": "Computers",
+   "extensions": [
+    "dsk",
+    "sna",
+    "tap",
+    "cdt",
+    "voc",
+    "cpr",
+    "m3u"
+   ],
+   "folders": [
+    "amstradcpc",
+    "gx4000"
+   ],
+   "databases": [
+    "Amstrad - CPC",
+    "Amstrad - GX4000"
+   ]
+  },
+  {
+   "id": "msx",
+   "name": "MSX and MSX2",
+   "group": "Computers",
+   "extensions": [
+    "rom",
+    "ri",
+    "mx1",
+    "mx2",
+    "dsk",
+    "cas",
+    "m3u"
+   ],
+   "folders": [
+    "msx",
+    "msx1",
+    "msx2",
+    "msx2+",
+    "msxturbor"
+   ],
+   "databases": [
+    "Microsoft - MSX",
+    "Microsoft - MSX2"
+   ]
+  },
+  {
+   "id": "zxspectrum",
+   "name": "ZX Spectrum",
+   "group": "Computers",
+   "extensions": [
+    "tzx",
+    "tap",
+    "z80",
+    "rzx",
+    "scl",
+    "trd",
+    "dsk",
+    "sna",
+    "szx"
+   ],
+   "folders": [
+    "zxspectrum"
+   ],
+   "databases": [
+    "Sinclair - ZX Spectrum",
+    "Sinclair - ZX Spectrum +3"
+   ]
+  },
+  {
+   "id": "apple2",
+   "name": "Apple II",
+   "group": "Computers",
+   "extensions": [
+    "dsk",
+    "do",
+    "po",
+    "nib",
+    "woz",
+    "2mg",
+    "hdv"
+   ],
+   "folders": [
+    "apple2"
+   ],
+   "databases": []
+  },
+  {
+   "id": "bbcmicro",
+   "name": "BBC Micro",
+   "group": "Computers",
+   "extensions": [
+    "ssd",
+    "dsd"
+   ],
+   "folders": [
+    "bbcmicro"
+   ],
+   "databases": []
+  },
+  {
+   "id": "dos",
+   "name": "MS-DOS",
+   "group": "Computers",
+   "extensions": [
+    "dosz",
+    "exe",
+    "com",
+    "bat",
+    "conf",
+    "iso",
+    "cue",
+    "chd",
+    "ins",
+    "img",
+    "ima",
+    "jrc",
+    "tc",
+    "m3u8",
+    "m3u"
+   ],
+   "folders": [
+    "dos",
+    "msdos",
+    "pc"
+   ],
+   "databases": [
+    "DOS"
+   ]
+  },
+  {
+   "id": "win98",
+   "name": "Windows 98",
+   "group": "Computers",
+   "extensions": [
+    "iso",
+    "cue",
+    "chd",
+    "ins",
+    "dosz",
+    "m3u8",
+    "m3u"
+   ],
+   "folders": [
+    "win98",
+    "windows98",
+    "win9x",
+    "windows9x"
+   ],
+   "databases": []
+  },
+  {
+   "id": "psp",
+   "name": "PlayStation Portable",
+   "group": "Sony",
+   "extensions": [
+    "iso",
+    "cso",
+    "chd",
+    "pbp",
+    "elf"
+   ],
+   "folders": [
+    "psp"
+   ],
+   "databases": [
+    "Sony - PlayStation Portable"
+   ]
+  },
+  {
+   "id": "psvita",
+   "name": "PlayStation Vita",
+   "group": "Sony",
+   "extensions": [
+    "vpk",
+    "pkg",
+    "zip",
+    "psvita"
+   ],
+   "folders": [
+    "psvita",
+    "vita",
+    "ps vita",
+    "playstation vita"
+   ],
+   "databases": [
+    "Sony - PlayStation Vita"
+   ]
+  },
+  {
+   "id": "nds",
+   "name": "Nintendo DS",
+   "group": "Nintendo",
+   "extensions": [
+    "nds",
+    "dsi",
+    "ids"
+   ],
+   "folders": [
+    "nds"
+   ],
+   "databases": [
+    "Nintendo - Nintendo DS",
+    "Nintendo - Nintendo DSi"
+   ]
+  },
+  {
+   "id": "n3ds",
+   "name": "Nintendo 3DS",
+   "group": "Nintendo",
+   "extensions": [
+    "3ds",
+    "3dsx",
+    "z3dsx",
+    "cci",
+    "zcci",
+    "cxi",
+    "zcxi",
+    "app",
+    "elf",
+    "axf"
+   ],
+   "folders": [
+    "n3ds",
+    "3ds"
+   ],
+   "databases": [
+    "Nintendo - Nintendo 3DS"
+   ]
+  },
+  {
+   "id": "gc",
+   "name": "GameCube",
+   "group": "Nintendo",
+   "extensions": [
+    "iso",
+    "gcm",
+    "gcz",
+    "ciso",
+    "rvz",
+    "wia",
+    "m3u",
+    "dol",
+    "elf"
+   ],
+   "folders": [
+    "gc",
+    "gamecube",
+    "ngc"
+   ],
+   "databases": [
+    "Nintendo - GameCube"
+   ]
+  },
+  {
+   "id": "wii",
+   "name": "Wii",
+   "group": "Nintendo",
+   "extensions": [
+    "iso",
+    "wbfs",
+    "ciso",
+    "gcz",
+    "rvz",
+    "wia",
+    "wad",
+    "m3u",
+    "dol",
+    "elf"
+   ],
+   "folders": [
+    "wii"
+   ],
+   "databases": [
+    "Nintendo - Wii"
+   ]
+  },
+  {
+   "id": "wiiu",
+   "name": "Wii U",
+   "group": "Nintendo",
+   "extensions": [
+    "wua",
+    "wud",
+    "wux",
+    "wuhb",
+    "rpx"
+   ],
+   "folders": [
+    "wiiu",
+    "wii u",
+    "wii_u"
+   ],
+   "databases": []
+  },
+  {
+   "id": "switch",
+   "name": "Nintendo Switch",
+   "group": "Nintendo",
+   "extensions": [
+    "nsp",
+    "xci",
+    "nsz",
+    "xcz",
+    "nro"
+   ],
+   "folders": [
+    "switch",
+    "ns"
+   ],
+   "databases": []
+  },
+  {
+   "id": "ps2",
+   "name": "PlayStation 2",
+   "group": "Sony",
+   "extensions": [
+    "iso",
+    "chd",
+    "cso",
+    "zso",
+    "gz",
+    "cue",
+    "bin",
+    "mdf",
+    "nrg",
+    "img",
+    "m3u",
+    "elf"
+   ],
+   "folders": [
+    "ps2"
+   ],
+   "databases": [
+    "Sony - PlayStation 2"
+   ]
+  },
+  {
+   "id": "ps3",
+   "name": "PlayStation 3",
+   "group": "Sony",
+   "extensions": [
+    "iso"
+   ],
+   "folders": [
+    "ps3"
+   ],
+   "databases": [
+    "Sony - PlayStation 3"
+   ]
+  },
+  {
+   "id": "xbox",
+   "name": "Xbox",
+   "group": "Microsoft",
+   "extensions": [
+    "iso",
+    "xiso"
+   ],
+   "folders": [
+    "xbox",
+    "xbox original",
+    "original xbox",
+    "xbox1"
+   ],
+   "databases": [
+    "Microsoft - Xbox"
+   ]
+  },
+  {
+   "id": "xbox360",
+   "name": "Xbox 360",
+   "group": "Microsoft",
+   "extensions": [
+    "iso",
+    "xex",
+    "zar"
+   ],
+   "folders": [
+    "xbox360",
+    "xbox 360",
+    "x360"
+   ],
+   "databases": [
+    "Microsoft - Xbox 360"
+   ]
+  },
+  {
+   "id": "pico8",
+   "name": "PICO-8",
+   "group": "Other",
+   "extensions": [
+    "p8",
+    "png"
+   ],
+   "folders": [
+    "pico8"
+   ],
+   "databases": [
+    "PICO-8"
+   ]
+  }
+ ]
+}

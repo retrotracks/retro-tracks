@@ -1,0 +1,17 @@
+# Built
+build/
+.gradle/
+.cxx/
+.kotlin/
+/music/ffmpeg/work/
+# This computer's own
+local.properties
+.idea/
+*.iml
+# Never in here: signing keys, consoles' keys and system files, games
+*.jks
+*.keystore
+*.keys
+*.rom
+key.properties
+screenscraper.key
