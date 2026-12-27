@@ -2111,7 +2111,7 @@ void useAnswers(bool on) { gAnswers = on; }
 static bool answered(Container& container, std::vector<Track>& tracks) {
   if (!gAnswers || !usingSolutions()) return false;
   std::vector<Track> all;
-  if (!answerFor(gamePrint(container), all)) return false;
+  if (!answerFor(knownPrint(container), all)) return false;
   std::vector<Track> music, sounds;
   for (Track& t : all) (t.music ? music : sounds).push_back(std::move(t));
   moveByHand(container, music, sounds);
@@ -2133,7 +2133,7 @@ bool answerOf(const std::string& print, std::vector<Track>& tracks) {
 }
 
 int gameKnown(Container& container) {
-  if (gAnswers && usingSolutions() && answerFor(gamePrint(container), nullptr)) return 3;
+  if (gAnswers && usingSolutions() && answerFor(knownPrint(container), nullptr)) return 3;
   const Solution* known = solutionFor(container);
   return !known ? 0 : known->kin ? 1 : 2;
 }

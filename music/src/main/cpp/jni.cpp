@@ -184,7 +184,7 @@ API(jobjectArray, scan)(JNIEnv* env, jobject, jlong album, jboolean ready, jobje
 
 // What the open game is known by in the database (a number made from its list of files).
 API(jstring, gamePrint)(JNIEnv* env, jobject, jlong album) try {
-  return env->NewStringUTF(gamePrint(*reinterpret_cast<Album*>(album)->container).c_str());
+  return env->NewStringUTF(knownPrint(*reinterpret_cast<Album*>(album)->container).c_str());
 } CAUGHT(nullptr)
 
 // Which game it is, for lists that show a game once (see releaseLine).

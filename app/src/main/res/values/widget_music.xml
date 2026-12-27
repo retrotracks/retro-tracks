@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="widget_music_corner">20dp</dimen>
+    <string name="w_music">Music controls</string>
+    <string name="w_music_desc">The song playing, with its buttons</string>
+    <string name="w_music_small">Small music controls</string>
+    <string name="w_music_small_desc">Previous, play and next on the box art</string>
+    <string name="w_music_tile">Favourite songs</string>
+    <string name="w_music_tile_desc">Shuffles your Favourites playlist</string>
+    <string name="w_music_song">Song</string>
+    <string name="w_music_game">Game</string>
+    <style name="MusicWidgetButton">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:padding">9dp</item>
+        <item name="android:scaleType">fitCenter</item>
+        <item name="android:background">?android:attr/selectableItemBackgroundBorderless</item>
+    </style>
+</resources>

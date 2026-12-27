@@ -21,8 +21,8 @@ android {
         applicationId = "app.retrotracks"
         minSdk = 30
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.6"
+        versionCode = 13
+        versionName = "0.7"
         // (-Pabi=arm64-v8a: for phones only, half the size.)
         buildConfigField("String", "SCREENSCRAPER", "\"$ssMixed\"")
         ndk { abiFilters += ((findProperty("abi") as String?) ?: "arm64-v8a,x86_64").split(",") }
@@ -36,6 +36,8 @@ android {
             // Left unsigned: a published one is signed with the project's own key, which is never in this repository.
             // (-Pdebugkey: signed with this computer's debug key, for trying it out.)
             signingConfig = if (hasProperty("debugkey")) signingConfigs.getByName("debug") else null
+            // (It is installed beside the released one, not in its place.)
+            if (hasProperty("debugkey")) applicationIdSuffix = ".test"
             // (-Ptrial: may be looked into, and may ask a server on this computer. Never for others.)
             isDebuggable = hasProperty("trial")
             manifestPlaceholders["cleartext"] = hasProperty("trial")

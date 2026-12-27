@@ -64,6 +64,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -110,18 +111,19 @@ private fun LevelBars(modifier: Modifier, colour: Color) {
 
 @Composable
 internal fun RoundButton(icon: ImageVector, label: String, size: Dp, modifier: Modifier = Modifier, on: Boolean = false, filled: Boolean = false,
-                         outlined: Boolean = false, enabled: Boolean = true, run: () -> Unit) {
+                         outlined: Boolean = false, enabled: Boolean = true, /** Its colour in a look that has a controller's (while it is [on], for those that switch). */ color: ButtonColor? = null, run: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
+    val own = buttonColor(color)?.takeIf { filled || outlined || on }
     val faint = if (enabled) 1f else 0.38f
     // (A filled button is the ring's own colour: its highlight is drawn in the text colour instead, or it could not be seen.)
     var focused by remember { mutableStateOf(false) }
-    val ring = filled && focused
+    val ring = (filled || own != null) && focused
     Box(modifier.size(size).onFocusChanged { focused = it.isFocused }.focusRing(CircleShape).clip(CircleShape)
-        .background(if (filled) scheme.primary else if (on) scheme.primary.copy(alpha = 0.22f) else Color.Transparent)
-        .border(if (ring) 4.dp else if (outlined) 1.dp else 0.dp, if (ring) scheme.onSurface else if (outlined) scheme.outline.copy(alpha = faint) else Color.Transparent, CircleShape)
+        .background(if (own != null) own.copy(alpha = if (enabled) 1f else 0.38f) else if (filled) scheme.primary else if (on) scheme.primary.copy(alpha = 0.22f) else Color.Transparent)
+        .border(if (ring) 5.dp else if (outlined && own == null) 1.dp else 0.dp, if (ring) own?.let { Color(contrast(it.toArgb())) } ?: scheme.onSurface else if (outlined) scheme.outline.copy(alpha = faint) else Color.Transparent, CircleShape)
         .clickable(enabled, role = Role.Button, onClick = run),
         contentAlignment = Alignment.Center) {
-        Icon(icon, label, Modifier.size(size * 0.55f), tint = (if (filled) scheme.onPrimary else if (on || outlined) scheme.primary else LocalContentColor.current).copy(alpha = faint))
+        Icon(icon, label, Modifier.size(size * 0.55f), tint = (if (own != null) Color(contrast(own.toArgb())) else if (filled) scheme.onPrimary else if (on || outlined) scheme.primary else LocalContentColor.current).copy(alpha = faint))
     }
 }
 
@@ -232,20 +234,20 @@ fun NowPlayingScreen(shell: Shell) {
             Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically) {
                 Spacer(Modifier.size(44.dp))
-                RoundButton(SongIcons.Shuffle, if (SoundtrackPlayer.shuffle) tr("Shuffle is on") else tr("Shuffle"), 44.dp, on = SoundtrackPlayer.shuffle) {
+                RoundButton(SongIcons.Shuffle, if (SoundtrackPlayer.shuffle) tr("Shuffle is on") else tr("Shuffle"), 44.dp, on = SoundtrackPlayer.shuffle, color = ButtonColor.SHUFFLE) {
                     SoundtrackPlayer.setShuffle(c, !SoundtrackPlayer.shuffle) }
                 RoundButton(SongIcons.Previous, tr("Previous"), 50.dp) { SoundtrackPlayer.previous() }
                 // (The ring's size, with or without it.)
                 Box(Modifier.size(70.dp), contentAlignment = Alignment.Center) {
                     RoundButton(if (SoundtrackPlayer.playing) AppIcons.Pause else Icons.Filled.PlayArrow, if (SoundtrackPlayer.playing) tr("Pause") else tr("Play"),
-                        62.dp, Modifier.startHere(true).focusRequester(playFocus), filled = true) { SoundtrackPlayer.toggle(c) }
+                        62.dp, Modifier.startHere(true).focusRequester(playFocus), filled = true, color = ButtonColor.PLAY) { SoundtrackPlayer.toggle(c) }
                     if (SoundtrackPlayer.waiting) CircularProgressIndicator(Modifier.size(70.dp), strokeWidth = 3.dp)
                 }
                 RoundButton(SongIcons.Next, tr("Next"), 50.dp) { SoundtrackPlayer.next() }
                 RoundButton(if (SoundtrackPlayer.repeat == Repeat.ONE) SongIcons.RepeatOne else SongIcons.Repeat, tr("Repeat: {1}", tr(SoundtrackPlayer.repeat.label)), 44.dp,
-                    on = SoundtrackPlayer.repeat != Repeat.OFF) { SoundtrackPlayer.nextRepeat(c) }
+                    on = SoundtrackPlayer.repeat != Repeat.OFF, color = ButtonColor.OTHER) { SoundtrackPlayer.nextRepeat(c) }
                 RoundButton(if (now.song.favorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, if (now.song.favorite) tr("Favourite") else tr("Add to favourites"),
-                    44.dp, on = now.song.favorite) { favourite() }
+                    44.dp, on = now.song.favorite, color = ButtonColor.HEART) { favourite() }
             }
             Spacer(Modifier.height(6.dp))
         }
@@ -340,7 +342,8 @@ fun NowPlayingScreen(shell: Shell) {
 fun LazyListScope.lookRows(shell: Shell) {
     val c = shell.activity
     item {
-        val values = remember { listOf(SoundLook.CUSTOM to "Custom", SoundLook.EACH to "Per console") + shell.systems.filter { RoomThemes.has(it.id) }.map { it.id to it.name } }
+        val values = remember { listOf(SoundLook.CUSTOM to "Custom", SoundLook.EACH to "Per console") + shell.systems.filter { RoomThemes.has(it.id) }.flatMap {
+            listOfNotNull(it.id to it.name, (it.id + RoomThemes.OLD).takeIf(RoomThemes::has)?.to(tr("{1} (old)", it.name))) } }
         ChoiceRow(tr("Theme"), values, SoundLook.theme, default = SoundLook.EACH, inset = false,
             note = when (SoundLook.theme) { SoundLook.CUSTOM -> tr("Your own colors everywhere."); SoundLook.EACH -> tr("Each console's games in its own colors."); else -> tr("One console's colors everywhere.") },
             dress = { id, name ->

@@ -266,6 +266,26 @@ object SoundTracker {
         db.execSQL("UPDATE OR REPLACE lists SET name = ? WHERE name = ?", arrayOf<Any>(to, from))
     }
 
+    /**
+     * The same file goes by another print now (a game known by its checksum since an update, whatever head its file has): what was
+     * said of its songs goes along.
+     */
+    fun sameGame(context: Context, was: String, now: String, path: String): Unit = synchronized(this) {
+        if (was.length != 16 || now.length != 16 || was == now) return@synchronized
+        flush(context)
+        val db = db(context)
+        val f = File(path)
+        val same = db.rawQuery("SELECT size, date FROM games WHERE print = ?", arrayOf(was)).use { it.moveToFirst() && it.getLong(0) == f.length() && it.getLong(1) == f.lastModified() }
+        if (!same) return@synchronized  // (another file under the old name: its marks stay with the game they were made for)
+        remember(context)
+        db.beginTransaction()
+        try {
+            for (t in listOf("marks", "listed")) db.execSQL("UPDATE OR IGNORE $t SET key = ? WHERE key = ?", arrayOf<Any>(now, was))
+            db.delete("games", "print = ?", arrayOf(was))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
     /** After a game was scanned: its songs get back what was said of them before, also those that lie elsewhere in it now. */
     fun give(context: Context, album: Soundtrack, print: String): Unit = synchronized(this) {
         val db = db(context)

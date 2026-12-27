@@ -335,13 +335,17 @@ object SoundtrackPlayer {
 
     /** Stops and puts the player away. */
     fun close() {
+        // (The queue stays written down: Play on a widget goes on with it. In the app nothing is left of it.)
+        save()
+        app?.let { prefs(it).edit().putBoolean("closed", true).apply() }
+        restored = false
         turn++
         stopSound()
         engine?.stop(); engine = null
         synchronized(this) { listed = emptyList(); order = emptyList(); noMusic = emptySet(); place = 0 }
         now = null; asked = null; playing = false; waiting = false; resumeOnFocus = false
         tally(false); hearing = 0L
-        dropFocus(); refresh(); save()
+        dropFocus(); refresh()
         app?.let { it.stopService(Intent(it, SoundtrackService::class.java)); SoundtrackService.putAway(it) }
     }
 
@@ -465,7 +469,8 @@ object SoundtrackPlayer {
         val c = app ?: return
         val o: List<Long>; val l: List<Long>; val no: Set<Long>
         synchronized(this) {
-            prefs(c).edit().putInt("at", place).putString("from", from).putBoolean("shuffle", shuffle).putInt("repeat", mode.ordinal).putFloat("pos", position.toFloat()).apply()
+            if (order.isEmpty()) { prefs(c).edit().putBoolean("shuffle", shuffle).putInt("repeat", mode.ordinal).apply(); return }
+            prefs(c).edit().putBoolean("closed", false).putInt("at", place).putString("from", from).putBoolean("shuffle", shuffle).putInt("repeat", mode.ordinal).putFloat("pos", position.toFloat()).apply()
             o = order; l = listed; no = noMusic
         }
         // The queue can be a hundred thousand songs long: it is written when it changed, not each time the place did.
@@ -478,12 +483,20 @@ object SoundtrackPlayer {
         }
     }
 
-    /** The queue as it was when the app last ran, ready but quiet. */
-    fun restore(c: Context) {
+    /** The song played last, without making anything ready (for the widgets). Not for the main thread. */
+    fun last(c: Context): Now? {
+        val p = prefs(c)
+        val id = runCatching { queueFile(c).takeIf { it.isFile }?.bufferedReader()?.use { it.readLine() } }.getOrNull().orEmpty().split(',').getOrNull(p.getInt("at", 0))?.toLongOrNull() ?: return null
+        return runCatching { val s = db(c).song(id) ?: return null; Now(s, db(c).album(s.album) ?: return null, p.getString("from", "").orEmpty()) }.getOrNull()
+    }
+
+    /** The queue as it was when the app last ran, ready but quiet. A player that was closed only comes back when asked to play ([closed]). */
+    fun restore(c: Context, closed: Boolean = false) {
         if (restored) return
+        val p = prefs(c)
+        if (!closed && p.getBoolean("closed", false)) return
         restored = true
         app = c.applicationContext
-        val p = prefs(c)
         val lines = runCatching { queueFile(c).takeIf { it.isFile }?.readLines() }.getOrNull() ?: listOf(p.getString("queue", "").orEmpty(), p.getString("listed", "").orEmpty())
         fun ids(line: Int) = lines.getOrNull(line).orEmpty().split(',').mapNotNull { it.toLongOrNull() }
         shuffle = p.getBoolean("shuffle", false)
@@ -541,10 +554,19 @@ class SoundtrackService : Service() {
         override fun run() {
             val lit = getSystemService(PowerManager::class.java)?.isInteractive != false
             SoundtrackPlayer.tick()
-            if (SoundtrackPlayer.playing) { wake?.acquire(6 * 3600_000L); if (lit) state() }
+            if (SoundtrackPlayer.playing) { wake?.acquire(6 * 3600_000L); if (lit) { state(); follow() } }
             main.postDelayed(this, if (lit) 15_000 else 60_000)
         }
     }
+    // The bar of the widget on the home screen, only while somebody can see it.
+    private var following = false
+    private val bar = object : Runnable {
+        override fun run() {
+            following = SoundtrackPlayer.playing && getSystemService(PowerManager::class.java)?.isInteractive != false && SoundWidgets.progress(this@SoundtrackService)
+            if (following) main.postDelayed(this, 5_000)
+        }
+    }
+    private fun follow() { if (!following) { following = true; main.postDelayed(bar, 1_000) } }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -572,13 +594,34 @@ class SoundtrackService : Service() {
         main.postDelayed(tick, 10_000)
     }
 
+    /** A widget's Play with nothing to go on with: all music is on its way, and the notification stays until it is there. */
+    private var starting = false
+
     private fun own(action: String) {
+        // (A widget's button after the app was closed: the last song and its queue first.)
+        if (SoundtrackPlayer.now == null && action != CLOSE) SoundtrackPlayer.restore(this, closed = true)
+        val favourites = action == FAVORITES && SoundtrackPlayer.now?.from != tr("Favourites")
+        if (favourites || SoundtrackPlayer.now == null && action == PLAY) {
+            starting = true
+            thread {
+                val db = Soundtracks.db(this)
+                val all = if (favourites) emptyList() else runCatching { db.allMusic() }.getOrDefault(emptyList())
+                val liked = if (favourites) runCatching { db.favorites().filter { it.music && !it.hidden } }.getOrDefault(emptyList()) else emptyList()
+                main.post {
+                    if (liked.isNotEmpty()) SoundtrackPlayer.play(this, liked, 0, tr("Favourites"), mix = true)
+                    else if (all.isNotEmpty()) SoundtrackPlayer.shuffleAll(this, all, tr("All music"))
+                    else { starting = false; show() }
+                }
+            }
+            main.postDelayed({ if (starting) { starting = false; show() } }, 9_000)
+            return
+        }
         when (action) {
             FAVORITE -> SoundtrackPlayer.now?.song?.let { s ->
                 thread { Soundtracks.db(this).setFavorite(s.id, !s.favorite); main.post { Soundtracks.changed(); SoundtrackPlayer.reread() } }
             }
             SHUFFLE -> SoundtrackPlayer.setShuffle(this, !SoundtrackPlayer.shuffle)
-            PLAY -> SoundtrackPlayer.toggle(this)
+            PLAY, FAVORITES -> SoundtrackPlayer.toggle(this)
             NEXT -> SoundtrackPlayer.next()
             PREVIOUS -> SoundtrackPlayer.previous()
             CLOSE -> SoundtrackPlayer.close()
@@ -597,8 +640,9 @@ class SoundtrackService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) { if (!SoundtrackPlayer.playing) { stopForeground(STOP_FOREGROUND_REMOVE); putAway(this); stopSelf() } }
 
     override fun onDestroy() {
-        main.removeCallbacks(tick)
-        SoundtrackPlayer.listener = null
+        main.removeCallbacks(tick); main.removeCallbacks(bar)
+        SoundtrackPlayer.listener = null; SoundtrackArt.late = null
+        SoundWidgets.draw(this)
         session.isActive = false; session.release()
         wake?.let { if (it.isHeld) it.release() }
         super.onDestroy()
@@ -606,7 +650,10 @@ class SoundtrackService : Service() {
 
     private fun show() {
         val now = SoundtrackPlayer.now
-        if (now == null) { stopForeground(STOP_FOREGROUND_REMOVE); putAway(this); return }
+        if (now == null) { if (!starting) { stopForeground(STOP_FOREGROUND_REMOVE); putAway(this); SoundWidgets.draw(this) }; return }
+        starting = false
+        SoundWidgets.draw(this)
+        if (SoundtrackPlayer.playing) follow()
         loadArt(now)
         val playing = SoundtrackPlayer.playing
         session.setMetadata(MediaMetadata.Builder()
@@ -654,6 +701,8 @@ class SoundtrackService : Service() {
         artFor = key; art = null
         thread {
             val b = SoundtrackArt.bitmap(this, now.album, 640)
+            // (None yet: it may still be on its way.)
+            SoundtrackArt.late = if (b != null) null else { { main.post { if (artFor == key) { artFor = null; SoundtrackPlayer.now?.let(::loadArt) } } } }
             main.post { if (artFor == key && b != null) { art = b; show() } }
         }
     }
@@ -662,9 +711,7 @@ class SoundtrackService : Service() {
         Intent(this, MainActivity::class.java).putExtra("open", "nowplaying").addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
-    private fun button(icon: Int, label: String, action: String) = Notification.Action.Builder(Icon.createWithResource(this, icon), label,
-        PendingIntent.getForegroundService(this, action.hashCode(), Intent(this, SoundtrackService::class.java).setAction(action),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build()
+    private fun button(icon: Int, label: String, action: String) = Notification.Action.Builder(Icon.createWithResource(this, icon), label, press(this, action)).build()
 
     private fun build(): Notification {
         val now = SoundtrackPlayer.now
@@ -685,12 +732,17 @@ class SoundtrackService : Service() {
     companion object {
         private const val CHANNEL = "soundtracks"
         private const val ID = 4401
-        private const val FAVORITE = "favorite"
-        private const val SHUFFLE = "shuffle"
-        private const val PLAY = "play"
-        private const val NEXT = "next"
-        private const val PREVIOUS = "previous"
+        internal const val FAVORITE = "favorite"
+        /** The favourite songs, shuffled; or pause and go on, once they are what plays. */
+        internal const val FAVORITES = "favorites"
+        internal const val SHUFFLE = "shuffle"
+        internal const val PLAY = "play"
+        internal const val NEXT = "next"
+        internal const val PREVIOUS = "previous"
         private const val CLOSE = "close"
+        /** One of the buttons, on the notification or a widget. */
+        internal fun press(c: Context, action: String): PendingIntent = PendingIntent.getForegroundService(c, action.hashCode(), Intent(c, SoundtrackService::class.java).setAction(action),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         /** (A paused player's notification no longer belongs to the service: it has to be taken away by itself.) */
         fun putAway(c: Context) { runCatching { c.getSystemService(NotificationManager::class.java).cancel(ID) } }
     }
@@ -772,7 +824,9 @@ object SoundtrackArt {
         found[a.id] = art?.path.orEmpty()
         return art
     }
-    fun forget() { found.clear() }
+    fun forget() { found.clear(); late?.let { late = null; it() } }
+    /** What to do when covers may have come: the player waits for one. */
+    @Volatile internal var late: (() -> Unit)? = null
 
     /** The cover inside the soundtrack's first song file. */
     private fun inSong(context: Context, a: Soundtrack): File? {

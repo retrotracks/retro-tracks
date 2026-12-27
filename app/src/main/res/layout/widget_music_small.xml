@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_music_bg"
+    android:clipToOutline="true">
+    <ImageView
+        android:id="@+id/m_note"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_marginBottom="44dp"
+        android:importantForAccessibility="no"
+        android:padding="16dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_song_note" />
+    <ImageView
+        android:id="@+id/m_cover"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop" />
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="60dp"
+        android:layout_gravity="bottom"
+        android:background="@drawable/widget_music_shade"
+        android:gravity="bottom"
+        android:orientation="horizontal"
+        android:paddingStart="6dp"
+        android:paddingEnd="6dp">
+        <ImageView android:id="@+id/m_previous" style="@style/MusicWidgetButton" android:layout_height="46dp" android:src="@drawable/ic_song_previous" />
+        <ImageView android:id="@+id/m_play" style="@style/MusicWidgetButton" android:layout_height="46dp" android:padding="5dp" android:src="@drawable/ic_song_play" />
+        <ImageView android:id="@+id/m_next" style="@style/MusicWidgetButton" android:layout_height="46dp" android:src="@drawable/ic_song_next" />
+    </LinearLayout>
+</FrameLayout>

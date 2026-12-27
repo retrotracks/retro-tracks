@@ -740,7 +740,7 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
             for (const Heard& t : tunes) another = another && lasting(fresh(h, t), 7);
             if (another) tunes.push_back(std::move(h));
           }
-          tell("  %06x at %.2f, %s = %02x: sends other things, %d tunes after %d", c.function, double(c.time) / kSecond, named(uint32_t(which)).c_str(), own, int(tunes.size()), after);
+          tell("  %06x at %.2f (%llx), %s = %02x: sends other things, %d tunes after %d", c.function, double(c.time) / kSecond, static_cast<unsigned long long>(c.time), named(uint32_t(which)).c_str(), own, int(tunes.size()), after);
           if (tunes.size() >= 3) break;
         }
         if (tunes.size() < 3) continue;

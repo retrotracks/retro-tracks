@@ -56,6 +56,7 @@ sealed interface Screen {
     data class SoundtrackConsole(val system: String) : Screen
     data class Soundtrack(val gameId: Long? = null, val albumId: Long? = null) : Screen
     data class SongList(val id: Long) : Screen
+    data object SoundtrackSearch : Screen
     data object NowPlaying : Screen
     data object SoundtrackSettings : Screen
     data object SoundtrackScan : Screen
@@ -157,6 +158,7 @@ class MainActivity : ComponentActivity() {
         when (intent?.getStringExtra("open")) {
             "nowplaying" -> if (shell.screen != Screen.NowPlaying) shell.open(Screen.NowPlaying)
             "soundtracks" -> shell.home()
+            "favouritesongs" -> shell.open(Screen.SongList(SoundtrackPages.FAVOURITES))
         }
         intent?.removeExtra("open")
     }
@@ -231,6 +233,7 @@ class MainActivity : ComponentActivity() {
                         is Screen.SoundtrackConsole -> SoundtrackConsoleScreen(shell, s.system)
                         is Screen.Soundtrack -> SoundtrackScreen(shell, s.gameId, s.albumId)
                         is Screen.SongList -> SongListScreen(shell, s.id)
+                        Screen.SoundtrackSearch -> SoundtrackSearchScreen(shell)
                         Screen.NowPlaying -> NowPlayingScreen(shell)
                         Screen.SoundtrackSettings -> SoundtrackSettingsScreen(shell)
                         Screen.SoundtrackScan -> SoundtrackScanScreen(shell)

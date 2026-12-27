@@ -110,6 +110,7 @@ struct Book {
   std::unordered_map<std::string, std::string> names;               // by print: real names of songs (knownNames())
   std::set<std::string> loose;                                      // game codes that only homebrew has
   std::set<std::string> altered;                                    // prints of hacks and pirate copies
+  std::unordered_map<std::string, std::string> roms;                // console:crc32 of a cartridge without its file's head -> print
   bool putMove(const std::string& line) {
     const auto parts = split(line, '\t');
     if (line.size() > 2000 || parts.size() < 9 || parts[1].size() != 16 || (parts[4] != "m" && parts[4] != "s" && parts[4] != "j" && parts[4] != "x")) return false;
@@ -130,6 +131,10 @@ struct Book {
       if (had >= music) return false;
     }
     lines[parts[0]] = line;
+    if (parts.size() > 13 && parts[13].size() == 8) {
+      std::string& print = roms[parts[1] + ":" + parts[13]];
+      if (const auto was = lines.find(print); print.empty() || was == lines.end() || std::atoi(split(was->second, '\t')[4].c_str()) < music) print = parts[0];
+    }
     if (parts.size() > 12 && !parts[12].empty()) {
       if (music > given[parts[12]]) given[parts[12]] = music, families[parts[12]] = parts[0];
     }
@@ -327,6 +332,32 @@ void countSolutions(int& in, int& more) {
   more = int(added().lines.size());
 }
 
+std::string knownPrint(Container& container) {
+  {
+    std::lock_guard lock(container.noteLock);
+    if (const auto& kept = container.notes["print"]) return *static_cast<const std::string*>(kept.get());
+  }
+  auto print = std::make_shared<std::string>(gamePrint(container));
+  if (!gUse) return *print;
+  const Book& book = built();
+  bool have = book.lines.count(*print) > 0;
+  if (!have) {
+    std::lock_guard lock(gAddedLock);
+    have = added().lines.count(*print) > 0;
+  }
+  if (!have) for (const char* rom : {"rom.nes", "rom.sfc", "rom.pce", "rom.sgx", "rom.fds"}) {
+    if (!container.find(rom)) continue;
+    const GameIdentity id = gameIdentity(container);
+    const size_t at = id.ids.find("crc32=");
+    const auto found = at == std::string::npos ? book.roms.end() : book.roms.find(id.console + ":" + id.ids.substr(at + 6, 8));
+    if (found != book.roms.end()) *print = found->second;
+    break;
+  }
+  std::lock_guard lock(container.noteLock);
+  container.notes["print"] = print;
+  return *print;
+}
+
 const Solution* solutionFor(Container& container) {
   if (!gUse) return nullptr;
   {
@@ -337,7 +368,7 @@ const Solution* solutionFor(Container& container) {
     }
   }
   auto solution = std::make_shared<Solution>();
-  const std::string print = gamePrint(container);
+  const std::string print = knownPrint(container);
   std::string line;
   auto look = [&](const Book& book, const std::string& key) {
     const auto found = book.lines.find(key);
@@ -379,14 +410,14 @@ const Solution* solutionFor(Container& container) {
 bool hasMusicThere(Container& container) {
   if (!gUse) return false;
   const Book& book = built();
-  const auto own = book.lines.find(gamePrint(container));
+  const auto own = book.lines.find(knownPrint(container));
   return own != book.lines.end() && std::atoi(split(own->second, '\t')[4].c_str()) > 0;
 }
 
 std::vector<Moved> movedIn(Container& container) {
   std::vector<Moved> out;
   if (!gUse) return out;
-  std::vector<std::string> prints = {gamePrint(container)};
+  std::vector<std::string> prints = {knownPrint(container)};
   if (const Solution* s = solutionFor(container); s && s->print != prints[0]) prints.push_back(s->print);
   for (const std::string& print : prints) if (out = movedOf(print); !out.empty()) break;
   return out;
@@ -427,7 +458,8 @@ std::string releaseOf(const std::string& print, const std::string& code) {
 }
 
 std::string releaseLine(Container& container) {
-  const GameIdentity id = gameIdentity(container);
+  GameIdentity id = gameIdentity(container);
+  id.print = knownPrint(container);
   return id.print + "\t" + id.family + "\t" + id.region + "\t" + id.version + "\t" + releaseOf(id.print, id.family);
 }
 

@@ -2679,6 +2679,7 @@ double chipPace(ChipMachine& m, const ChipRecipe& recipe, const ChipSong& song) 
   return search.timed > 0 ? search.steps / search.timed : 0;
 }
 
+
 std::vector<uint8_t> chipSong(ChipMachine& m, const ChipRecipe& recipe, const ChipSong& song) {
   const std::function<bool()> more = [] { return true; };
   Search search(m, more, nullptr);

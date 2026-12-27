@@ -458,6 +458,12 @@ private:
   // --- The sound chips -----------------------------------------------------------------------------------------------
   uint64_t periodA() const { return uint64_t(1024 - ((s.ym[0][0x24] << 2) | (s.ym[0][0x25] & 3))) * 144; }
   uint64_t periodB() const { return uint64_t(256 - s.ym[0][0x26]) * 16 * 144; }
+  std::vector<double> chipTimers() const override {
+    std::vector<double> v;
+    if ((s.ym[0][0x27] & 5) == 5) v.push_back(double(periodA()));
+    if ((s.ym[0][0x27] & 10) == 10) v.push_back(double(periodB()));
+    return v;
+  }
   void timers(uint64_t t) {
     const uint8_t control = s.ym[0][0x27];
     if (s.timerA && t >= s.timerA) {

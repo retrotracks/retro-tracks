@@ -214,6 +214,15 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
     fun group(album: Long): List<Soundtrack> = readableDatabase.rawQuery("""SELECT $albumColumns FROM albums a
         WHERE a.id = ? OR (a.lead = ? AND $official AND a.state = 1) ORDER BY a.nth""", arrayOf("$album", "$album")).all { soundtrack() }
 
+    /** The other copies of the games ([games]) and what they are called: the soundtrack that shows each, and its title. */
+    fun copies(hidden: Boolean = false): List<Pair<Long, String>> = readableDatabase.rawQuery(
+        "SELECT a.lead, a.title FROM albums a WHERE a.lead != 0 AND a.state = 1 AND $official AND (a.hidden = 0 OR ${if (hidden) 1 else 0} = 1)", null).all { getLong(0) to getString(1) }
+    fun titles(): List<Pair<Long, String>> = readableDatabase.rawQuery("SELECT id, title FROM albums", null).all { getLong(0) to getString(1) }
+    /** What every song and jingle in the lists is called, game after game: [each] gets its id, its soundtrack and its name. */
+    fun names(hidden: Boolean, each: (Long, Long, String) -> Unit) = readableDatabase.rawQuery("""SELECT s.id, s.album, $nameSql FROM songs s JOIN albums a ON a.id = s.album
+        WHERE s.gone = 0 AND s.same = 0 AND $official AND ((s.hidden = 0 AND a.hidden = 0) OR ${if (hidden) 1 else 0} = 1) AND a.state = 1 AND COALESCE(s.kind, s.music) IN (1, 2)
+        ORDER BY a.title COLLATE NOCASE, s.album, s.place, s.cut_from""", null).use { c -> while (c.moveToNext()) each(c.getLong(0), c.getLong(1), c.getString(2)) }
+
     /** Files looked through whose game code is not known yet. */
     fun unidentified(): List<Pair<Long, String>> = readableDatabase.rawQuery(
         "SELECT id, path FROM albums WHERE own = 1 AND state = 1 AND family IS NULL", null).all { getLong(0) to getString(1) }
@@ -1125,6 +1134,7 @@ object Soundtracks {
                 read = true
                 val print = if (album.own) runCatching { open.print() }.getOrDefault("") else ""
                 val known = if (album.own) runCatching { open.known() }.getOrDefault(0) else 0
+                if (album.own && i == 0 && print.isNotEmpty() && !run.left) runCatching { SoundTracker.sameGame(context, db.printOf(album.id), print, p.second) }
                 if (album.own && i == 0 && print.isNotEmpty()) synchronized(lock) { if (!run.left) runCatching { db.adopt(album.id, print); db.setPrint(album.id, print) } }
                 // Scanned on this phone before, by a reader that knew as much: that list is as good as the database's.
                 val mine = if (album.own && known < 3 && !fresh) SoundTracker.own(context, print, known, level) else null

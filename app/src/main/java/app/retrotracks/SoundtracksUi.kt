@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -87,12 +89,14 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -341,11 +345,14 @@ fun SoundtrackJobs() {
  * Songs in a list: A (a tap) plays from that song on ([name] is where they are from) or tries a sound, X is a favourite,
  * Select (⋮ by touch) has the rest; a long press ticks songs, to save several at once. [playlist]: its songs can be moved and taken out. [header] is the list's first row.
  * [sectionOf]: which disc or copy of the game a song is from; a small heading stands before each when there are several.
+ * [before], [after]: other rows of the page's own; [begin]: the highlight may start on a song; [onPlay]: what a tap on a song does.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifier = Modifier, showGame: Boolean = false, playlist: Long? = null,
-                 /** How often each was played stands in its line. */ showPlays: Boolean = false, empty: String? = null, sectionOf: ((Song) -> String)? = null, header: (@Composable () -> Unit)? = null) {
+                 /** How often each was played stands in its line. */ showPlays: Boolean = false, empty: String? = null, sectionOf: ((Song) -> String)? = null,
+                 before: (LazyListScope.() -> Unit)? = null, after: (LazyListScope.() -> Unit)? = null, begin: Boolean = true, onFocused: (Long) -> Unit = {}, onPlay: ((Song) -> Unit)? = null,
+                 header: (@Composable () -> Unit)? = null) {
     val c = shell.activity
     val db = remember { Soundtracks.db(c) }
     val scope = rememberCoroutineScope()
@@ -370,6 +377,7 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
     fun play(s: Song) {
         if (!s.music) SoundtrackPlayer.sound(c, s)
         else if (s.hidden) SoundtrackPlayer.play(c, listOf(s), 0, name)
+        else if (onPlay != null) onPlay(s)
         else SoundtrackPlayer.play(c, music, music.indexOfFirst { it.id == s.id }, name)
     }
     // Ticking: a long press ticks a song (with a controller: Select → Select). From then on a tap or A ticks and
@@ -432,6 +440,7 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
         tr("Playlist") to { if (t.isNotEmpty()) listFor = songs.filter { it.id in t }.map { it.id } }), onDone = { ticked = null }) }
     Box(Modifier.weight(1f).fillMaxWidth()) {
     WrapColumn(Modifier.fillMaxSize(), state = listState, bar = !long, contentPadding = PaddingValues(start = 12.dp, end = if (long) 44.dp else 12.dp, bottom = 16.dp)) {
+        before?.invoke(this)
         if (header != null) item(key = "header") { CompositionLocalProvider(LocalBarSide provides (if (long) 32.dp else 0.dp), content = header) }
         if (songs.isEmpty() && empty != null) item(key = "empty") {
             Text(empty, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -443,11 +452,12 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
             else SongRow(s, i + 1, listOfNotNull(tr("Hidden").takeIf { s.hidden }, if (showPlays && s.plays > 0) trPlural(s.plays, "Played once", "Played {1} times", s.plays) else null,
                 if (showGame) games[s.album] else s.artist.ifEmpty { null }).joinToString("  ·  "),
                 s.id == now || s.id == sounding,
-                start = if (focused != null) focused == s.id else header == null && i == 0,
-                onFocus = { focused = s.id }, onPlay = { if (ticked != null) tick(s) else play(s) }, onMenu = { focused = s.id; menuFor = s },
+                start = begin && (if (focused != null) focused == s.id else header == null && i == 0),
+                onFocus = { focused = s.id; onFocused(s.id) }, onPlay = { if (ticked != null) tick(s) else play(s) }, onMenu = { focused = s.id; menuFor = s },
                 onFavourite = { favourite(s) }, ticked = ticked?.contains(s.id), onLong = { focused = s.id; tick(s) },
                 onX = { if (ticked != null) saveTicked() else favourite(s) })
         }
+        after?.invoke(this)
     }
     if (long) FastScroller(lead + rows.size, first = { listState.firstVisibleItemIndex },
         visible = { listState.layoutInfo.visibleItemsInfo.size }, scrollTo = { listState.scrollToItem(it) }, labels = labels, bubbleWidth = 330.dp)
@@ -550,7 +560,7 @@ private fun SongRow(s: Song, place: Int, sub: String?, playing: Boolean, start: 
         Text(songTime(s.seconds), Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelMedium, color = words.dim)
         Icon(if (s.favorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, if (s.favorite) tr("Favourite") else tr("Add to favourites"),
             Modifier.padding(start = 8.dp).size(34.dp).clip(CircleShape).focusProperties { canFocus = false }.clickable(onClick = onFavourite).padding(6.dp),
-            tint = if (s.favorite) (if (chosen) words.ink else MaterialTheme.colorScheme.primary) else words.dim.copy(alpha = 0.6f))
+            tint = if (s.favorite) (if (chosen) words.ink else buttonColor(ButtonColor.HEART) ?: MaterialTheme.colorScheme.primary) else words.dim.copy(alpha = 0.6f))
         if (!pad) Icon(Icons.Filled.MoreVert, tr("More"), Modifier.size(34.dp).clip(CircleShape).focusProperties { canFocus = false }.clickable(onClick = onMenu).padding(6.dp),
             tint = words.dim)
     }
@@ -611,8 +621,8 @@ private fun PartTabs(parts: List<Part>, modifier: Modifier = Modifier) {
 private fun PlayButtons(shell: Shell, music: List<Song>, name: String, start: Boolean, more: @Composable () -> Unit = {}) {
     val c = shell.activity
     Row(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        RoundButton(Icons.Filled.PlayArrow, tr("Play"), ROUND, Modifier.startHere(start), filled = true, enabled = music.isNotEmpty()) { SoundtrackPlayer.play(c, music, 0, name, mix = false) }
-        RoundButton(SongIcons.Shuffle, tr("Shuffle"), ROUND, outlined = true, enabled = music.size > 1) { SoundtrackPlayer.play(c, music, 0, name, mix = true) }
+        RoundButton(Icons.Filled.PlayArrow, tr("Play"), ROUND, Modifier.startHere(start), filled = true, enabled = music.isNotEmpty(), color = ButtonColor.PLAY) { SoundtrackPlayer.play(c, music, 0, name, mix = false) }
+        RoundButton(SongIcons.Shuffle, tr("Shuffle"), ROUND, outlined = true, enabled = music.size > 1, color = ButtonColor.SHUFFLE) { SoundtrackPlayer.play(c, music, 0, name, mix = true) }
         more()
     }
 }
@@ -624,7 +634,7 @@ private val MAKERS = listOf("Nintendo", "Sony", "Sega", "Microsoft", "NEC", "Arc
 
 /** A console on the Consoles tab. */
 private const val BARE_ROW = "consoles-without-music"
-private class ConsoleRow(val id: String, val name: String, val maker: String, val games: Int, val songs: Int, val without: Int = 0, val tunes: Int = 0)
+internal class ConsoleRow(val id: String, val name: String, val maker: String, val games: Int, val songs: Int, val without: Int = 0, val tunes: Int = 0)
 
 /**
  * Soundtracks, laid out as a music app is: Consoles (each opens its games), Games, Tracks (every piece of music) and
@@ -685,9 +695,7 @@ fun SoundtracksScreen(shell: Shell) {
     }
     val owned = counted.orEmpty()
     val consoles = remember(albums, consoleSort, owned) {
-        val rows = albums.orEmpty().groupBy { it.system }.map { (id, l) ->
-            ConsoleRow(id, shell.system(id)?.name ?: id, shell.system(id)?.group.orEmpty(), l.size, l.sumOf { it.music }, tunes = l.sumOf { it.tunes })
-        }
+        val rows = albums.orEmpty().groupBy { it.system }.map { (id, l) -> consoleRow(shell, id, l) }
         fun sorted(rows: List<ConsoleRow>) = when (consoleSort) {
             1 -> rows.sortedBy { it.name.lowercase() }
             2 -> rows.sortedByDescending { it.songs }
@@ -707,6 +715,7 @@ fun SoundtracksScreen(shell: Shell) {
         buildList {
             // (What has a button or a key on the page is not in the menu as well: Y is Now playing; on Tracks, shuffle is at
             // the top right. With a controller the top bar's buttons are not shown and X is Favourite there, so it stays.)
+            if (padMode) add(NavItem("Search", icon = Icons.Outlined.Search, action = { shell.open(Screen.SoundtrackSearch) }))
             if (tab != 2 || padMode) add(NavItem("Shuffle all music", action = { shuffleAll() }))
             if (tab == 0 && consoles.size > 1) add(navChoice("Sort", listOf(0, 1, 2), consoleSort,
                 { when (it) { 0 -> tr("Maker"); 1 -> tr("Name"); else -> tr("Most songs") } }) { consoleSort = it; prefs.edit().putInt("console_sort", it).apply() })
@@ -738,6 +747,7 @@ fun SoundtracksScreen(shell: Shell) {
             TopBar(tr("Retro Tracks"), null) {
                 // Shuffle is where there is something to shuffle: all music on Tracks, a console's or a game's on its own page.
                 if (tab == 2) BarIcon(SongIcons.Shuffle, tr("Shuffle all music")) { shuffleAll() }
+                BarIcon(Icons.Outlined.Search, tr("Search")) { shell.open(Screen.SoundtrackSearch) }
                 BarIcon(Icons.Outlined.Settings, tr("Settings")) { shell.open(Screen.SoundtrackSettings) }
             }
             TabStrip(listOf(
@@ -816,9 +826,15 @@ fun soundtrackGames(db: SoundtrackDb, system: String? = null, hidden: Boolean = 
 /** What a sorting is called ([newest]: the words for [SORT_NEW], which differ from list to list). */
 fun sortName(sort: Int, newest: String) = when (sort) { SORT_NAME -> tr("Song name"); SORT_GAME -> tr("Game name"); SORT_PLAYED -> tr("Most played"); else -> newest }
 
+/** The console [id] with its games [l]. */
+internal fun consoleRow(shell: Shell, id: String, l: List<Soundtrack>): ConsoleRow {
+    val c = shell.activity
+    return ConsoleRow(id, shell.system(id)?.name ?: id, shell.system(id)?.group.orEmpty(), l.size, l.sumOf { it.music }, tunes = l.sumOf { it.tunes })
+}
+
 /** What a console holds: its maker, its games and its songs. */
-private fun consoleSum(r: ConsoleRow, maker: Boolean): String = (if (r.games == 0) listOfNotNull(r.maker.takeIf { maker }?.ifEmpty { null }, tr("No music yet"), trPlural(r.without, "{1} game", "{1} games", r.without))
-    else listOfNotNull(r.maker.takeIf { maker }?.ifEmpty { null }, trPlural(r.games, "{1} game", "{1} games", r.games), songsText(r.songs))).joinToString("  ·  ")
+private fun consoleSum(r: ConsoleRow): String = (if (r.games == 0) listOfNotNull(r.maker.ifEmpty { null }, tr("No music yet"), trPlural(r.without, "{1} game", "{1} games", r.without))
+    else listOfNotNull(r.maker.ifEmpty { null }, trPlural(r.games, "{1} game", "{1} games", r.games), songsText(r.songs))).joinToString("  ·  ")
 
 /** The closed row over the consoles without music. */
 @Composable
@@ -873,14 +889,36 @@ private fun ConsoleTile(r: ConsoleRow, start: Boolean, modifier: Modifier, onFoc
         Box(Modifier.fillMaxWidth().aspectRatio(if (SoundLook.models) 4f / 3f else 2f), contentAlignment = Alignment.Center) {
             ConsolePicture(r.id, r.maker, if (SoundLook.models) Modifier.fillMaxSize() else Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 12.dp))
         }
-        // (A tile is narrow: "Genesis / Mega Drive" is "Genesis" here.)
-        Text(cased(if (r.id == "nes") "NES" else r.name.substringBefore(" / ")), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(cased(consoleSum(r, maker = false)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // Name and counts sit a little into the empty edge under the picture, so the tile is no higher for having two lines of counts.
+        Column(Modifier.fillMaxWidth().raised(if (SoundLook.models) 3.dp else 7.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            // (A tile is narrow: "Genesis / Mega Drive" is "Genesis" here.)
+            FitText(cased(if (r.id == "nes") "NES" else r.name.substringBefore(" / ")), 20.dp, MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold), Modifier.fillMaxWidth())
+            Row(Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                TileCount(tr("Games"), if (r.games > 0) r.games else r.without, Modifier.weight(1f))
+                TileCount(tr("Songs"), r.songs, Modifier.weight(1f))
+            }
+        }
     }
 }
 
+/** One of a tile's two counts: what is counted, and under it how many. */
 @Composable
-private fun ConsoleLine(r: ConsoleRow, start: Boolean, onFocus: () -> Unit, onClick: () -> Unit) {
+private fun TileCount(what: String, n: Int, modifier: Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        FitText(cased(what), 12.dp, MaterialTheme.typography.labelSmall, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FitText(java.text.NumberFormat.getIntegerInstance().format(n), 15.dp, MaterialTheme.typography.labelMedium, Modifier.fillMaxWidth().padding(horizontal = 1.dp))
+    }
+}
+
+/** Moved up by [by], over the end of what is above it; what is below follows. */
+private fun Modifier.raised(by: Dp): Modifier = layout { measurable, constraints ->
+    val p = measurable.measure(constraints)
+    val up = by.roundToPx()
+    layout(p.width, (p.height - up).coerceAtLeast(0)) { p.place(0, -up) }
+}
+
+@Composable
+internal fun ConsoleLine(r: ConsoleRow, start: Boolean, onFocus: () -> Unit, onClick: () -> Unit) {
     val shape = lookShape()
     Row(Modifier.fillMaxWidth().startHere(start).focusRing(shape, zoom = false).onFocusChanged { if (it.isFocused) onFocus() }.clip(shape)
         .clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -888,7 +926,7 @@ private fun ConsoleLine(r: ConsoleRow, start: Boolean, onFocus: () -> Unit, onCl
         else Box(Modifier.width(104.dp).height(34.dp), contentAlignment = Alignment.CenterStart) { ConsolePicture(r.id, r.maker, Modifier.fillMaxSize(), alignment = Alignment.CenterStart) }
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             Text(cased(r.name), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(cased(consoleSum(r, maker = true)),
+            Text(cased(consoleSum(r)),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -920,8 +958,10 @@ fun SoundtrackConsoleScreen(shell: Shell, system: String) {
         val n = withContext(Dispatchers.IO) { Soundtracks.lookThrough(c, shell.db.everything().filter { it.system == system }, again) }
         if (n == 0 && !Soundtracks.running) toast(c, tr("Every {1} game has been looked through already", name))
     }
+    val padMode = LocalPadMode.current
     ScreenMenu(shell, name) {
         buildList {
+            if (padMode) add(NavItem("Search", icon = Icons.Outlined.Search, action = { shell.open(Screen.SoundtrackSearch) }))
             if (system in Soundtracks.OWN) {
                 if (Soundtracks.running) add(NavItem("Stop scanning", action = { Soundtracks.stop() }))
                 else {
@@ -947,7 +987,10 @@ fun SoundtrackConsoleScreen(shell: Shell, system: String) {
         }) {
             // (In a console's look the page is headed as its game list in the Game Room is.)
             val look = LocalConsoleTheme.current
-            TopBar(look?.title ?: name, shell::back, sub = look?.let { name + (albums?.size?.let { n -> "  ·  $n" } ?: "") }) { BarIcon(SongIcons.Shuffle, tr("Shuffle {1} music", name)) { shuffle() } }
+            TopBar(look?.title ?: name, shell::back, sub = look?.let { name + (albums?.size?.let { n -> "  ·  $n" } ?: "") }) {
+                BarIcon(SongIcons.Shuffle, tr("Shuffle {1} music", name)) { shuffle() }
+                BarIcon(Icons.Outlined.Search, tr("Search")) { shell.open(Screen.SoundtrackSearch) }
+            }
             SoundtrackJobs()
             Box(Modifier.weight(1f).fillMaxWidth()) { GamesTab(shell, albums.takeIf { listed != null }, false, 0, false, without) {} }
             MiniPlayer(shell)
@@ -1229,8 +1272,10 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
             Soundtracks.changed()
         }
     }
+    val padMode = LocalPadMode.current
     ScreenMenu(shell, title) {
         buildList {
+            if (padMode) add(NavItem("Search", icon = Icons.Outlined.Search, action = { shell.open(Screen.SoundtrackSearch) }))
             addAll(stopRows(scan = true))
             add(NavItem("Show hidden tracks", checked = showHidden, action = { SoundtrackPages.showHidden = !showHidden }))
             if (album != null && songs.orEmpty().any { it.named }) add(NavItem("Go back to the names found", action = { unnaming = true }))
@@ -1270,6 +1315,7 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
             TopBar(title, shell::back) {
                 val playable = toPlay.filter { !it.hidden }
                 if (playable.size > 1) BarIcon(SongIcons.Shuffle, tr("Shuffle")) { SoundtrackPlayer.play(c, playable, 0, title, mix = true) }
+                BarIcon(Icons.Outlined.Search, tr("Search")) { shell.open(Screen.SoundtrackSearch) }
             }
             SoundtrackJobs()
             val header: @Composable () -> Unit = {
@@ -1285,7 +1331,7 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             PlayButtons(shell, toPlay, title, start = true) {
                                 // Export: the whole soundtrack (sound files, MP3, FLAC, kept in Retro Tracks).
-                                if (toPlay.isNotEmpty()) RoundButton(SongIcons.Export, tr("Export"), ROUND, outlined = true) { album?.let { Export.albums(listOf(it)) } ?: saveSongs(c, music + jingles) }
+                                if (toPlay.isNotEmpty()) RoundButton(SongIcons.Export, tr("Export"), ROUND, outlined = true, color = ButtonColor.OTHER) { album?.let { Export.albums(listOf(it)) } ?: saveSongs(c, music + jingles) }
                             }
                         }
                     }
@@ -1406,8 +1452,10 @@ fun SongListScreen(shell: Shell, id: Long) {
     val showHidden = SoundtrackPages.showHidden
     val shown = songs.orEmpty().filter { showHidden || !it.hidden }
     val music = shown.filter { it.music && !it.hidden }
+    val padMode = LocalPadMode.current
     ScreenMenu(shell, name) {
         buildList {
+            if (padMode) add(NavItem("Search", icon = Icons.Outlined.Search, action = { shell.open(Screen.SoundtrackSearch) }))
             add(navChoice("Sort", listOf(SORT_NEW, SORT_NAME, SORT_GAME, SORT_PLAYED), sort, { sortName(it, tr("Last added first")) }) { sort = it; prefs.edit().putInt("list_sort", it).apply() })
             add(NavItem("Show hidden tracks", checked = showHidden, action = { SoundtrackPages.showHidden = !showHidden }))
             if (!fav) add(NavItem("Rename the playlist", action = { renaming = true }))
@@ -1421,7 +1469,10 @@ fun SongListScreen(shell: Shell, id: Long) {
             if (e.type == KeyEventType.KeyUp && SoundtrackPlayer.now != null) shell.open(Screen.NowPlaying)
             true
         }) {
-            TopBar(name, shell::back) { if (music.size > 1) BarIcon(SongIcons.Shuffle, tr("Shuffle")) { SoundtrackPlayer.play(c, music, 0, name, mix = true) } }
+            TopBar(name, shell::back) {
+                if (music.size > 1) BarIcon(SongIcons.Shuffle, tr("Shuffle")) { SoundtrackPlayer.play(c, music, 0, name, mix = true) }
+                BarIcon(Icons.Outlined.Search, tr("Search")) { shell.open(Screen.SoundtrackSearch) }
+            }
             SoundtrackJobs()
             if (songs == null) Text(tr("Looking…"), Modifier.padding(20.dp))
             else SongListBody(shell, songs.orEmpty(), name, Modifier.weight(1f).fillMaxWidth(), showGame = true, showPlays = sort == SORT_PLAYED, playlist = id.takeIf { !fav },

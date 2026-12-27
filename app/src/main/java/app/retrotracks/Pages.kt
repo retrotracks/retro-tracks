@@ -347,6 +347,8 @@ private fun hintsFor(s: Screen): List<Pair<List<String>, String>> = when {
         listOf("Select") to tr("More"), listOf("Start") to tr("Menu"))
     s is Screen.SongList -> listOf(listOf("A") to tr("Play"), listOf("B") to tr("Back"), listOf("X") to tr("Favourite"), listOf("Y") to tr("Now playing"), listOf("Select") to tr("More"),
         listOf("Start") to tr("Menu"))
+    s == Screen.SoundtrackSearch -> listOf(listOf("A") to tr("Select"), listOf("B") to tr("Back"), listOf("X") to tr("Favourite"), listOf("Y") to tr("Now playing"), listOf("Select") to tr("More"),
+        listOf("Start") to tr("Menu"))
     s == Screen.NowPlaying -> listOf(listOf("A") to tr("Press"), listOf("B") to tr("Back"), listOf("LB", "RB") to tr("Previous/next"), listOf("LT", "RT") to tr("10 seconds"), listOf("X") to tr("Favourite"),
         listOf("Y") to tr("Shuffle"), listOf("Select") to tr("Repeat"), listOf("Start") to tr("Menu"))
     else -> listOf(listOf("A") to tr("Select"), listOf("B") to tr("Back"))

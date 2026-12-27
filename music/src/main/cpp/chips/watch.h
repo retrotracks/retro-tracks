@@ -171,6 +171,7 @@ public:
   // Runs until the game calls this function and stays right there, its return address taken off. False when it does not in time.
   virtual bool arrive(uint32_t function, uint64_t most) { (void)function, (void)most; return false; }
   virtual void still(bool on) = 0;                 // no interrupts from now on (or again)
+  virtual std::vector<double> chipTimers() const { return {}; }  // (the sound chip's own timers, those that run: clocks between two of their turns)
   virtual double pace() const { return 0; }        // clocks between two interrupts of the timer as the game has set it now; 0: none
   // Calls a function out of that rest; false when it did not come back in time.
   virtual bool call(uint32_t function, const uint8_t* registers, uint64_t mapper, uint64_t most) = 0;

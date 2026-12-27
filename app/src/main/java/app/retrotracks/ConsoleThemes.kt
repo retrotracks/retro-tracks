@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -70,6 +71,7 @@ import coil.compose.AsyncImage
 import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -81,18 +83,22 @@ object RoomThemes {
     enum class Face { PIXEL, ROUND, SANS, TECH, CLEAN, SWITCH }
     enum class Head { BAR, STRIPES, BIG, CENTER, TABS, NONE }
     enum class Pick { ARROW, BOX, PILL, BAR, GLOW }
-    enum class Pattern { NONE, GRID, DOTS, DIAG, STARS, WAVES, CHECK, RINGS, SWIRL, TOWERS, CUBES, BUBBLES, VECTOR, WOOD }
+    enum class Pattern { NONE, GRID, DOTS, DIAG, STARS, WAVES, CHECK, RINGS, SWIRL, TOWERS, CUBES, BUBBLES, VECTOR, WOOD, MENU_GRID, BANDS }
 
     class Theme(val bg: List<Int>, val ink: Int, val dim: Int, val hiBg: Int, val hiInk: Int, val accents: List<Int>,
                 val face: Face, val head: Head, val pick: Pick, val pattern: Pattern, val title: String,
                 val radius: Float = 0f, val crt: Boolean = false, val lcd: Boolean = false, val upper: Boolean = false,
-                val patternInk: Int = 0x1FFFFFFF)
+                val patternInk: Int = 0x1FFFFFFF, /** The heading's letters throw a hard shadow. */ val shadow: Boolean = false,
+                /** [accents] are a controller's buttons, red, yellow, green, blue: the pages' own buttons have their colours. */ val buttons: Boolean = false)
 
     private fun t(bg: List<Long>, ink: Long, dim: Long, hiBg: Long, hiInk: Long, accents: List<Long>, face: Face, head: Head, pick: Pick,
                   pattern: Pattern, title: String, radius: Float = 0f, crt: Boolean = false, lcd: Boolean = false, upper: Boolean = false,
-                  patternInk: Long = 0x1FFFFFFF) =
+                  patternInk: Long = 0x1FFFFFFF, shadow: Boolean = false, buttons: Boolean = false) =
         Theme(bg.map { it.toInt() }, ink.toInt(), dim.toInt(), hiBg.toInt(), hiInk.toInt(), accents.map { it.toInt() }, face, head, pick, pattern,
-            title, radius, crt, lcd, upper, patternInk.toInt())
+            title, radius, crt, lcd, upper, patternInk.toInt(), shadow, buttons)
+
+    /** After a console's id: the look it had before its present one. */
+    const val OLD = "_old"
 
     private val THEMES: Map<String, Theme> = mapOf(
         // ---- Retro: old sets, their lines showing ----
@@ -139,8 +145,9 @@ object RoomThemes {
             Face.PIXEL, Head.BAR, Pick.BOX, Pattern.DIAG, "DISK SELECT", crt = true, upper = true, patternInk = 0x14FFE24A),
         "snes" to t(listOf(0xFFDCDCE4, 0xFFB8B8C8), 0xFF2A2440, 0xFF6A6488, 0xFF6A4AA8, 0xFFFFFFFF, listOf(0xFF6A4AA8, 0xFFA89AD8, 0xFFE0E0E8),
             Face.ROUND, Head.BAR, Pick.PILL, Pattern.DOTS, "GAME SELECT", radius = 3f, crt = true, patternInk = 0x146A4AA8),
-        "n64" to t(listOf(0xFF16161C, 0xFF050508), 0xFFF0F0F0, 0xFF9A9AA8, 0xFF2A5AD8, 0xFFFFFFFF, listOf(0xFFE02828, 0xFFF0C020, 0xFF28A848, 0xFF2A5AD8),
-            Face.TECH, Head.TABS, Pick.BOX, Pattern.CUBES, "GAME SELECT", radius = 1f, crt = true, patternInk = 0x14FFFFFF),
+        // (The controller: its grey, and its buttons' red, yellow, green and blue.)
+        "n64" to t(listOf(0xFFBEC2CE, 0xFFACB0BC), 0xFF15161B, 0xFF3E404A, 0xFF0B45A8, 0xFFFFFFFF, listOf(0xFFD81E26, 0xFFFFC20E, 0xFF07804A, 0xFF0B45A8),
+            Face.TECH, Head.TABS, Pick.PILL, Pattern.NONE, "GAME SELECT", radius = 4f, crt = true, buttons = true),
         "n64dd" to t(listOf(0xFF1A1A24, 0xFF0A0A10), 0xFFE8E8F4, 0xFF8A8AA8, 0xFF3A3ADA, 0xFFFFFFFF, listOf(0xFF3A3ADA, 0xFF8A8AA8),
             Face.TECH, Head.BAR, Pick.BAR, Pattern.RINGS, "DISK DRIVE", crt = true, patternInk = 0x183A3ADA),
         "psx" to t(listOf(0xFFE8E8EC, 0xFFC8C8D0), 0xFF1E1E24, 0xFF6A6A74, 0xFF3A3A44, 0xFFFFFFFF, listOf(0xFF28A880, 0xFFE03A4A, 0xFF3A70D8, 0xFFE070B8),
@@ -149,8 +156,9 @@ object RoomThemes {
             Face.PIXEL, Head.BAR, Pick.BAR, Pattern.NONE, "GAME SELECT", crt = true, upper = true),
         "sms" to t(listOf(0xFF0C0C0C, 0xFF000000), 0xFFFFFFFF, 0xFF9A9A9A, 0xFFE01818, 0xFFFFFFFF, listOf(0xFFE01818, 0xFF3A3A3A),
             Face.PIXEL, Head.STRIPES, Pick.BOX, Pattern.GRID, "GAME SELECT", crt = true, upper = true, patternInk = 0x30E01818),
-        "genesis" to t(listOf(0xFF0A0A14, 0xFF000000), 0xFFFFFFFF, 0xFF9A9AB0, 0xFF1E50D8, 0xFFFFFFFF, listOf(0xFF1E50D8, 0xFFE01818, 0xFFFFFFFF),
-            Face.TECH, Head.STRIPES, Pick.BAR, Pattern.DIAG, "SELECT GAME", crt = true, upper = true, patternInk = 0x141E50D8),
+        // (The later boxes: two reds in broad bands, white letters with a hard shadow.)
+        "genesis" to t(listOf(0xFFEA0018, 0xFFCC0009), 0xFFFFFFFF, 0xFFFFE2DE, 0xFFFFFFFF, 0xFFCC0009, listOf(0xFFFFFFFF, 0xFF1E50D8, 0xFFE8BE4A),
+            Face.TECH, Head.BIG, Pick.BAR, Pattern.BANDS, "SELECT GAME", crt = true, upper = true, patternInk = 0xFFCC0009, shadow = true),
         "segacd" to t(listOf(0xFF0A1030, 0xFF02040E), 0xFFE8F0FF, 0xFF8898C8, 0xFF3A78FF, 0xFFFFFFFF, listOf(0xFF3A78FF, 0xFFE01818),
             Face.TECH, Head.BIG, Pick.PILL, Pattern.SWIRL, "CD LIBRARY", radius = 2f, crt = true, patternInk = 0x283A78FF),
         "32x" to t(listOf(0xFF1A0A0A, 0xFF050000), 0xFFFFE6A0, 0xFFC89A4A, 0xFFF0C020, 0xFF1A0A0A, listOf(0xFFF0C020, 0xFFE01818),
@@ -210,8 +218,8 @@ object RoomThemes {
         "pico8" to t(listOf(0xFF1D2B53, 0xFF000000), 0xFFFFF1E8, 0xFF83769C, 0xFFFF004D, 0xFFFFF1E8,
             listOf(0xFFFF004D, 0xFFFFA300, 0xFFFFEC27, 0xFF00E436, 0xFF29ADFF, 0xFFFF77A8),
             Face.PIXEL, Head.STRIPES, Pick.BAR, Pattern.NONE, "CARTS", upper = true),
-        "nds" to t(listOf(0xFFF4F6F8, 0xFFDDE2E8), 0xFF2A3038, 0xFF7A8490, 0xFF3A8AE0, 0xFFFFFFFF, listOf(0xFF3A8AE0, 0xFFC8D0D8),
-            Face.CLEAN, Head.BAR, Pick.PILL, Pattern.GRID, "GAME CARDS", radius = 3f, patternInk = 0x103A8AE0),
+        "nds" to t(listOf(0xFFFFFFFF, 0xFFE3E3E3), 0xFF1C2026, 0xFF565C64, 0xFF3A8AE0, 0xFFFFFFFF, listOf(0xFF3A8AE0, 0xFFC8D0D8),
+            Face.CLEAN, Head.BAR, Pick.PILL, Pattern.MENU_GRID, "GAME CARDS", radius = 1.5f, patternInk = 0xFFC2C2C2),
         "n3ds" to t(listOf(0xFFE8EAEE, 0xFFC8CCD4), 0xFF2A2E36, 0xFF7A808A, 0xFFE8404A, 0xFFFFFFFF, listOf(0xFFE8404A, 0xFF9AA0AA),
             Face.ROUND, Head.BAR, Pick.BOX, Pattern.DOTS, "GAMES", radius = 3f, patternInk = 0x12000000),
         "psp" to t(listOf(0xFF3A1A6A, 0xFF0A0420), 0xFFFFFFFF, 0xFFB8A8E0, 0x33FFFFFF, 0xFFFFFFFF, listOf(0xFFFFFFFF),
@@ -253,6 +261,13 @@ object RoomThemes {
             Face.PIXEL, Head.NONE, Pick.BAR, Pattern.NONE, "DIR GAMES", crt = true, upper = true),
         "win98" to t(listOf(0xFF008080, 0xFF006E6E), 0xFFFFFFFF, 0xFFC8E8E8, 0xFF000080, 0xFFFFFFFF, listOf(0xFF000080, 0xFFC0C0C0),
             Face.SANS, Head.BAR, Pick.BAR, Pattern.NONE, "MY GAMES", crt = true),
+        // ---- Looks that a console had before: still in the list of looks, no longer any console's own ----
+        "n64$OLD" to t(listOf(0xFF16161C, 0xFF050508), 0xFFF0F0F0, 0xFF9A9AA8, 0xFF2A5AD8, 0xFFFFFFFF, listOf(0xFFE02828, 0xFFF0C020, 0xFF28A848, 0xFF2A5AD8),
+            Face.TECH, Head.TABS, Pick.BOX, Pattern.CUBES, "GAME SELECT", radius = 1f, crt = true, patternInk = 0x14FFFFFF),
+        "genesis$OLD" to t(listOf(0xFF0A0A14, 0xFF000000), 0xFFFFFFFF, 0xFF9A9AB0, 0xFF1E50D8, 0xFFFFFFFF, listOf(0xFF1E50D8, 0xFFE01818, 0xFFFFFFFF),
+            Face.TECH, Head.STRIPES, Pick.BAR, Pattern.DIAG, "SELECT GAME", crt = true, upper = true, patternInk = 0x141E50D8),
+        "nds$OLD" to t(listOf(0xFFF4F6F8, 0xFFDDE2E8), 0xFF2A3038, 0xFF7A8490, 0xFF3A8AE0, 0xFFFFFFFF, listOf(0xFF3A8AE0, 0xFFC8D0D8),
+            Face.CLEAN, Head.BAR, Pick.PILL, Pattern.GRID, "GAME CARDS", radius = 3f, patternInk = 0x103A8AE0),
     )
 
     private val DEFAULT = t(listOf(0xFF22262E, 0xFF0E1014), 0xFFF0F2F6, 0xFF9098A8, 0xFF4A7AE0, 0xFFFFFFFF, listOf(0xFF4A7AE0),
@@ -482,6 +497,13 @@ internal fun rowColors(th: RoomThemes.Theme, s: ColorScheme): Pair<Color, Color>
     else -> s.onPrimary to s.primary
 }
 
+/** What the four colours of a controller's buttons stand for on the pages, in the order of the look's accents. */
+enum class ButtonColor { HEART, SHUFFLE, PLAY, OTHER }
+
+/** The colour of a page's button in a look with a controller's colours (null: the look has none, the button is as ever). */
+@Composable
+fun buttonColor(b: ButtonColor?): Color? = LocalConsoleTheme.current?.takeIf { it.buttons && b != null }?.accents?.getOrNull(b!!.ordinal)?.let { Color(it) }
+
 /** The colours of a row's words, and whether an arrow points at it. */
 class RowInk(val ink: Color, val dim: Color, val arrow: Boolean = false)
 
@@ -502,7 +524,8 @@ fun rowInk(chosen: Boolean): RowInk {
 @Composable
 fun Modifier.picked(chosen: Boolean, shape: Shape): Modifier {
     val th = LocalConsoleTheme.current ?: return this
-    if (!chosen) return this
+    // (Over a grid every row has its paper: the lines pass behind the words.)
+    if (!chosen) return if (th.pattern == RoomThemes.Pattern.MENU_GRID) this.menuBox(shape) else this
     val main = MaterialTheme.colorScheme.primary
     return when (th.pick) {
         RoomThemes.Pick.ARROW -> this
@@ -511,6 +534,10 @@ fun Modifier.picked(chosen: Boolean, shape: Shape): Modifier {
         else -> this.background(main, shape)
     }
 }
+
+/** A row as a box of that menu: white running into grey, in a thin line. */
+private fun Modifier.menuBox(shape: Shape): Modifier = this.padding(vertical = 1.dp)
+    .background(Brush.verticalGradient(listOf(Color(0xF2FFFFFF), Color(0xF2E4E4E4))), shape).border(1.dp, Color(0xFFA6A6A6), shape)
 
 /** The arrow of looks that point at the chosen line. */
 @Composable
@@ -541,14 +568,14 @@ fun ConsoleHead(th: RoomThemes.Theme, title: String, sub: String?, onBack: (() -
             Row(Modifier.fillMaxWidth().heightIn(min = if (sub == null) 44.dp else 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (onBack != null && !pad) BarIcon(Icons.AutoMirrored.Outlined.ArrowBack, tr("Back"), onClick = onBack) else Spacer(Modifier.width(if (pad) 12.dp else 8.dp))
                 if (th.head == RoomThemes.Head.TABS) Row(Modifier.padding(start = 4.dp, end = 4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    for (c in th.accents) Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.dp)).background(Color(c)))
+                    for (c in th.accents) Box(Modifier.size(11.dp).clip(RoundedCornerShape(if (th.buttons) 6.dp else 2.dp)).background(Color(c)))
                 }
                 val centred = th.head == RoomThemes.Head.CENTER
                 Column(Modifier.weight(1f).padding(horizontal = 6.dp), horizontalAlignment = if (centred) Alignment.CenterHorizontally else Alignment.Start) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (centred) Box(Modifier.width(26.dp).height(2.dp).background(Color(first)))
                         Text(cased(tr(title)), Modifier.weight(1f, fill = false).padding(horizontal = if (centred) 10.dp else 0.dp),
-                            style = if (th.head == RoomThemes.Head.BIG) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
+                            style = (if (th.head == RoomThemes.Head.BIG) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium).let { if (th.shadow) it.copy(shadow = Shadow(Color.Black, Offset(5f, 5f), 0.5f)) else it },
                             fontWeight = if (th.head == RoomThemes.Head.NONE) null else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (centred) Box(Modifier.width(26.dp).height(2.dp).background(Color(first)))
                     }
@@ -705,6 +732,27 @@ internal fun DrawScope.pattern(th: RoomThemes.Theme, u: Float, t: Float) {
             for (k in -8..8) drawLine(c, Offset(w / 2 + k * w * 0.02f, hy), Offset(w / 2 + k * w * 0.16f, h), strokeWidth = u * 0.2f)
             var y = hy; var s = u * 0.8f
             while (y < h) { drawLine(c, Offset(0f, y), Offset(w, y), strokeWidth = u * 0.2f); y += s; s *= 1.35f }
+        }
+        RoomThemes.Pattern.MENU_GRID -> {
+            // Paper with a fine stripe on every third line, and a grid of 48 with a dot where its lines cross: 256 wide, as that screen was.
+            val p = max(1f, (min(w, h) / 256f).roundToInt().toFloat()); val s = p * 48f
+            drawRect(Color.White)
+            var y = ((h / 2f) % (p * 3f)).roundToInt() - p * 3f
+            while (y < h) { drawRect(Color(0xFFEAEAEA), Offset(0f, y), Size(w, p)); y += p * 3f }
+            val x0 = ((w / 2f) % s).roundToInt() - p / 2f; val y0 = ((h / 2f) % s).roundToInt() - p / 2f
+            var x = x0; while (x < w) { drawRect(c, Offset(x, 0f), Size(p, h)); x += s }
+            y = y0; while (y < h) { drawRect(c, Offset(0f, y), Size(w, p)); y += s }
+            y = y0; while (y < h) { x = x0; while (x < w) { drawRect(lerp(c, Color.Black, 0.14f), Offset(x - p, y - p), Size(p * 3f, p * 3f)); x += s }; y += s }
+        }
+        RoomThemes.Pattern.BANDS -> {
+            // Two colours in broad slanting bands, from edge to edge.
+            drawRect(Color(th.bg.first()))
+            val s = u * 40f; val rise = w * 0.84f
+            var y = -rise
+            while (y < h + rise) {
+                drawPath(Path().apply { moveTo(0f, y + rise); lineTo(w, y); lineTo(w, y + s / 2f); lineTo(0f, y + rise + s / 2f); close() }, c)
+                y += s
+            }
         }
         RoomThemes.Pattern.WOOD -> {
             // A wood-grain band across the top, under the heading.

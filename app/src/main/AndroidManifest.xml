@@ -49,6 +49,19 @@
         </activity>
 
         <service android:name=".SoundtrackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+        <!-- The music's buttons on the home screen. -->
+        <receiver android:name=".MusicWidget" android:exported="false" android:label="@string/w_music">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_music_info" />
+        </receiver>
+        <receiver android:name=".MusicSmallWidget" android:exported="false" android:label="@string/w_music_small">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_music_small_info" />
+        </receiver>
+        <receiver android:name=".FavoriteSongsWidget" android:exported="false" android:label="@string/w_music_tile">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_music_tile_info" />
+        </receiver>
         <service android:name=".MusicJobService" android:exported="false" android:foregroundServiceType="dataSync|specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Looks through the user's own games for music and saves songs, at the user's request, for as long as the collection takes" />
         </service>

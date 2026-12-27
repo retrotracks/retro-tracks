@@ -98,6 +98,11 @@ object SoundShare {
         if (games.isEmpty() && marks.isEmpty()) return false
         // (Found by an app that had no tracker yet: the line lies with the finds.)
         if (games.any { it.state == 1 && it.line.isEmpty() }) SoundFinds.lines(app).let { l -> games = games.map { g -> if (g.state == 1 && g.line.isEmpty()) g.copy(line = l[g.print].orEmpty()) else g } }
+        // (Still none: its songs' names say nothing without the places they lie in. It goes along once it has been scanned again.)
+        games.filter { it.state == 1 && it.line.isEmpty() }.takeIf { it.isNotEmpty() }?.let { lost ->
+            SoundTracker.shared(app, lost, emptyList()); games = games - lost.toSet()
+            if (games.isEmpty() && marks.isEmpty()) return true
+        }
         val version = NewVersions.installed(app).second; val base = SoundBase.info(app).version
         var body: ByteArray
         while (true) {

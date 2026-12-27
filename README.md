@@ -8,7 +8,7 @@ one long list, in playlists. From the NES to the Switch.
 <p align="center">
   <img src="docs/screenshots/consoles.jpg" width="23%" alt="The consoles with their songs">
   <img src="docs/screenshots/songs.jpg" width="23%" alt="The songs of Chrono Trigger">
-  <img src="docs/screenshots/playing-genesis.jpg" width="23%" alt="Green Hill Zone playing, with a video of the game">
+  <img src="docs/screenshots/playing-genesis.jpg" width="23%" alt="A song playing in the Genesis look, with a visualizer">
   <img src="docs/screenshots/playing-game-boy.jpg" width="23%" alt="Pallet Town playing, with the Green Screen visualizer">
 </p>
 
@@ -16,7 +16,7 @@ one long list, in playlists. From the NES to the Switch.
 - **Private.** No account needed, no ads, no tracking. What goes over the internet, and when, is [listed below](#what-goes-online).
 - **Plays as the console did**: the consoles' sound chips and the games' own sound programs are run, not recorded.
 - **One entry per game.** Other versions, further discs and ROM hacks are listed inside it, with only the songs that are new.
-- Shuffle, playlists, favourites, a queue, playing with the screen off, controls on the lock screen.
+- Search, shuffle, playlists, favourites, a queue, playing with the screen off, controls on the lock screen and widgets.
 - Export to MP3 or FLAC with names and box art, or keep a game's music without the game.
 - Retro visualizers. Works with a controller, too.
 
@@ -118,7 +118,8 @@ is sent: [here is exactly what is](#sharing-what-your-phone-finds).
 ### A look for every console
 
 Each console's games come in its own colors, type and background, and Now playing changes with the song. Under **Settings → Theme** you can also
-use one console's look for the whole app, or choose **Custom** with two colors of your own.
+use one console's look for the whole app, or choose **Custom** with two colors of your own. When a console gets a new look, its earlier one stays
+in that list as "(old)".
 
 <p align="center">
   <img src="docs/screenshots/playing-genesis.jpg" width="23%" alt="Genesis">
@@ -149,11 +150,26 @@ drawn after old games and hardware, and they move to the music. **Match the cons
 ### A real music library
 
 - Browse by console, game or song, or shuffle everything. Swipe sideways to change tabs.
+- **Search** with the magnifying glass at the top of every list: consoles, games, tracks and playlists in one list. Only what has
+  every word you type is shown, so a game's name and a song's name together find that one song.
 - Playlists, favourites, a queue, and sorting by name, newest or most played.
 - Music, jingles and sound effects have tabs of their own. If a song is in the wrong one, hold it and move it; you can rename or hide it, too.
 - Many songs have their real names, from the app's own list. Nothing has to be looked up.
 - Discs, other versions and ROM hacks are listed inside their game, with only the songs that are new. **Hide ROM hacks** leaves the hacks out.
 - Plays with the screen off, with controls on the lock screen. Works with a controller, too.
+
+### On the home screen
+
+Hold an empty spot on the home screen, choose **Widgets**, then Retro Tracks. There are three:
+
+- **Music controls**: the song on its box art, with previous, play, next, favourite and shuffle
+- **Small music controls**: a square with previous, play and next on the box art
+- **Favourite songs**: one button that plays your Favourites, shuffled
+
+<p align="center">
+  <img src="docs/screenshots/search.jpg" width="30%" alt="A search, with games and tracks">
+  <img src="docs/screenshots/widgets.jpg" width="30%" alt="The three widgets on a home screen">
+</p>
 
 ### Take the music with you
 

@@ -43,6 +43,9 @@ struct Solution {
 
 // What is known of this game, null when nothing is.
 const Solution* solutionFor(Container& container);
+// The print the database knows this game by: its own (gamePrint), or, for a cartridge whose file has another head in front of
+// the same game (NES files above all), that of the file we scanned.
+std::string knownPrint(Container& container);
 // Is this very release in the database, with music? Then it is only ever read from there: no scan writes it anew.
 bool hasMusicThere(Container& container);
 // Lists its tracks from that. False: they are not where the database says.
