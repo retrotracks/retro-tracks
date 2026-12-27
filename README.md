@@ -6,10 +6,10 @@ An Android app that finds the music inside your own games and plays it like a mu
 one long list, in playlists. From the NES to the Switch.
 
 <p align="center">
-  <img src="docs/screenshots/consoles.jpg" width="24%" alt="The consoles with their songs">
-  <img src="docs/screenshots/songs.jpg" width="24%" alt="The songs of Chrono Trigger">
-  <img src="docs/screenshots/playing-genesis.jpg" width="24%" alt="Green Hill Zone playing, with a video of the game">
-  <img src="docs/screenshots/playing-game-boy.jpg" width="24%" alt="Pallet Town playing, with the Green Screen visualizer">
+  <img src="docs/screenshots/consoles.jpg" width="23%" alt="The consoles with their songs">
+  <img src="docs/screenshots/songs.jpg" width="23%" alt="The songs of Chrono Trigger">
+  <img src="docs/screenshots/playing-genesis.jpg" width="23%" alt="Green Hill Zone playing, with a video of the game">
+  <img src="docs/screenshots/playing-game-boy.jpg" width="23%" alt="Pallet Town playing, with the Green Screen visualizer">
 </p>
 
 - **Your games stay as they are.** They are only read. Nothing is written into your game folders.
@@ -121,10 +121,10 @@ Each console's games come in its own colors, type and background, and Now playin
 use one console's look for the whole app, or choose **Custom** with two colors of your own.
 
 <p align="center">
-  <img src="docs/screenshots/playing-genesis.jpg" width="24%" alt="Genesis">
-  <img src="docs/screenshots/playing-game-boy.jpg" width="24%" alt="Game Boy">
-  <img src="docs/screenshots/playing-super-nintendo.jpg" width="24%" alt="Super Nintendo">
-  <img src="docs/screenshots/playing-nintendo-64.jpg" width="24%" alt="Nintendo 64">
+  <img src="docs/screenshots/playing-genesis.jpg" width="23%" alt="Genesis">
+  <img src="docs/screenshots/playing-game-boy.jpg" width="23%" alt="Game Boy">
+  <img src="docs/screenshots/playing-super-nintendo.jpg" width="23%" alt="Super Nintendo">
+  <img src="docs/screenshots/playing-nintendo-64.jpg" width="23%" alt="Nintendo 64">
 </p>
 
 - Consoles as a list or a grid, with their logos or as 3D models
@@ -133,10 +133,10 @@ use one console's look for the whole app, or choose **Custom** with two colors o
 - **Retro CRT**: scan lines over the whole app, like an old TV (on at first)
 
 <p align="center">
-  <img src="docs/screenshots/themes.jpg" width="24%" alt="The list of themes">
-  <img src="docs/screenshots/consoles-3d.jpg" width="24%" alt="The consoles as 3D models">
-  <img src="docs/screenshots/games.jpg" width="24%" alt="Super Nintendo games, three in a row">
-  <img src="docs/screenshots/songs-nes.jpg" width="24%" alt="Mega Man 2 in the NES look">
+  <img src="docs/screenshots/themes.jpg" width="23%" alt="The list of themes">
+  <img src="docs/screenshots/consoles-3d.jpg" width="23%" alt="The consoles as 3D models">
+  <img src="docs/screenshots/games.jpg" width="23%" alt="Super Nintendo games, three in a row">
+  <img src="docs/screenshots/songs-nes.jpg" width="23%" alt="Mega Man 2 in the NES look">
 </p>
 
 ### Visualizers and game videos
