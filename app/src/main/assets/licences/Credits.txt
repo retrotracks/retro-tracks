@@ -53,6 +53,11 @@ work of many others. What follows is in the app, with its licence and what was c
       WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE
       OR PERFORMANCE OF THIS SOFTWARE.
 
+## Song names
+
+Most real song names come from people who listened and wrote them down over many years, above all the communities of
+Zophar's Domain (https://www.zophar.net) and VGMRips (https://vgmrips.net). Thank you.
+
 ## The app
 
 - AndroidX, Jetpack Compose, Kotlin and kotlinx.coroutines, Apache-2.0, and Coil

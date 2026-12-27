@@ -22,7 +22,8 @@ SnesFinds snesCarry(SnesMachine& a, const std::vector<SnesRecipe>& ways, const s
   auto tell = [&](const char* format, auto... values) {
     if (!say) return;
     char line[300];
-    std::snprintf(line, sizeof line, format, values...);
+    if constexpr (sizeof...(values) == 0) std::snprintf(line, sizeof line, "%s", format);
+    else std::snprintf(line, sizeof line, format, values...);
     say(line);
   };
   Asker there(a, more), here(b, more);

@@ -48,6 +48,8 @@ object MusicNative {
     external fun gamePrint(album: Long): String
     /** Which game it is: print, family, region, version, known (0, 1, 2 = as a hack), a relative known (0, 1), title. */
     external fun release(album: Long): ByteArray
+    /** What the database says now of games looked through before, by print and family: known, a relative known, title; a line each. */
+    external fun releases(prints: Array<String>, families: Array<String>): ByteArray
     /** Real names of the songs of the game with this print, a line each: seconds, the reader's name, the real one. */
     external fun knownNames(print: String): ByteArray?
     /** For each game's print a number that changes with its finished song list (0: the database has none). */

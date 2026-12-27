@@ -226,6 +226,16 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
         }, "id = ?", arrayOf("$album"))
     }
 
+    /** Notes what a newer database says of the games looked through before: some were not known then, some are known as hacks now. */
+    fun knowAgain() {
+        val all = readableDatabase.rawQuery("SELECT id, print, COALESCE(family, ''), release, relative, called FROM albums WHERE own = 1 AND state = 1 AND family IS NOT NULL AND print != ''", null)
+            .all { listOf(getString(0), getString(1), getString(2), "${getInt(3)}\t${getInt(4)}\t${getString(5)}") }
+        for (part in all.chunked(500)) {
+            val now = String(app.retrotracks.music.MusicNative.releases(part.map { it[1] }.toTypedArray(), part.map { it[2] }.toTypedArray())).split('\n')
+            if (now.size == part.size) several { for ((a, line) in part.zip(now)) if (line != a[3]) setRelease(a[0].toLong(), listOf("", a[2], "", "") + line.split('\t')) }
+        }
+    }
+
     // (Not the helper's own lock: the player and the pages would wait for the database all that while.)
     private val arranging = Any()
     /** Works out which soundtracks are of one game, and which of their songs are repeats. */

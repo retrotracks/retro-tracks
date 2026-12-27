@@ -13,7 +13,9 @@ import kotlin.math.abs
  *
  * Two files are the same game when they have the same title, or when they carry the same game code (a hack keeps the one of
  * the game it was made from) and have music in common: some codes are shared by games that have nothing to do with each
- * other. Two official games of one region with different titles stay two (Pokemon Black and White).
+ * other. Two official games of one region with different titles stay two (Pokemon Black and White). A hack that is still
+ * alone (many consoles' games carry no code) goes with the game that has most of its music, or whose title its name begins
+ * with ("Metroid - Rogue Dawn").
  */
 object SoundGroups {
     /** One file's soundtrack, as far as it matters here. */
@@ -31,8 +33,8 @@ object SoundGroups {
     /** Consoles whose cartridges are told by a name inside, which other games may share, and not by a code. */
     private val BY_NAME = setOf("snes", "sfc", "gb", "gbc")
 
-    private val HACK = Regex("""\bhack\b|\bhacked\b|\[h\d*\w?]|\(pirate\)|\bromhack\b|\[b\d*]""", RegexOption.IGNORE_CASE)
-    private val TRANSLATED = Regex("""\[t[+-]?[a-z]{2,}|\(t[+-]?en|translat""", RegexOption.IGNORE_CASE)
+    private val HACK = Regex("""(?<!dot )(?<!\.)\bhack\b|\bhacked\b|\[h\d*\w?]|\(pirate\)|\bromhack\b|\[b\d*]""", RegexOption.IGNORE_CASE)
+    private val TRANSLATED = Regex("""\[t[+-]?[a-z]{2,}|\(t[+-]?en|translat|[(\[]eng(lish)?\b""", RegexOption.IGNORE_CASE)
     private val OFFICIAL = Regex("""\((USA|World|Europe|Japan|Asia|Australia|Brazil|Canada|China|France|Germany|Italy|Korea|Netherlands|Spain|Sweden|Taiwan|UK|Scandinavia)\b[^)]*\)|\[!]""")
     private val EARLY = Regex("""\((Beta|Proto|Demo|Sample|Kiosk|Possible Proto|Debug)\b""", RegexOption.IGNORE_CASE)
 
@@ -43,9 +45,9 @@ object SoundGroups {
         return when {
             !e.own -> false
             e.known == 1 -> false
-            e.known == 2 || folder.equals("Hacks", true) -> true
+            folder.equals("Hacks", true) || HACK.containsMatchIn(name) -> true
             folder.equals("Translations", true) || TRANSLATED.containsMatchIn(name) -> false
-            HACK.containsMatchIn(name) -> true
+            e.known == 2 -> true
             else -> e.system in COMPLETE && e.relative && !OFFICIAL.containsMatchIn(name)
         }
     }
@@ -62,6 +64,14 @@ object SoundGroups {
         t = t.replace(Regex("""^(.*?), (the|a|an)\b"""), "$2 $1").replace(Regex("""^\s*(the|a|an)\s+"""), "")
         return t.filter { it.isLetterOrDigit() }
     }
+
+    /** A title's words, without tags and an article: what a hack's name can begin with. */
+    private fun words(title: String): List<String> {
+        val t = java.text.Normalizer.normalize(title.replace(Regex("""[(\[][^)\]]*[)\]]"""), " "), java.text.Normalizer.Form.NFD).replace(Regex("""[\p{Mn}']+"""), "").lowercase()
+        return Regex("[a-z0-9]+").findAll(t.replace(Regex("""^(.*?), (the|a|an)\b"""), "$1")).map { ROMAN[it.value] ?: it.value }.toList().let { if (it.size > 1 && it[0] in setOf("the", "a", "an")) it.drop(1) else it }
+    }
+    private val ROMAN = mapOf("ii" to "2", "iii" to "3", "iv" to "4", "vi" to "6", "vii" to "7", "viii" to "8", "ix" to "9")
+    private val NUMBER = Regex("[0-9]+|[ivx]+")
 
     private val PLACES = Regex("""USA|World|Europe|Japan|Asia|Australia|Brazil|Canada|China|France|Germany|Italy|Korea|Netherlands|Spain|Sweden|Taiwan|UK|Scandinavia""")
     /** The regions a file's name gives. ("World": all of them.) */
@@ -116,6 +126,29 @@ object SoundGroups {
                     if (to != null && to.second >= enough) join(to.first.id, e.id) else firsts += e
                 }
             }
+            // A hack that is still alone (NES and Genesis games carry no code): the game that has most of its songs, if that is
+            // a good part of them, else the one whose whole title its name begins with (the longest; "Zelda 2" is not "Zelda").
+            val alone = l.groupingBy { find(it.id) }.eachCount()
+            // (Not pirate games: they are games of their own that borrowed the music.)
+            val lost = l.filter { hacks[it.id] == true && alone[find(it.id)] == 1 && !File(it.path).name.contains("(pirate", true) }
+            if (lost.isEmpty()) continue
+            val titled = HashMap<List<String>, Long>()
+            for (e in l) if (hacks[e.id] != true) for (t in setOf(e.title, if (e.known == 1) e.called else "")) words(t).let { if (it.sumOf(String::length) >= 5) titled.putIfAbsent(it, e.id) }
+            // ("Zelda II - The Adventure of Link" is also "Zelda II", which "Zelda 2 Redux" begins with.)
+            for (e in l) if (hacks[e.id] != true && " - " in e.title) words(e.title.substringBefore(" - ")).let { if (it.size > 1 && NUMBER.matches(it.last())) titled.putIfAbsent(it, e.id) }
+            fun named(e: Entry): Long? {
+                val w = words(File(e.path).nameWithoutExtension)
+                return (w.size - 1 downTo 1).firstNotNullOfOrNull { n -> if (NUMBER.matches(w[n])) null else titled[w.take(n)] }
+            }
+            val at = HashMap<Int, ArrayList<Piece>>()
+            for (e in l) if (hacks[e.id] != true) for (s in songs(e.id)) if (s.seconds >= 5) at.getOrPut((s.seconds * 10).toInt()) { ArrayList(2) } += Piece(s.id, e.id, "", "", s.seconds, s.gain)
+            for (e in lost) {
+                val own = songs(e.id).filter { it.seconds >= 5 }
+                val hits = HashMap<Long, Int>()
+                for (s in own) { val k = (s.seconds * 10).toInt(); (k - 1..k + 1).flatMap { i -> at[i].orEmpty().filter { same(it, s) } }.map { it.album }.toSet().forEach { hits.merge(it, 1, Int::plus) } }
+                val best = hits.maxWithOrNull(compareBy({ it.value }, { -it.key }))
+                if (best != null && best.value >= 3 && best.value >= own.size * 0.3) join(best.key, e.id) else named(e)?.let { join(it, e.id) }
+            }
         }
         val out = HashMap<Long, Place>()
         for ((_, group) in entries.groupBy { find(it.id) }) {
@@ -157,17 +190,17 @@ object SoundGroups {
         val app = context.applicationContext
         // (While games are being looked through, not after every one.)
         if (busy || (Soundtracks.running && android.os.SystemClock.elapsedRealtime() - done < 12000)) return
-        // (A new build may know more games, and more about them.)
-        val built = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime }.getOrDefault(0L)
-        val fresh = Soundtracks.prefs(app).getLong("groups_built", 0L) != built
         busy = true
         kotlin.concurrent.thread(name = "soundtrack groups", priority = Thread.MIN_PRIORITY) {
             try {
                 val db = Soundtracks.db(app)
+                val built = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime }.getOrDefault(0L).toString() + "/" + SoundBase.info(app).version
+                val fresh = Soundtracks.prefs(app).getString("groups_known", "") != built
                 val todo = if (Soundtracks.running) emptyList() else db.unidentified()
                 if (todo.isEmpty() && !fresh && !Soundtracks.prefs(app).getBoolean("groups_stale", true)) return@thread
-                Soundtracks.prefs(app).edit().putBoolean("groups_stale", false).putLong("groups_built", built).apply()
+                Soundtracks.prefs(app).edit().putBoolean("groups_stale", false).putString("groups_known", built).apply()
                 val began = android.os.SystemClock.elapsedRealtime()
+                if (fresh) runCatching { db.knowAgain() }.onFailure { android.util.Log.w("Soundtracks", "groups: what the database knows: $it") }
                 db.arrange()
                 android.util.Log.i("Soundtracks", "groups worked out in ${android.os.SystemClock.elapsedRealtime() - began} ms, ${todo.size} files to identify")
                 Soundtracks.changed()

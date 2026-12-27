@@ -86,6 +86,8 @@ std::string knownNames(const std::string& print);
 // Which game this is, for lists that show a game once: print, family, region, version, whether this very release is known
 // (1; 2: as a hack or a pirate copy), whether another release of the game is (1), the game's title there.
 std::string releaseLine(Container& container);
+// The last three of these for a game looked through before, by its print and family (a newer database may know it now).
+std::string releaseOf(const std::string& print, const std::string& family);
 // The database in use: the one built in, or a newer one from a file (tools/soundtracks/release.py makes it, the app fetches
 // it). `needs`: the ways of reading it speaks of; one that needs more than this reader's kWays is not taken.
 constexpr int kWays = 2;

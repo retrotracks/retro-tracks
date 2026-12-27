@@ -8,6 +8,7 @@ one long list, in playlists. From the NES to the Switch.
 - **Your games stay as they are.** They are only read. Nothing is written into your game folders.
 - **Private.** No account needed, no ads, no tracking. What goes over the internet, and when, is [listed below](#what-goes-online).
 - **Plays as the console did**: the consoles' sound chips and the games' own sound programs are run, not recorded.
+- **One entry per game.** Other versions, further discs and ROM hacks are listed inside it, with only the songs that are new.
 - Shuffle, playlists, favourites, a queue, playing with the screen off, controls on the lock screen.
 - Export to MP3 or FLAC with names and box art, or keep a game's music without the game.
 - Retro visualizers. Works with a controller, too.
@@ -122,6 +123,9 @@ Off until you turn it on: Settings, **Share my scans**. Then the app sends, on W
 No music, no part of a game, no file names or folders of yours, no playlists or play counts, nothing about you or your phone. A random
 number goes along, so that one phone counts once. A find is only used when two phones agree on it or our own scan does.
 
+It goes to a small mailbox at Cloudflare, whose program is [part of this project](tools/share/worker.js). It keeps the
+parcel and the time, not the internet address it came from. (Cloudflare itself sees that address, as every host does.)
+
 "Share as a file" makes the same kind of list as a text file, to look at or to attach to an issue.
 
 ## What goes online
@@ -131,7 +135,7 @@ number goes along, so that one phone counts once. A find is only used when two p
 | A game's title, to libretro's and GitHub's servers, for its box art | when a game is shown | Automatic box art (on) |
 | File name, size and checksum, to ScreenScraper | when you press Scrape | |
 | A look for newer versions, at this project's page | when you open Check for updates | |
-| What your scans found | after a scan, on Wi-Fi | Share my scans (off) |
+| What your scans found, to this project's mailbox at Cloudflare | after a scan, on Wi-Fi | Share my scans (off) |
 
 ## Reporting
 

@@ -20,10 +20,11 @@ import java.util.zip.GZIPOutputStream
  * folders, no play counts, playlists or favourites, nothing about the phone or its owner.
  */
 object SoundShare {
-    /** Where it goes; empty: nowhere yet. */
-    private const val DROP = ""
+    /** Where it goes (a Cloudflare Worker that puts parcels away until they are fetched). */
+    private const val DROP = "https://retro-tracks-share.retrotracks.workers.dev/share"
     private const val GAMES = 150          // in one parcel
-    private const val MOST = 350_000       // bytes of one parcel, packed
+    private const val MOST = 120_000       // bytes of one parcel, packed (the drop-off has 10 ms to put one away)
+    private const val BIG = 350_000        // but one game alone may be as large as this
 
     fun address(c: Context) = Soundtracks.prefs(c).getString("share_address", null) ?: DROP
     fun on(c: Context) = Soundtracks.prefs(c).getBoolean("share", false)
@@ -104,7 +105,7 @@ object SoundShare {
             if (body.size <= MOST || games.size <= 1) break
             games = games.take(games.size / 2)
         }
-        if (body.size > MOST) { SoundTracker.shared(app, games, emptyList()); return true }  // (one game with more songs than fit)
+        if (body.size > BIG) { SoundTracker.shared(app, games, emptyList()); return true }  // (one game with more songs than fit)
         val c = URL(address(app)).openConnection() as HttpURLConnection
         try {
             c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 15_000; c.readTimeout = 30_000

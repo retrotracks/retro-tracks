@@ -195,6 +195,20 @@ API(jbyteArray, release)(JNIEnv* env, jobject, jlong album) try {
   return bytes;
 } CAUGHT(nullptr)
 
+// What the database says now of games looked through before, by their prints and codes (see releaseOf): one line for all, UTF-8.
+API(jbyteArray, releases)(JNIEnv* env, jobject, jobjectArray prints, jobjectArray codes) try {
+  std::string all;
+  for (jsize i = 0, n = std::min(env->GetArrayLength(prints), env->GetArrayLength(codes)); i < n; ++i) {
+    auto p = static_cast<jstring>(env->GetObjectArrayElement(prints, i));
+    auto c = static_cast<jstring>(env->GetObjectArrayElement(codes, i));
+    all += (i ? "\n" : "") + releaseOf(text(env, p), text(env, c));
+    env->DeleteLocalRef(p), env->DeleteLocalRef(c);
+  }
+  jbyteArray bytes = env->NewByteArray(jsize(all.size()));
+  env->SetByteArrayRegion(bytes, 0, jsize(all.size()), reinterpret_cast<const jbyte*>(all.data()));
+  return bytes;
+} CAUGHT(nullptr)
+
 // The finished lists of those games as numbers that change with them (0: the database has none).
 API(jintArray, signs)(JNIEnv* env, jobject, jobjectArray prints) try {
   std::vector<jint> all;

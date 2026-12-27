@@ -412,19 +412,23 @@ std::string knownNames(const std::string& print) {
   return found == book.names.end() ? std::string() : found->second;
 }
 
-std::string releaseLine(Container& container) {
-  const GameIdentity id = gameIdentity(container);
+std::string releaseOf(const std::string& print, const std::string& code) {
   const Book& book = built();
   int known = 0;
   std::string title;
-  if (const auto own = book.lines.find(id.print); own != book.lines.end()) known = 1, title = split(own->second, '\t')[3];
-  if (book.altered.count(id.print)) known = 2;
+  if (const auto own = book.lines.find(print); own != book.lines.end()) known = 1, title = split(own->second, '\t')[3];
+  if (book.altered.count(print)) known = 2;
   bool family = false;
-  if (const auto kin = book.families.find(id.family); !id.family.empty() && kin != book.families.end()) {
-    family = !book.loose.count(id.family);
+  if (const auto kin = book.families.find(code); !code.empty() && kin != book.families.end()) {
+    family = !book.loose.count(code);
     if (title.empty()) if (const auto line = book.lines.find(kin->second); line != book.lines.end()) title = split(line->second, '\t')[3];
   }
-  return id.print + "\t" + id.family + "\t" + id.region + "\t" + id.version + "\t" + std::to_string(known) + "\t" + (family ? "1" : "0") + "\t" + title;
+  return std::to_string(known) + "\t" + (family ? "1" : "0") + "\t" + title;
+}
+
+std::string releaseLine(Container& container) {
+  const GameIdentity id = gameIdentity(container);
+  return id.print + "\t" + id.family + "\t" + id.region + "\t" + id.version + "\t" + releaseOf(id.print, id.family);
 }
 
 bool solutionWants(const Solution& solution, const std::string& path) {
