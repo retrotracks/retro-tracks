@@ -24,7 +24,7 @@ class MusicWidget : MusicWidgetBase()
 /** A small square of it: the box art with previous, play and next. */
 class MusicSmallWidget : MusicWidgetBase()
 
-/** One button on the box art: the favourite songs, shuffled. */
+/** Play / Pause on the box art, nothing else: the favourite songs, shuffled. */
 class FavoriteSongsWidget : MusicWidgetBase()
 
 abstract class MusicWidgetBase : AppWidgetProvider() {
@@ -106,14 +106,15 @@ object SoundWidgets {
         both(c, now, cover, wide = false)
     }
 
-    /** Pause only while the favourites play: with other music on, its Play goes over to them. Without any, a tap shows their (empty) page. */
+    /** Always Play or Pause (user, 27 Dec). Pause only while the favourites play: with other music on, its Play goes over to them.
+     *  Without any favourites it's Play too, and a tap shows their page, which says how to add some. */
     private fun tile(c: Context, now: SoundtrackPlayer.Now?) = RemoteViews(c.packageName, R.layout.widget_music_tile).apply {
         val on = now?.from == tr("Favourites")
         val db = Soundtracks.db(c)
         val album = if (on) now?.album else db.favorites().firstOrNull { it.music && !it.hidden }?.let { db.album(it.album) }
         album?.let { cover(c, it).plain }.let { if (it != null) setImageViewBitmap(R.id.m_cover, it) else setImageViewResource(R.id.m_cover, 0) }
         val playing = on && SoundtrackPlayer.playing
-        setImageViewResource(R.id.m_play, if (album == null) R.drawable.ic_song_favorite else if (playing) R.drawable.ic_song_pause else R.drawable.ic_song_play)
+        setImageViewResource(R.id.m_play, if (playing) R.drawable.ic_song_pause else R.drawable.ic_song_play)
         setContentDescription(android.R.id.background, if (album == null) tr("Favourites") else if (playing) tr("Pause") else tr("Shuffle Favourites"))
         setOnClickPendingIntent(android.R.id.background, if (album == null) open(c, "favouritesongs") else SoundtrackService.press(c, SoundtrackService.FAVORITES))
     }

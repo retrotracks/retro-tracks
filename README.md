@@ -164,7 +164,7 @@ Hold an empty spot on the home screen, choose **Widgets**, then Retro Tracks. Th
 
 - **Music controls**: the song on its box art, with previous, play, next, favourite and shuffle
 - **Small music controls**: a square with previous, play and next on the box art
-- **Favourite songs**: one button that plays your Favourites, shuffled
+- **Favourite songs**: a single play/pause button for your Favourites, shuffled
 
 <p align="center">
   <img src="docs/screenshots/search.jpg" width="30%" alt="A search, with games and tracks">
