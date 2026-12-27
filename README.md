@@ -5,6 +5,13 @@
 An Android app that finds the music inside your own games and plays it like a music library: by console, by game, as
 one long list, in playlists. From the NES to the Switch.
 
+<p align="center">
+  <img src="docs/screenshots/consoles.jpg" width="24%" alt="The consoles with their songs">
+  <img src="docs/screenshots/songs.jpg" width="24%" alt="The songs of Chrono Trigger">
+  <img src="docs/screenshots/playing-genesis.jpg" width="24%" alt="Green Hill Zone playing, with a video of the game">
+  <img src="docs/screenshots/playing-game-boy.jpg" width="24%" alt="Pallet Town playing, with the Green Screen visualizer">
+</p>
+
 - **Your games stay as they are.** They are only read. Nothing is written into your game folders.
 - **Private.** No account needed, no ads, no tracking. What goes over the internet, and when, is [listed below](#what-goes-online).
 - **Plays as the console did**: the consoles' sound chips and the games' own sound programs are run, not recorded.
@@ -15,24 +22,164 @@ one long list, in playlists. From the NES to the Switch.
 
 **This is an early version.** Things will change, and some games give wrong or no songs. [Reports are welcome](#reporting).
 
-## Installing
+**On this page:** [Getting started](#getting-started) · [Features](#features) · [What it can read](#what-it-can-read) · [What you need to bring](#what-you-need-to-bring) · [What goes online](#what-goes-online) · [Reporting](#reporting) · [Building it](#building-it)
 
-Take the newest `.apk` from the [Releases page](https://github.com/retrotracks/retro-tracks/releases/latest), open it on the phone, and allow your browser or file manager to
-install apps when Android asks. Google Play Protect may offer to scan it first, as it does with any app it hasn't seen before;
-that is up to you, and "Install without scanning" works as well. It needs Android 11 or newer on a 64-bit phone (nearly every phone since 2017).
+## Getting started
 
-At the first start the app asks for the folder with your games and for the right to read files; then Settings, Scan games
-finds the music. Updates go over the installed app and keep everything.
+You need a 64-bit phone or tablet with Android 11 or newer (nearly every phone since 2017), and your own games.
 
-Each release says its SHA-256 and the fingerprint of the key it is signed with, so you can check that the file is ours:
+### 1. Install the app
+
+1. On your phone, download the newest `.apk` from the [Releases page](https://github.com/retrotracks/retro-tracks/releases/latest) and open it.
+2. Allow your browser or file manager to install apps, if Android asks.
+3. Google Play Protect may say it hasn't seen this app before and offer to scan it. That is normal for an app from outside the Play Store: tap
+   **Scan app**, and install once it has finished.
+
+<details>
+<summary>Check that the file is ours (optional)</summary>
+
+Each release says its SHA-256 and the fingerprint of the key it is signed with:
 
     sha256sum RetroTracks-*.apk
     apksigner verify --print-certs RetroTracks-*.apk
 
+</details>
+
+### 2. Allow access to files
+
+At the first start, tap **Open Android's setting** and turn on **Allow access to manage all files**, then go back. The app needs this to read
+your game folders. Android's text also speaks of changing and deleting, because it has only this one permission for all of it: Retro Tracks
+only reads your games and never writes into their folders.
+
+### 3. Choose your games folder
+
+Pick the folder that holds a folder for each console, such as `ROMs`. The app suggests the ones it finds; **Pick a folder** takes any other,
+on the phone or on a memory card. You can choose more than one. Then tap **Continue**. Android asks about notifications next: they show
+the player's buttons and how far a scan is.
+
+    ROMs/
+      snes/      Chrono Trigger.sfc
+      n64/       Banjo-Kazooie.z64
+      psx/       Metal Gear Solid.m3u
+      ...
+
+To add a folder later, or to say which console a folder is for: **Settings → Game folders**. A few consoles need a file from your own
+console first, [listed here](#what-you-need-to-bring): **Settings → Keys**.
+
+<p align="center">
+  <img src="docs/screenshots/start-access.jpg" width="30%" alt="Android's setting for access to all files">
+  <img src="docs/screenshots/start-folder.jpg" width="30%" alt="Choosing the games folder at the first start">
+  <img src="docs/screenshots/scan.jpg" width="30%" alt="The Scan games page">
+</p>
+
+### 4. Scan your games
+
+Tap **Look through … games** on the first page. Games the database knows are done first, in seconds each; games it doesn't know are searched
+after that, which takes longer. You can listen to what has been found, or use other apps, while it works.
+
+Nothing is scanned unless you start it. For new games, or to choose the consoles, open **⋮ → Scan games**:
+
+| Option | What it does |
+|---|---|
+| Consoles | Tick the ones to scan, or **Select all** |
+| **Scan now** | Scans the games that haven't been scanned yet |
+| **Rescan** | Scans every game of the ticked consoles again |
+| **Rescan Updated Games** | After an update: only the games whose music changed |
+
+Two switches in Settings go easy on the battery: **Scan only while charging**, and **Rest when the phone gets warm**.
+
+### 5. Add box art and videos (optional)
+
+Box art comes by itself from the libretro collection while you are on Wi-Fi. For more pictures, and short gameplay videos on Now playing, use
+[ScreenScraper](https://www.screenscraper.fr):
+
+1. Open **Settings → ScreenScraper Settings** and sign in. An account is free (**Create a free account** opens their site) and gives you more
+   games a day. Your password stays on your phone, locked with a key that never leaves it, and is only ever sent to ScreenScraper.
+2. Have you scraped with ES-DE or another app already? Under **Downloaded media**, choose its `downloaded_media` folder. Its pictures and videos
+   are used, and new ones are added there.
+3. Open **Settings → Scrape games**, tick the consoles, turn on **Scrape videos** if you want them (a few MB each), and tap **Scrape now**.
+
+It uses Wi-Fi only, unless you turn on **Scrape on mobile data**. ScreenScraper is told a game's file name, size and checksum, never the game itself.
+
+### 6. Help the database grow (optional)
+
+Turn on **Settings → Share my scans**. When your phone finds music in a game the database doesn't know yet, it sends in where the music
+lies, so the next person's scan takes seconds. It is off until you turn it on, and the same switch turns it off again. No music, no file names and nothing about you
+is sent: [here is exactly what is](#sharing-what-your-phone-finds).
+
+<p align="center">
+  <img src="docs/screenshots/screenscraper.jpg" width="30%" alt="ScreenScraper Settings: media folder and sign-in">
+  <img src="docs/screenshots/scrape.jpg" width="30%" alt="The Scrape games page">
+  <img src="docs/screenshots/share.jpg" width="30%" alt="The Share my scans switch in Settings">
+</p>
+
+## Features
+
+### A look for every console
+
+Each console's games come in its own colors, type and background, and Now playing changes with the song. Under **Settings → Theme** you can also
+use one console's look for the whole app, or choose **Custom** with two colors of your own.
+
+<p align="center">
+  <img src="docs/screenshots/playing-genesis.jpg" width="24%" alt="Genesis">
+  <img src="docs/screenshots/playing-game-boy.jpg" width="24%" alt="Game Boy">
+  <img src="docs/screenshots/playing-super-nintendo.jpg" width="24%" alt="Super Nintendo">
+  <img src="docs/screenshots/playing-nintendo-64.jpg" width="24%" alt="Nintendo 64">
+</p>
+
+- Consoles as a list or a grid, with their logos or as 3D models
+- Two, three or four games in a row
+- Light, dark, or as the phone
+- **Retro CRT**: scan lines over the whole app, like an old TV (on at first)
+
+<p align="center">
+  <img src="docs/screenshots/themes.jpg" width="24%" alt="The list of themes">
+  <img src="docs/screenshots/consoles-3d.jpg" width="24%" alt="The consoles as 3D models">
+  <img src="docs/screenshots/games.jpg" width="24%" alt="Super Nintendo games, three in a row">
+  <img src="docs/screenshots/songs-nes.jpg" width="24%" alt="Mega Man 2 in the NES look">
+</p>
+
+### Visualizers and game videos
+
+Tap the box art on Now playing for a visualizer, again for the game's video (if you scraped videos), and again for the box. Swipe to change the visualizer. There are twelve,
+drawn after old games and hardware, and they move to the music. **Match the console** picks one that suits each game.
+
+<p align="center"><img src="docs/screenshots/visualizers.jpg" width="100%" alt="Eight of the visualizers: Green Screen, Pixel Bars, Rock Field, Formation, Brick Breaker, Block Drop, Jungle Run and Horizon"></p>
+
+### A real music library
+
+- Browse by console, game or song, or shuffle everything. Swipe sideways to change tabs.
+- Playlists, favourites, a queue, and sorting by name, newest or most played.
+- Music, jingles and sound effects have tabs of their own. If a song is in the wrong one, hold it and move it; you can rename or hide it, too.
+- Many songs have their real names, from the app's own list. Nothing has to be looked up.
+- Discs, other versions and ROM hacks are listed inside their game, with only the songs that are new. **Hide ROM hacks** leaves the hacks out.
+- Plays with the screen off, with controls on the lock screen. Works with a controller, too.
+
+### Take the music with you
+
+**Export** on a game's page, or on songs you have selected, saves them as:
+
+- **MP3** or **FLAC**, with names and box art, in your Download folder
+- **Sound files**: the game's own music files (VGM, SPC, ADX...), where there are any
+- **Keep in Retro Tracks**: a small copy inside the app, so the songs play without the game
+
+<p align="center"><img src="docs/screenshots/export.jpg" width="40%" alt="The export choices for Banjo-Kazooie"></p>
+
+### Updates that keep everything
+
+Settings, **Check for updates** shows whether there is a newer app or music database, fetches either one with a tap, and lists what
+changed in a few lines. The first time, Android asks whether Retro Tracks may install apps. After an update, **Rescan Updated Games** scans only the games whose music changed since you scanned them.
+
+The app keeps a **scan tracker**: what it found, with which version, and your favourites, playlists and song names. An update never
+loses scans of your own that the database doesn't have. A copy lies in the folder `Retro Tracks`, so even a new install finds them again.
+
 ## What it can read
 
-The app comes with a list of games and where their music lies, so those are read in seconds. Other games are searched,
-which takes a little longer.
+42 systems, from the NES to the Switch. The app comes with a list of about 32,000 releases and where their music lies, so those are read in seconds. Other
+games are searched, which takes a little longer.
+
+<details>
+<summary>All systems, with how many releases have music</summary>
 
 | Console | Releases tried | With music |
 | --- | ---: | ---: |
@@ -83,6 +230,8 @@ which takes a little longer.
 
 (Counted by release: regions, revisions and hacks apart.)
 
+</details>
+
 ## What you need to bring
 
 The app contains **no games, no music, no console keys and no system files**, and will not say where to get them.
@@ -93,24 +242,6 @@ The app contains **no games, no music, no console keys and no system files**, an
 - For Wii: an installed Dolphin emulator (the app looks for the common key in it), or a file with the key.
 
 They are imported in Settings, Keys, and stay in the app's private folder.
-
-## Box art and videos
-
-- **Automatic box art:** libretro's and GitHub's servers are asked for a game's picture by its name. A switch in the settings turns that off.
-- **Settings, Scrape games** asks [ScreenScraper](https://www.screenscraper.fr) for the box art of the consoles you tick, and for short gameplay
-  videos if you want them (off at first). It is told a game's file name, size and checksum, never the game itself.
-- **ScreenScraper Settings:** an account there is free and gives you more games a day. The password is kept on your phone, locked with a
-  key that never leaves it, and is only ever sent to ScreenScraper. On the same page you can pick a **media folder** that another app
-  has filled already, such as ES-DE's `downloaded_media`: its pictures and videos are used, and new ones are added to it.
-- **Mobile data** is only used for this when "Scrape on mobile data" is on.
-
-## Updates
-
-Settings, **Check for updates** shows whether there is a newer app or music database, fetches either one with a tap, and lists what
-changed in a few lines. After an update, **Rescan Updated Games** scans only the games whose music changed since you scanned them.
-
-The app keeps a **scan tracker**: what it found, with which version, and your favourites, playlists and song names. An update never
-loses scans of your own that the database doesn't have. A copy lies in the folder `Retro Tracks`, so even a new install finds them again.
 
 ## Sharing what your phone finds
 
