@@ -74,6 +74,8 @@ int akaoKind(const std::vector<uint8_t>& data);
 int64_t akaoSize(const std::vector<uint8_t>& data);
 int akaoNumber(const std::vector<uint8_t>& data);
 int akaoSounds(const std::vector<uint8_t>& song);  // the number of the collection a song asks for
+int64_t akaoEffects(const std::vector<uint8_t>& data);  // how long a list of the game's sound effects is (0: it is none)
+bool akaoStrikes(const std::vector<uint8_t>& song, uint32_t& orders);  // a song that sets off some of them
 void akaoRange(const std::vector<uint8_t>& sounds, int& first, int& count);  // the numbers of the sounds in it
 std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& song, const std::vector<std::vector<uint8_t>>& collections);
 // How well instruments and notes belong together: the share of the notes that have an instrument, and the share of the

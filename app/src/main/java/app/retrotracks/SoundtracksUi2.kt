@@ -252,7 +252,7 @@ fun NowPlayingScreen(shell: Shell) {
             Spacer(Modifier.height(6.dp))
         }
     }
-    // The picture: the box art, a visualizer or the game's video (a tap, or A, goes to the next). Sideways, down from it
+    // The picture: the box art, the game's video or a visualizer (a tap, or A, goes to the next). Sideways, down from it
     // goes to the buttons beside it (left / right change the visualizer there).
     val cover: @Composable (Modifier, Boolean) -> Unit = { m, wide ->
         NowPlayingPicture(now.album, now.song.id, m,
@@ -464,8 +464,9 @@ fun SoundtrackSettingsScreen(shell: Shell) {
                     even = it == "on"; p.edit().putBoolean("even", even).apply(); MusicEngine.even = even
                 }
             }
+            item { PictureOrderRow() }
             item {
-                SettingRow(tr("Visualizers"), tr("Tap the box art on Now playing"), value = tr(Visualizers.kind(Visualizers.chosen(c))?.name ?: "")) {
+                SettingRow(tr("Visualizers"), tr("Tap the picture on Now playing for the next one"), value = tr(Visualizers.kind(Visualizers.chosen(c))?.name ?: "")) {
                     shell.open(Screen.Visualizers) }
             }
             item { SettingsGroup(tr("Music from your games")) }
@@ -501,7 +502,8 @@ fun SoundtrackSettingsScreen(shell: Shell) {
                     if (looking) rest ?: tr("{1} of {2}  ·  {3}", minOf(look!!.done + 1, look!!.total), look!!.total, look!!.now)
                     else look?.let {
                         trPlural(it.found, "Found music in {1} game", "Found music in {1} games", it.found) +
-                            (if (it.skipped > 0) "  ·  " + trPlural(it.skipped, "{1} game took too long and was left out", "{1} games took too long and were left out", it.skipped) else "")
+                            (if (it.skipped > 0) "  ·  " + trPlural(it.skipped, "{1} game took too long and was left out", "{1} games took too long and were left out", it.skipped) else "") +
+                            (if (it.idle > 0) "  ·  " + trPlural(it.idle, "{1} game without music skipped", "{1} games without music skipped", it.idle) else "")
                     } ?: tr("Which consoles, and whether to scan games again")) {
                     if (looking) Soundtracks.stop() else shell.open(Screen.SoundtrackScan)
                 }
@@ -580,12 +582,14 @@ fun SoundtrackSettingsScreen(shell: Shell) {
                     }
                 }
             }
-            item { SettingsGroup(tr("Your lists")) }
+            item { SettingsGroup(tr("Your files")) }
+            item { DataFolderRow(shell) }
+            item { SettingRow(tr("Manage data"), tr("Exported songs, kept music, soundtracks, box art and videos: how much there is, and a recycle bin")) { shell.open(Screen.Data) } }
             item {
                 SettingRow(tr("Export favorites, playlists and track names"), tr("To the Retro Tracks folder, for a new phone or a new install")) {
                     scope.launch {
                         val dir = Prefs(c).dataDir
-                        val ok = withContext(Dispatchers.IO) { runCatching { dir.mkdirs(); Soundtracks.exportTo(c, dir); File(dir, "soundtracks.json").isFile }.getOrDefault(false) }
+                        val ok = withContext(Dispatchers.IO) { runCatching { dir.mkdirs(); Soundtracks.exportTo(c, dir, keep = true); File(dir, Soundtracks.LISTS).isFile }.getOrDefault(false) }
                         toast(c, if (ok) tr("Saved in {1}", dir.name) else tr("Nothing to save yet"))
                     }
                 }
@@ -593,7 +597,7 @@ fun SoundtrackSettingsScreen(shell: Shell) {
             item {
                 SettingRow(tr("Import them"), tr("After scanning the same games")) {
                     scope.launch {
-                        val there = withContext(Dispatchers.IO) { File(Prefs(c).dataDir, "soundtracks.json").isFile.also { if (it) Soundtracks.importFrom(c, Prefs(c).dataDir) } }
+                        val there = withContext(Dispatchers.IO) { Prefs(c).dataDir.let { d -> listOf(Soundtracks.LISTS, "soundtracks.json").any { File(d, it).isFile }.also { if (it) Soundtracks.importFrom(c, d) } } }
                         toast(c, if (there) tr("Imported") else tr("Nothing was saved"))
                     }
                 }
@@ -634,6 +638,9 @@ fun SoundtrackScanScreen(shell: Shell) {
     val p = remember { Soundtracks.prefs(c) }
     class Counts(val all: Map<String, List<Game>>, val waiting: Map<String, Int>)
     val libraryVersion by shell.library.version.collectAsState()
+    // (Which games there are is looked at here, and not at each start of the app.)
+    val reading by shell.library.reading.collectAsState()
+    LaunchedEffect(Unit) { shell.library.refresh(c) }
     val counts by produceState<Counts?>(null, libraryVersion) {
         value = withContext(Dispatchers.IO) {
             val games = shell.db.everything().filter { !it.missing }
@@ -651,6 +658,7 @@ fun SoundtrackScanScreen(shell: Shell) {
     fun setOff(v: Set<String>) { off = v; p.edit().putStringSet("scan_off", v).apply() }
     fun scan() {
         if (looking) { Soundtracks.stop(); return }
+        if (reading) return
         if (k == null) return
         if (picked.isEmpty()) { toast(c, tr("Select the consoles to scan first")); return }
         val games = picked.flatMap { k.all[it.id].orEmpty() }
@@ -671,7 +679,7 @@ fun SoundtrackScanScreen(shell: Shell) {
         if (k == null) { Text(tr("Looking…"), Modifier.padding(20.dp)); return@Column }
         WrapColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
             item {
-                ScanRow(tr("Rescan"), tr("Every game of the selected consoles again. Off: only the games not scanned yet."), rescan) {
+                ScanRow(tr("Rescan"), tr("Every game again. Those that didn't work wait for the next update. Off: only new games."), rescan) {
                     rescan = !rescan; p.edit().putBoolean("scan_again", rescan).apply()
                 }
             }
@@ -687,6 +695,7 @@ fun SoundtrackScanScreen(shell: Shell) {
                         Text(if (looking) tr("Stop scanning") else tr("Scan now"))
                     }
                     Text(when {
+                        reading && !looking -> tr("Reading your folders…")
                         looking -> look?.let { tr("{1} of {2}  ·  {3}", minOf(it.done + 1, it.total), it.total, it.now) }.orEmpty()
                         picked.isEmpty() -> tr("No console selected")
                         count == 0 -> tr("Every game of these consoles has been scanned. Turn on Rescan to scan them again.")

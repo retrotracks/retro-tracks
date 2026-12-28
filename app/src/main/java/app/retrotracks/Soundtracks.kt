@@ -92,9 +92,56 @@ const val SORT_NAME = 1
 const val SORT_GAME = 2
 const val SORT_PLAYED = 3
 
+/**
+ * The games with music as the pages list them. With thousands of games counting their songs takes a moment, so what was read
+ * last is kept: a page shows that at once when it opens, and reads anew only when something was written since.
+ */
+object SoundLists {
+    private class Kept(val stamp: String, val lists: SoundtrackDb.Lists) { val by = lists.games.groupBy { it.system } }
+    private val kept = arrayOfNulls<Kept>(2)
+
+    private fun stamp(c: Context) = "${Soundtracks.version.value} ${Soundtracks.db(c).writes} ${Soundtracks.prefs(c).getBoolean("hide_hacks", false)}"
+
+    /** What was read last, right away; null: nothing yet. */
+    fun last(system: String?, hidden: Boolean): List<Soundtrack>? = kept[if (hidden) 1 else 0]?.let { k -> if (system == null) k.lists.games else k.by[system].orEmpty() }
+
+    /** As it is now. Not for the screen's thread. */
+    fun games(c: Context, system: String?, hidden: Boolean): List<Soundtrack> { read(c, hidden); return last(system, hidden)!! }
+    fun albums(c: Context): List<Soundtrack> = read(c, false).lists.albums
+
+    @Synchronized private fun read(c: Context, hidden: Boolean): Kept {
+        val at = if (hidden) 1 else 0
+        // (Asked before it is read: what is written meanwhile makes it old again.)
+        val s = stamp(c)
+        kept[at]?.takeIf { it.stamp == s }?.let { return it }
+        val began = android.os.SystemClock.elapsedRealtime()
+        return Kept(s, Soundtracks.db(c).lists(hidden)).also {
+            kept[at] = it
+            android.util.Log.i("Soundtracks", "lists: ${it.lists.games.size} games read in ${android.os.SystemClock.elapsedRealtime() - began} ms")
+        }
+    }
+
+    // What else the pages wait for: each keeps what it was last time.
+    /** How many games each console has. */
+    @Volatile var owned: Map<String, Int>? = null
+    private val bare = java.util.concurrent.ConcurrentHashMap<String, List<Pair<Game, String>>>()
+    /** A console's games without music. */
+    fun bare(system: String): List<Pair<Game, String>>? = bare[system]
+    fun bare(system: String, l: List<Pair<Game, String>>) { bare[system] = l }
+    /** The Tracks page's songs: many, so only while there is room for them. */
+    private var songs: java.lang.ref.SoftReference<Pair<String, List<Song>>>? = null
+    fun tracks(sort: Int, hidden: Boolean): List<Song>? = songs?.get()?.takeIf { it.first == "$sort $hidden" }?.second
+    fun tracks(c: Context, sort: Int, hidden: Boolean): List<Song> = Soundtracks.db(c).tracks(sort, hidden).also { songs = java.lang.ref.SoftReference("$sort $hidden" to it) }
+}
+
 /** Soundtracks, favourites and playlists (a database of its own, beside the library's). */
 class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.applicationContext, "soundtracks.db", null, 3) {
     override fun onConfigure(db: SQLiteDatabase) { db.enableWriteAheadLogging() }
+
+    /** Goes up whenever something is about to be written: what was read before may be old then ([SoundLists]). */
+    @Volatile var writes = 0
+        private set
+    override fun getWritableDatabase(): SQLiteDatabase { writes++; return super.getWritableDatabase() }
 
     // Added without a new version number: an older Retro Tracks put back over this one can still open the database.
     override fun onOpen(db: SQLiteDatabase) {
@@ -175,7 +222,21 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
 
     private fun <T> Cursor.all(read: Cursor.() -> T): List<T> = use { c -> buildList { while (c.moveToNext()) add(c.read()) } }
 
-    fun albums(): List<Soundtrack> = readableDatabase.rawQuery("SELECT $albumColumns FROM albums a", null).all { soundtrack() }
+    /** What a soundtrack holds: songs, sounds, the songs' seconds, jingles; and the same without what repeats another copy's. */
+    private class Count(val music: Int, val sounds: Int, val seconds: Double, val jingles: Int, val ownMusic: Int, val ownSounds: Int, val ownSeconds: Double, val ownJingles: Int)
+
+    // (All soundtracks at once: one walk through the index, where asking for each on its own took one per number.)
+    private fun counts(): Map<Long, Count> = readableDatabase.rawQuery("""SELECT album, SUM(k = 1), SUM(k = 0), SUM(CASE WHEN k = 1 THEN seconds ELSE 0 END), SUM(k = 2),
+        SUM(k = 1 AND same = 0), SUM(k = 0 AND same = 0), SUM(CASE WHEN k = 1 AND same = 0 THEN seconds ELSE 0 END), SUM(k = 2 AND same = 0)
+        FROM (SELECT album, same, seconds, COALESCE(kind, music) AS k FROM songs WHERE gone = 0 AND hidden = 0) GROUP BY album""", null)
+        .use { c -> HashMap<Long, Count>().apply { while (c.moveToNext()) put(c.getLong(0), Count(c.getInt(1), c.getInt(2), c.getDouble(3), c.getInt(4), c.getInt(5), c.getInt(6), c.getDouble(7), c.getInt(8))) } }
+
+    fun albums(): List<Soundtrack> = albums(counts())
+    private fun albums(n: Map<Long, Count>): List<Soundtrack> = readableDatabase.rawQuery("SELECT id, system, game, own, path, title, credit, state, why, hidden, lead FROM albums", null).all {
+        val k = n[getLong(0)]
+        Soundtrack(getLong(0), getString(1), getString(2), getInt(3) == 1, getString(4), getString(5), getString(6), getInt(7), getString(8),
+            k?.music ?: 0, k?.sounds ?: 0, k?.seconds ?: 0.0, getInt(9) == 1, getLong(10), jingles = k?.jingles ?: 0)
+    }
     fun album(id: Long): Soundtrack? = readableDatabase.rawQuery("SELECT $albumColumns FROM albums a WHERE a.id = ?", arrayOf("$id"))
         .all { soundtrack() }.firstOrNull()
     fun albumAt(path: String): Soundtrack? = readableDatabase.rawQuery("SELECT $albumColumns FROM albums a WHERE a.path = ?", arrayOf(path))
@@ -192,22 +253,29 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
     /**
      * The games that have a soundtrack ([system]'s, or all): each once, with what all its copies have between them, by name.
      */
-    fun games(system: String? = null, hidden: Boolean = false): List<Soundtrack> {
-        class Sum(val music: Int, val sounds: Int, val seconds: Double, val jingles: Int)
-        val sums = readableDatabase.rawQuery("""SELECT CASE WHEN a.lead = 0 THEN a.id ELSE a.lead END, SUM(COALESCE(s.kind, s.music) = 1), SUM(COALESCE(s.kind, s.music) = 0),
-            SUM(CASE WHEN COALESCE(s.kind, s.music) = 1 THEN s.seconds ELSE 0 END), SUM(COALESCE(s.kind, s.music) = 2) FROM songs s JOIN albums a ON a.id = s.album
-            WHERE s.gone = 0 AND s.hidden = 0 AND s.same = 0 AND $official AND (a.hidden = 0 OR ${if (hidden) 1 else 0} = 1) GROUP BY 1""", null)
-            .use { c -> buildMap { while (c.moveToNext()) put(c.getLong(0), Sum(c.getInt(1), c.getInt(2), c.getDouble(3), c.getInt(4))) } }
+    fun games(system: String? = null, hidden: Boolean = false): List<Soundtrack> = lists(hidden).games.let { l -> if (system == null) l else l.filter { it.system == system } }
+
+    /** Every soundtrack, and the games as they are listed. */
+    class Lists(val albums: List<Soundtrack>, val games: List<Soundtrack>)
+
+    fun lists(hidden: Boolean = false): Lists {
+        class Sum(var music: Int = 0, var sounds: Int = 0, var seconds: Double = 0.0, var jingles: Int = 0)
+        val counts = counts()
+        val every = albums(counts)
         val hacks = readableDatabase.rawQuery("SELECT a.id FROM albums a WHERE NOT $official", null).all { getLong(0) }.toSet()
-        val all = albums().filter { it.state == 1 && it.tunes + it.sounds > 0 && (hidden || !it.hidden) && (system == null || it.system == system) && it.id !in hacks }
+        val sums = HashMap<Long, Sum>()
+        for (a in every) if ((hidden || !a.hidden) && a.id !in hacks) counts[a.id]?.let { k ->
+            sums.getOrPut(if (a.lead == 0L) a.id else a.lead) { Sum() }.apply { music += k.ownMusic; sounds += k.ownSounds; seconds += k.ownSeconds; jingles += k.ownJingles }
+        }
+        val all = every.filter { it.state == 1 && it.tunes + it.sounds > 0 && (hidden || !it.hidden) && it.id !in hacks }
         // (A game's own music, or a ready-made soundtrack of it: the one with more.)
         val each = all.groupBy { it.game.ifEmpty { it.path } }.map { (_, l) -> l.maxByOrNull { it.tunes * 2 + if (it.own) 1 else 0 }!! }
         val others = each.filter { it.lead != 0L }.groupingBy { it.lead }.eachCount()
         val shown = each.map { it.id }.toSet()
-        return each.filter { it.lead == 0L || it.lead !in shown }.map { a ->
+        return Lists(every, each.filter { it.lead == 0L || it.lead !in shown }.map { a ->
             val sum = sums[a.id] ?: return@map a
             Soundtrack(a.id, a.system, a.game, a.own, a.path, a.title, a.credit, a.state, a.why, sum.music, sum.sounds, sum.seconds, a.hidden, a.lead, others[a.id] ?: 0, sum.jingles)
-        }.sortedBy { it.title.lowercase() }
+        }.sortedBy { it.title.lowercase() })
     }
 
     /** [album] and the other copies of its game, in their order; what "Hide ROM hacks" leaves out is not among them. */
@@ -681,6 +749,14 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
     fun setKind(id: Long, kind: Int) = set(id, "kind", kind.toLong())
     fun setKinds(songs: List<Song>, kind: Int) = several { songs.forEach { setKind(it.id, kind) } }
     fun setHidden(songs: List<Song>, on: Boolean) = several { songs.forEach { setHidden(it.id, on) } }
+    /** The folder [from] is at [to] now: what lies in it goes by its new place, with all that was said of it. */
+    fun moveFolder(from: String, to: String) = several {
+        for ((id, path) in readableDatabase.rawQuery("SELECT id, path FROM albums", null).all { getLong(0) to getString(1) }) {
+            if (!path.startsWith("$from/")) continue
+            val now = to + path.removePrefix(from)
+            if (File(now).exists()) writableDatabase.execSQL("UPDATE OR IGNORE albums SET path = ? WHERE id = ?", arrayOf<Any>(now, id))
+        }
+    }
     fun setAlbumsHidden(ids: kotlin.collections.Collection<Long>, on: Boolean) = several {
         for (id in ids) writableDatabase.update("albums", ContentValues().apply { put("hidden", if (on) 1 else 0) }, "id = ?", arrayOf("$id"))
         SoundGroups.stale(context)
@@ -797,10 +873,10 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
 object Soundtracks {
     /** Consoles whose games can hold music this app reads. The older ones make theirs as they run: those take a ready-made soundtrack. */
     val OWN = setOf("gb", "gbc", "gba", "nes", "snes", "n64", "n64dd", "nds", "n3ds", "gc", "wii", "wiiu", "switch", "psx", "ps2", "ps3", "psp", "psvita", "xbox", "xbox360",
-        "segacd", "saturn", "dreamcast", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "genesis", "sms", "gg", "sg1000", "fds", "vb",
+        "segacd", "saturn", "dreamcast", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "genesis", "32x", "sms", "gg", "sg1000", "fds", "vb",
         "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "pico8")
     /** Of these, games with a set from the web keep that (its songs have their names) until they are looked through again by hand. */
-    private val SETS = setOf("gb", "gbc", "nes", "fds", "snes", "n64", "genesis", "sms", "gg", "sg1000", "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc")
+    private val SETS = setOf("gb", "gbc", "nes", "fds", "snes", "n64", "genesis", "32x", "sms", "gg", "sg1000", "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc")
     /** Ready-made music the reader plays: whole music files, and the old consoles' own music. */
     private val SONGS = setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "ape", "wv", "mka",
         "nsf", "nsfe", "spc", "gbs", "hes", "kss", "sap", "ay", "vgm", "vgz", "s98", "dro", "gym", "usf", "miniusf", "psf", "minipsf")
@@ -843,7 +919,7 @@ object Soundtracks {
      * reason in a few words: for the list at the foot of a console's page.
      */
     fun without(context: Context, games: List<Game>, system: String? = null): List<Pair<Game, String>> {
-        val albums = db(context).albums().filter { it.game.isNotEmpty() }.groupBy { it.game }
+        val albums = SoundLists.albums(context).filter { it.game.isNotEmpty() && (system == null || it.system == system) }.groupBy { it.game }
         return games.filter { (system == null || it.system == system) && !it.missing }.mapNotNull { g ->
             val mine = albums[g.path].orEmpty()
             if (mine.any { it.state == 1 && it.tunes + it.sounds > 0 }) return@mapNotNull null
@@ -900,8 +976,26 @@ object Soundtracks {
         }
     }
 
+    /**
+     * What [system]'s games can't be played without and isn't here: a file from the user's own console. (Their songs may be
+     * listed all the same: the music database knows them.)
+     */
+    fun lacks(context: Context, system: String): String? = when (system) {
+        "switch" -> "prod.keys".takeIf { !Keys.switch(context).isFile }
+        "fds" -> "disksys.rom".takeIf { !Keys.famicomDisk(context).isFile }
+        "coleco" -> "colecovision.rom".takeIf { !Keys.coleco(context).isFile }
+        else -> null
+    }?.let { tr("Needs {1} from your own console: Settings, Keys", it) }
+
     /** The key files as they are now: when that changes, games that were locked are worth another look. */
     fun keySign(context: Context): String = listOf(Keys.switch(context), Keys.wii(context), Keys.harmonix(context), Keys.coleco(context), Keys.famicomDisk(context)).joinToString(" ") { "${it.length()}-${it.lastModified()}" }
+
+    /** The key file for the games of [system] is another than at the last whole scan. */
+    fun keysNew(context: Context, system: String): Boolean {
+        val at = when (system) { "switch" -> 0; "ps2", "ps3", "xbox360", "wii" -> 1; else -> return false }
+        val was = prefs(context).getString("keys_at_look", null)?.split(' ') ?: return false
+        return was.getOrNull(at) != keySign(context).split(' ')[at]
+    }
 
     // A Switch game's update and DLC in files of their own: found in the Switch folders as the library finds them,
     // looked through again after two minutes.
@@ -1023,16 +1117,17 @@ object Soundtracks {
     private val halts = ConcurrentHashMap.newKeySet<Halt>()
 
     // (Without the time the phone slept: that is not the game's.)
-    private fun ms() = android.os.SystemClock.uptimeMillis()
+    fun ms() = android.os.SystemClock.uptimeMillis()
 
     /**
      * Looks through one soundtrack now; null when [step] (0 to 1) stopped it. [whole]: the most the game may take in all,
      * in ms (0: no such limit). [step] is also asked from the watching thread, so Stop is heard while the reader is busy.
      * [later]: only recognises the game. One whose song list the database has is written down at once; for any other it is
      * told what the database knows (see [MusicNative.known]), and nothing is searched or written. [fresh]: what an earlier
-     * scan here found (see [SoundTracker]) is not taken as the answer.
+     * scan here found (see [SoundTracker]) is not taken as the answer. [idle]: told when the game is passed over because
+     * it gave nothing before, to the same app with the same database.
      */
-    fun look(context: Context, album: Soundtrack, whole: Long = 0L, fresh: Boolean = false, later: ((Int) -> Unit)? = null, step: (Float) -> Boolean): Boolean? {
+    fun look(context: Context, album: Soundtrack, whole: Long = 0L, fresh: Boolean = false, later: ((Int) -> Unit)? = null, idle: () -> Unit = {}, step: (Float) -> Boolean): Boolean? {
         val app = context.applicationContext
         if (!running) runCatching { SoundTracker.remember(app) }
         val began = ms()
@@ -1040,10 +1135,10 @@ object Soundtracks {
         val part = java.util.concurrent.atomic.AtomicReference(0f)
         val run = Run()
         halts += run.halt
-        try { return lookNow(app, album, whole, fresh, later, step, run, began, beat, part) } finally { halts -= run.halt; run.halt.free() }
+        try { return lookNow(app, album, whole, fresh, later, idle, step, run, began, beat, part) } finally { halts -= run.halt; run.halt.free() }
     }
 
-    private fun lookNow(app: Context, album: Soundtrack, whole: Long, fresh: Boolean, later: ((Int) -> Unit)?, step: (Float) -> Boolean, run: Run, began: Long,
+    private fun lookNow(app: Context, album: Soundtrack, whole: Long, fresh: Boolean, later: ((Int) -> Unit)?, idle: () -> Unit, step: (Float) -> Boolean, run: Run, began: Long,
                         beat: java.util.concurrent.atomic.AtomicLong, part: java.util.concurrent.atomic.AtomicReference<Float>): Boolean? {
         val lock = Object()
         val stall = prefs(app).getLong("look_stall_ms", STALL_MS)
@@ -1053,7 +1148,7 @@ object Soundtracks {
             android.os.Process.setThreadPriority(pace)
             runCatching { run.halt.begin() }
             val r = runCatching {
-                lookWatched(app, album, run, lock, fresh, later, { beat.set(ms()) }) { p ->
+                lookWatched(app, album, run, lock, fresh, later, idle, { beat.set(ms()) }) { p ->
                     part.set(p)
                     // Between two files is the place to let a warm phone cool. (Not while games are only recognised: that is little work.)
                     if (later == null) Cool.rest(app) { step(p) }
@@ -1084,6 +1179,7 @@ object Soundtracks {
                 walkedAway++
                 android.util.Log.w("Soundtracks", "${album.path}: the reader did not stop when told, left behind")
                 if (!slow) return null
+                if (album.own) SoundTracker.fileFailed(app, album, album.path, "slow", reads(album.path))
                 db(app).found(album.id, stampOf(album.path), "slow", null)
                 return false
             }
@@ -1097,7 +1193,7 @@ object Soundtracks {
         return speedOf(context, album).takeIf { it > 0 }?.let { r -> guessedSpeed(s)?.let { g -> s.copy(seconds = s.seconds * g / r) } } ?: s
     }
 
-    private fun lookWatched(context: Context, album: Soundtrack, run: Run, lock: Any, fresh: Boolean, later: ((Int) -> Unit)?, alive: () -> Unit, step: (Float) -> Boolean): Boolean? {
+    private fun lookWatched(context: Context, album: Soundtrack, run: Run, lock: Any, fresh: Boolean, later: ((Int) -> Unit)?, idle: () -> Unit, alive: () -> Unit, step: (Float) -> Boolean): Boolean? {
         prepare(context, album.system)
         if (album.own) runCatching { SoundFinds.load(context) }
         val db = db(context)
@@ -1114,6 +1210,13 @@ object Soundtracks {
             val line = if (known < 3 && why.isEmpty()) runCatching { open.solution()?.let { SoundFinds.lineOf(album, path, it) } }.getOrNull() else null
             SoundTracker.looked(context, SoundTracker.Look(print, album, path, known, origin, why, lines.mapNotNull { app.retrotracks.music.FoundTrack.of(it) }, lines.takeIf { known < 3 }, line.orEmpty(), (ms() - began) / 1000.0, level))
         }
+        // It failed with this version of the app and of the database: the next one tries again.
+        fun failed(path: String): Boolean {
+            val was = (if (album.own && !fresh) SoundTracker.fileBefore(context, path, level) else null) ?: return false
+            idle(); write(was, null)
+            return true
+        }
+        if (failed(album.path)) return false
         val parts = parts(album.path)
         // (Kept music says itself what is in it, and nothing is lost when a game whose music is kept is gone.)
         if (SoundKeep.alone(album) || (!File(album.path).exists() && album.own && SoundKeep.bytes(context, album) > 0)) return true
@@ -1123,26 +1226,33 @@ object Soundtracks {
         var why = ""; var read = false
         for ((i, p) in parts.withIndex()) {
             alive()
+            if (p.second != album.path && failed(p.second)) return false
             if (album.system == "switch") switchCompanions(context, p.second)
             val opened = OpenAlbum.open(p.second) { why = it }
             // Stopped (or given up by the watch) while the game was still being opened.
             if (opened == null && (run.dropped || !step((i.toFloat()) / parts.size))) {
-                if (run.dropped) { android.util.Log.w("Soundtracks", "${album.path}: took too long to open, left out"); write("slow", null); return false }
+                if (run.dropped) { android.util.Log.w("Soundtracks", "${album.path}: took too long to open, left out"); if (album.own) SoundTracker.fileFailed(context, album, p.second, "slow", level); write("slow", null); return false }
                 return null
             }
+            // (A locked one is tried each time: its keys may be here by then.)
+            if (opened == null && album.own && why != "locked" && why != "missing") SoundTracker.fileFailed(context, album, p.second, why.ifEmpty { "broken" }, level)
             opened?.use { open ->
                 read = true
                 val print = if (album.own) runCatching { open.print() }.getOrDefault("") else ""
                 val known = if (album.own) runCatching { open.known() }.getOrDefault(0) else 0
                 if (album.own && i == 0 && print.isNotEmpty() && !run.left) runCatching { SoundTracker.sameGame(context, db.printOf(album.id), print, p.second) }
                 if (album.own && i == 0 && print.isNotEmpty()) synchronized(lock) { if (!run.left) runCatching { db.adopt(album.id, print); db.setPrint(album.id, print) } }
-                // Scanned on this phone before, by a reader that knew as much: that list is as good as the database's.
-                val mine = if (album.own && known < 3 && !fresh) SoundTracker.own(context, print, known, level) else null
+                // Scanned on this phone before, by a reader that knew as much: that list is as good as the database's. And what
+                // gave nothing, or never came to an end, is not worth the time again before the next update.
+                val was = if (album.own && known < 3 && !fresh) SoundTracker.before(context, print, known, level) else null
+                if (was != null && was.why.isNotEmpty()) { idle(); write(was.why, null); return false }
+                if (was != null && was.lines.isEmpty() && parts.size == 1) idle()
+                val mine = was?.lines
                 if (later != null && album.own && known < 3 && mine == null) { later(known); return false }
                 val since = ms()
                 val lines = mine ?: try { open.lines(!album.own) { t -> alive(); step((i + t / 1000f) / parts.size) } } catch (e: Exception) {
                     android.util.Log.w("Soundtracks", "${album.path}: the reader gave up: $e")
-                    note(open, p.second, print, known, "broken", emptyList(), since)
+                    if (File(p.second).exists()) note(open, p.second, print, known, "broken", emptyList(), since)
                     write("broken", null)
                     return false
                 }
@@ -1197,7 +1307,9 @@ object Soundtracks {
     // ---- looking through many games ---------------------------------------------------------------------------------
 
     class Progress(val title: String, val done: Int, val total: Int, val now: String, val part: Float, val found: Int, val songs: Int, val ended: Boolean,
-                   /** Games left out because they took too long or could not be read. */ val skipped: Int = 0)
+                   /** Games left out because they took too long or could not be read. */ val skipped: Int = 0,
+                   /** When the game named in [now] was begun ([ms]); 0: not told. */ val since: Long = 0L,
+                   /** Games passed over: they gave nothing before, and neither the app nor the database is newer. */ val idle: Int = 0)
 
     val progress = MutableStateFlow<Progress?>(null)
     @Volatile private var stop = false
@@ -1218,7 +1330,7 @@ object Soundtracks {
     /** Consoles whose games take a lot of memory while they are read: two of them at a time. */
     private val LARGE = setOf("switch", "switch2", "ps3", "xbox360", "wiiu", "psvita")
     /** Consoles by how long a game takes that has to be searched: the quick ones first. */
-    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "neogeo", "arcade", "ngp", "ngpc"),
+    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "32x", "neogeo", "arcade", "ngp", "ngpc"),
         setOf("psp", "gc", "dreamcast", "saturn", "segacd", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "n3ds", "psx", "wii"))
     private fun slowness(system: String) = SLOW.indexOfFirst { system in it }.let { if (it < 0) SLOW.size else it }
     val running get() = progress.value?.ended == false
@@ -1235,6 +1347,8 @@ object Soundtracks {
     private const val READS_CHIP = "-r5"
     // PlayStation: music kept as notes, which most of its games have, and streams in files with names of their own.
     private const val READS_PSX = "-r4"
+    // Saturn: every song of a bank and more sets of instruments. Dreamcast: streams without a header.
+    private const val READS_SEGA = "-r4"
     /** What the reader can do for the game at [path], as a word that changes when it learns more. */
     fun reads(path: String): String {
         val folder = File(path).parentFile?.name
@@ -1242,10 +1356,11 @@ object Soundtracks {
             path.substringAfterLast('.').lowercase() in setOf("z64", "n64", "v64") || folder == "n64" -> READS_N64
             path.substringAfterLast('.').lowercase() in setOf("nes", "gb", "gbc", "sfc", "smc") || folder in setOf("nes", "famicom", "gb", "gbc", "snes", "sfc") -> READS_CHIP
             "/psx/" in path.lowercase() -> READS_PSX
+            "/saturn/" in path.lowercase() || "/dreamcast/" in path.lowercase() -> READS_SEGA
             else -> READS
         }
     }
-    private val WORTH = mapOf("ps2" to 13, "gc" to 1, "wii" to 1, "xbox" to 1, "xbox360" to 1, "ps3" to 1, "psp" to 1, "psvita" to 1, "n64" to 5, "nes" to 1, "famicom" to 1, "gb" to 1, "gbc" to 1, "snes" to 1, "sfc" to 1, "psx" to 20)
+    private val WORTH = mapOf("ps2" to 13, "gc" to 1, "wii" to 1, "xbox" to 1, "xbox360" to 1, "ps3" to 1, "psp" to 1, "psvita" to 1, "n64" to 5, "nes" to 1, "famicom" to 1, "gb" to 1, "gbc" to 1, "snes" to 1, "sfc" to 1, "psx" to 20, "saturn" to 3, "dreamcast" to 3)
 
     /**
      * The games not looked through yet. A cartridge game with a set from the web (the app fetched those before it could
@@ -1295,7 +1410,7 @@ object Soundtracks {
                 val times = (died[path] ?: 0) + 1
                 if (times >= 2) {
                     died -= path
-                    games.firstOrNull { it.path == path }?.let { g -> ofGame(app, g)?.let { db(app).found(it.id, stampOf(path), "crash", null) } }
+                    games.firstOrNull { it.path == path }?.let { g -> ofGame(app, g)?.let { SoundTracker.fileFailed(app, it, path, "crash", reads(path)); db(app).found(it.id, stampOf(path), "crash", null) } }
                     todo = todo.filter { it.path != path }
                 } else died[path] = times
             }
@@ -1314,21 +1429,26 @@ object Soundtracks {
         MusicJobService.start(app)
         thread(name = "soundtracks") {
             val lock = Any()
-            var found = 0; var songs = 0; var skipped = 0; var ended = 0; var checked = 0; var away = 0
-            val parts = LinkedHashMap<String, Float>()   // the games in hand, and how far each is
+            var found = 0; var songs = 0; var skipped = 0; var idle = 0; var ended = 0; var checked = 0; var away = 0
+            val parts = LinkedHashMap<String, Float>()   // the games in hand, the longest first, and how far each is
+            val begun = HashMap<String, Pair<String, Long>>()   // their titles, and when each was begun
             var now = todo.first().displayTitle
             val large = java.util.concurrent.Semaphore(2)
             val began = ms()
 
             fun show(quick: Boolean) = synchronized(lock) {
                 progress.value = if (quick) Progress(tr("Checking the music database"), checked, looked.size, now, 0f, found, songs, false, skipped)
-                    else Progress(title, ended, looked.size, now, parts.values.sum().coerceAtMost((looked.size - ended).toFloat()), found, songs, false, skipped)
+                    else {
+                        // (The game that takes longest is the one to name: the others come and go.)
+                        val at = parts.keys.firstOrNull()?.let { begun[it] }
+                        Progress(title, ended, looked.size, at?.first ?: now, parts.values.sum().coerceAtMost((looked.size - ended).toFloat()), found, songs, false, skipped, at?.second ?: 0L)
+                    }
             }
 
             /** One game; [later] only when the database lists its songs (see [look]). */
             fun one(g: Game, later: ((Int) -> Unit)?) {
-                var put = false
-                synchronized(lock) { now = g.displayTitle; if (later == null) parts[g.path] = 0f }
+                var put = false; var passed = false
+                synchronized(lock) { now = g.displayTitle; if (later == null) { parts[g.path] = 0f; begun[g.path] = g.displayTitle to ms() } }
                 show(later != null)
                 val heavy = later == null && g.system in LARGE
                 if (heavy) while (!large.tryAcquire(200, java.util.concurrent.TimeUnit.MILLISECONDS)) if (stop) return
@@ -1338,7 +1458,7 @@ object Soundtracks {
                     val r = runCatching {
                         val album = ofGame(app, g) ?: return@runCatching false
                         var shown = 0f
-                        look(app, album, whole = most, fresh = fresh, later = later?.let { l -> { k -> put = true; l(k) } }) { part ->
+                        look(app, album, whole = most, fresh = fresh, later = later?.let { l -> { k -> put = true; l(k) } }, idle = { passed = true }) { part ->
                             if (later == null && part - shown > 0.04f) { shown = part; synchronized(lock) { parts[g.path] = part }; show(false) }
                             !stop
                         }
@@ -1349,13 +1469,15 @@ object Soundtracks {
                     // Anything a reader throws leaves this one game out; the look goes on.
                     val ok = r.getOrElse { android.util.Log.w("Soundtracks", "${g.path}: $it"); false } ?: if (stop) return else false
                     val album = db(app).albumAt(g.path)
-                    val late = album?.state == 3 && album.why == "slow"
+                    val late = !passed && album?.state == 3 && album.why == "slow"
                     synchronized(lock) {
                         ended++
                         if (ok && (album?.tunes ?: 0) > 0) { found++; songs += album!!.music }
                         if (late) skipped++
+                        if (passed) idle++
                     }
                     job.done(g.path, when {
+                        passed -> tr("Skipped until the next update")
                         ok && (album?.tunes ?: 0) == 0 -> tr("Sounds only")
                         ok && album?.music == 0 -> trPlural(album.jingles, "{1} jingle", "{1} jingles", album.jingles)
                         ok -> trPlural(album?.music ?: 0, "{1} song", "{1} songs", album?.music ?: 0)
@@ -1365,7 +1487,7 @@ object Soundtracks {
                     changedSoon()
                 } finally {
                     if (heavy) large.release()
-                    synchronized(lock) { parts -= g.path }
+                    synchronized(lock) { parts -= g.path; begun -= g.path }
                 }
             }
 
@@ -1414,9 +1536,9 @@ object Soundtracks {
             if (!stop) runCatching { prefs(app).edit().putString("keys_at_look", keySign(app)).apply(); SoundUpdates.count(app) }
             SoundTracker.soon(2)
             if (!stop) android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ SoundShare.soon(app) }, 15_000)
-            android.util.Log.i("Soundtracks", "looked through $ended of ${looked.size} games in ${(ms() - began) / 1000} s: $found with music, $songs songs")
+            android.util.Log.i("Soundtracks", "looked through $ended of ${looked.size} games in ${(ms() - began) / 1000} s: $found with music, $songs songs; $idle passed over")
             job.end(stop)
-            progress.value = Progress(title, looked.size, looked.size, "", 1f, found, songs, true, skipped)
+            progress.value = Progress(title, looked.size, looked.size, "", 1f, found, songs, true, skipped, idle = idle)
             changed()
         }
         return todo.size
@@ -1513,7 +1635,8 @@ object Soundtracks {
 
     // ---- backup -----------------------------------------------------------------------------------------------------
 
-    fun exportTo(context: Context, dir: File) {
+    /** [keep]: the file from the last time stays beside the new one, with its date. (Not for the backups made by themselves.) */
+    fun exportTo(context: Context, dir: File, keep: Boolean = false) {
         runCatching { SoundFinds.exportTo(context, dir) }
         val o = runCatching { db(context).export() }.getOrNull() ?: return
         if (listOf("favourites", "lists", "names", "kinds", "hidden").all { o.optJSONArray(it)?.length() == 0 }) return
@@ -1523,12 +1646,12 @@ object Soundtracks {
         if (was == text) return
         // (An older one that holds more, from another phone or before a new install, is kept beside it.)
         fun rows(j: JSONObject) = listOf("favourites", "lists", "names", "kinds", "hidden").sumOf { j.optJSONArray(it)?.length() ?: 0 }
-        if (was != null && runCatching { rows(JSONObject(was)) > rows(o) + 2 }.getOrDefault(false))
+        if (was != null && (keep || runCatching { rows(JSONObject(was)) > rows(o) + 2 }.getOrDefault(false)))
             runCatching { f.copyTo(File(dir, LISTS.removeSuffix(".json") + java.text.SimpleDateFormat(" yyyy-MM-dd HHmm", java.util.Locale.US).format(f.lastModified()) + ".json"), true) }
         f.writeTextSafe(text)
     }
     /** (In older versions this was "soundtracks.json", the name the soundtracks' settings are saved under too.) */
-    private const val LISTS = "soundtrack-lists.json"
+    const val LISTS = "soundtrack-lists.json"
 
     fun importFrom(context: Context, dir: File) {
         runCatching { SoundFinds.importFrom(context, dir) }

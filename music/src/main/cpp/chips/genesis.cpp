@@ -7,17 +7,21 @@
 // The Z80 (z80.h) runs line by line behind the 68000. Of the video chip only its interrupts, its counters and the way it
 // takes commands are kept; of the pads, a player who now and then presses Start.
 //
+// With a 32X in it (mode 8): mars.h, which answers for the cartridge slot from then on.
+//
 // Writes to the chips (`where`): 0x1000 | register (the YM2612's first half), 0x1100 | register (its second half),
 // 0x1200 the SN76489 (the byte sent). standing(): below 64 the chips as the search sees them (note()); 0x2000 | half <<
 // 8 | register the YM2612's registers and 0x2210 + k the SN76489's, for the file. As the search sees them:
 //   r[ch] block and the F-number's top, r[0x06 + ch] its low byte (channels 0 to 5); r[0x0C + half] the top part that
 //   waits for its low byte; r[0x0F] the sixth channel plays samples; r[0x10..0x25] the SN76489 as on the Master System;
 //   r[0x26 + ch] which of the channel's operators are keyed on.
+#include "mars.h"
 #include "watch.h"
 #include "z80.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -133,9 +137,10 @@ struct ZHost {
 class Genesis final : public ChipMachine {
 public:
   // mode: 0 = by listening first, 1 = the 68000 is watched, 2 = the Z80; and 4: a European console (50 pictures a second),
-  // which cartridges for Europe only ask for before they begin.
+  // which cartridges for Europe only ask for before they begin; and 8: with a 32X.
   explicit Genesis(std::shared_ptr<const std::vector<uint8_t>> rom, int mode = 0)
       : rom_(std::move(rom)), pal_(mode & 4), lines_(mode & 4 ? 313 : kLines), clock_(mode & 4 ? kClockPal : kClock) {
+    if (mode & 8) mars_ = std::make_unique<Mars>(rom_, writes_, pal_);
     mode &= 3;
     const auto& b = *rom_;
     big_ = b.size() > 0x400000;
@@ -155,7 +160,7 @@ public:
       if (b[0x1B0] == 'R' && b[0x1B1] == 'A') {
         auto be32 = [&](size_t at) { return uint32_t(b[at] << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3]); };
         const uint32_t from = be32(0x1B4), to = be32(0x1B8);
-        if (from < to && to - from < 0x20000 && from >= 0x100000) sramStart_ = from & ~1u, sramEnd_ = to | 1u, sramOver_ = from < b.size();
+        if (from < to && to - from < 0x20000 && from >= 0x100000) sramStart_ = from & ~1u, sramEnd_ = to | 1u, sramOver_ = from < b.size() && !(mars_ && b[0x1B2] == 0xE8);  // (E8: a memory chip on two wires, always there)
       }
     }
     version_ = pal_ ? 0xE0 : abroad || !japan ? 0xA0 : 0x20;
@@ -165,6 +170,7 @@ public:
 
   void power() override {
     std::memset(&s, 0, sizeof s);
+    if (mars_) mars_->power();
     s.sr = 0x2700;
     s.a[7] = read32(0), s.pc = read32(4) & 0xFFFFFF;
     s.reset = true;
@@ -183,11 +189,15 @@ public:
   double clocksASecond() const override { return clock_; }
   double clocksAFrame() const override { return 3420.0 * double(lines_) / 7; }
   void keep(std::vector<uint8_t>& state) const override {
-    state.resize(sizeof s);
+    state.resize(sizeof s + (mars_ ? mars_->stateSize() : 0));
     std::memcpy(state.data(), &s, sizeof s);
+    if (mars_) mars_->keep(state.data() + sizeof s);
   }
   void back(const std::vector<uint8_t>& state) override {
-    if (state.size() == sizeof s) std::memcpy(&s, state.data(), sizeof s);
+    if (state.size() == sizeof s + (mars_ ? mars_->stateSize() : 0)) {
+      std::memcpy(&s, state.data(), sizeof s);
+      if (mars_) mars_->back(state.data() + sizeof s);
+    }
     writes_.clear();
   }
   void rest() override {
@@ -204,6 +214,11 @@ public:
     s.vdp[1] |= 0x20;  // (the picture's interrupt, which runs the player)
   }
   int mode() const { return zWatch_ ? 2 : 1; }
+  std::string told() const {
+    char text[80];
+    std::snprintf(text, sizeof text, "68000 %06X sr %04X%s, ", s.pc, s.sr, s.lost ? " LOST" : "");
+    return text + (mars_ ? mars_->told() : std::string());
+  }
   bool resting() const override { return zWatch_ ? s.z.pc == ZHost::kZ80Rest : s.pc == kRest; }
   void still(bool on) override { still_ = on; }
   bool arrive(uint32_t function, uint64_t most) override {
@@ -273,7 +288,7 @@ public:
     }
     if (!ring || !places || ring + 64 > 0x2000 || places + 12 > 0x2000) return false;
     const auto& rom = *rom_;
-    const uint32_t list = z[places + 6] | z[places + 7] << 8 | uint32_t(z[places + 8]) << 16;
+    const uint32_t list = inRom(z[places + 6] | z[places + 7] << 8 | uint32_t(z[places + 8]) << 16);
     if (!list || list + 2 >= rom.size()) return false;
     const uint32_t first = rom[list] | rom[list + 1] << 8;
     if (first < 2 || first & 1 || first > 1024 || list + first >= rom.size()) return false;
@@ -300,6 +315,7 @@ public:
     }
   }
   bool lost() const override { return s.lost; }
+  void whole(bool on) override { if (mars_) mars_->loud = on; }
   std::vector<ChipWrite>& writes() override { return writes_; }
 
   void run(uint64_t until, Watch* watch) override {
@@ -370,6 +386,7 @@ public:
 
 private:
   std::shared_ptr<const std::vector<uint8_t>> rom_;
+  std::unique_ptr<Mars> mars_;  // the 32X, where there is one
   std::vector<ChipWrite> writes_;
   Watch* watch_ = nullptr;  // the one given to run()
   Watch* see_ = nullptr;    // the 68000's (none when the Z80 is watched)
@@ -592,6 +609,7 @@ private:
     syncZ(lineStart(s.lines + 1));
     ++s.lines;
     const int line = int(s.lines % lines_);
+    if (mars_) mars_->asleep = zWatch_ && s.pc == kRest, mars_->run(lineStart(s.lines)), mars_->line(line >= 224, line == 224);
     if (line == 0) s.vblank = false;
     if (line <= 224) {
       if (--s.hcount < 0) {
@@ -611,6 +629,7 @@ private:
     return (*rom_)[a % rom_->size()];
   }
   bool sramAt(uint32_t a) const { return sramEnd_ && a >= sramStart_ && a <= sramEnd_ && (s.sramOn || !sramOver_); }
+  bool slot(uint32_t a) const { return mars_ && mars_->mine(a) && !(a < 0x400000 && sramAt(a)); }  // the 32X answers there
   uint8_t zFrom68(uint32_t a) {
     const uint32_t off = a & 0xFFFF;
     if (off < 0x4000) return s.zram[off & 0x1FFF];
@@ -636,6 +655,7 @@ private:
   // The bus itself: nothing watched, no clocks counted.
   uint8_t read8(uint32_t a) {
     a &= 0xFFFFFF;
+    if (slot(a)) return mars_->read8(a, s.clock);
     if (a < 0x400000) return sramAt(a) ? s.sram[(a - sramStart_) & 0xFFFF] : romAt(a);
     if (a >= 0xE00000) return s.ram[a & 0xFFFF];
     if ((a & 0xE00000) == 0xC00000) {
@@ -651,6 +671,7 @@ private:
   }
   uint16_t read16(uint32_t a) {
     a &= 0xFFFFFE;
+    if (slot(a)) return mars_->read16(a, s.clock);
     if (a < 0x400000 && !sramAt(a)) return uint16_t(romAt(a) << 8 | romAt(a + 1));
     if (a >= 0xE00000) return uint16_t(s.ram[a & 0xFFFF] << 8 | s.ram[(a + 1) & 0xFFFF]);
     if ((a & 0xE00000) == 0xC00000) return (a & 0x1F) < 0x10 ? vdpRead(a) : 0xFFFF;
@@ -670,6 +691,8 @@ private:
     a &= 0xFFFFFF;
     if (a >= 0xE00000) {
       s.ram[a & 0xFFFF] = v;
+    } else if (slot(a)) {
+      mars_->write8(a, v, s.clock);
     } else if (a < 0x400000) {
       if (sramAt(a)) s.sram[(a - sramStart_) & 0xFFFF] = v;
     } else if ((a & 0xE00000) == 0xC00000) {
@@ -709,6 +732,8 @@ private:
       bus((v >> 8) & 1, s.reset);
     } else if (a == 0xA11200) {
       bus(s.busreq, !((v >> 8) & 1));
+    } else if (slot(a)) {
+      mars_->write16(a, v, s.clock);
     } else {
       write8(a, uint8_t(v >> 8)), write8(a + 1, uint8_t(v));
     }
@@ -725,9 +750,18 @@ private:
       // are four bytes, the other way round.)
       wild += a < 0x200;  // (the vectors and the head: no song lies there)
       if (see_ && see_->wide) for (int i = 0; i < n; ++i) see_->cartridge(a + uint32_t(i));
-    } else if (a < 0xA00000) {
+    } else if (mars_ && a >= 0x880000 && a < 0xA00000) {
+      const uint32_t at = uint32_t(mars_->placeOf(a));
+      wild += at < 0x200;
+      if (see_ && see_->wide) for (int i = 0; i < n; ++i) see_->cartridge(at + uint32_t(i));
+    } else if (a < 0xA00000 && !(mars_ && a >= 0x840000)) {
       ++wild;
     }
+  }
+  // Where in the cartridge an address of the 68000's lies.
+  uint32_t inRom(uint32_t a) const {
+    const int64_t at = mars_ ? mars_->placeOf(a & 0xFFFFFF) : -1;
+    return at >= 0 ? uint32_t(at) : a & 0xFFFFFF;
   }
   void wrote(uint32_t a, uint32_t v, int n) {
     if (!see_) return;
@@ -1023,7 +1057,7 @@ private:
   void step() {
     cyc = 0;
     opAt_ = s.pc;
-    if ((s.pc & 1) || (s.pc >= 0x400000 && s.pc < 0xE00000)) {
+    if ((s.pc & 1) || (s.pc >= 0x400000 && s.pc < 0xE00000 && !(mars_ && s.pc >= 0x840000 && s.pc < 0xA00000))) {
       s.lost = true;  // (no program runs there)
       return;
     }
@@ -1046,7 +1080,10 @@ private:
       case 0xC: lineC(op); break;
       case 0xD: addSub(op, false); break;
       case 0xE: shift(op); break;
-      default: s.lost = true; break;  // (line A and line F: no Genesis game asks for them)
+      default:  // (line A and line F: no Genesis game asks for them, but Zaxxon's Motherbase does)
+        if (mars_) exception(op >> 12 == 10 ? 10 : 11, opAt_, false);
+        else s.lost = true;
+        break;
     }
     s.clock += cyc;
   }
@@ -1668,15 +1705,15 @@ std::vector<int> Genesis::handed(uint32_t where, int in) const {
       }
     }
   } else {
-    const uint32_t to = where & 0xFFFFFF;
+    const uint32_t to = where & 0xFFFFFF, inside = inRom(to);
     for (size_t i = 0x200; i + 6 <= end; i += 2) {
       const uint32_t op = w(i);
-      uint32_t target = ~0u;
+      uint32_t target = ~0u, near = ~0u;  // near: said by how far it is from here
       if (op == 0x4EB9 || op == 0x4EF9) target = l(i + 2) & 0xFFFFFF;
       else if (op == 0x4EB8 || op == 0x4EF8) target = uint32_t(int32_t(int16_t(w(i + 2)))) & 0xFFFFFF;
-      else if (op == 0x4EBA || op == 0x4EFA || op == 0x6100 || op == 0x6000) target = uint32_t(i + 2 + uint32_t(int32_t(int16_t(w(i + 2))))) & 0xFFFFFF;
-      else if ((op & 0xFF00) == 0x6100 || (op & 0xFF00) == 0x6000) target = uint32_t(i + 2 + uint32_t(int32_t(int8_t(op & 0xFF)))) & 0xFFFFFF;
-      if (target != to) continue;
+      else if (op == 0x4EBA || op == 0x4EFA || op == 0x6100 || op == 0x6000) near = uint32_t(i + 2 + uint32_t(int32_t(int16_t(w(i + 2))))) & 0xFFFFFF;
+      else if ((op & 0xFF00) == 0x6100 || (op & 0xFF00) == 0x6000) near = uint32_t(i + 2 + uint32_t(int32_t(int8_t(op & 0xFF)))) & 0xFFFFFF;
+      if (target != to && near != inside) continue;
       if (stacked) {
         const uint32_t one = w(i - 2), two = w(i - 4), three = w(i - 6);
         const bool wide = in == 19;
@@ -1780,6 +1817,7 @@ std::vector<ChipWrite> Genesis::standing() const {
     for (int reg = 0xB0; reg < 0xB7; ++reg) if ((reg & 3) != 3) out.push_back({0, uint16_t(at | reg), s.ym[half][reg]});
   }
   for (int k = 0x10; k <= 0x1D; ++k) if (k != 0x17) out.push_back({0, uint16_t(0x2200 | k), s.psg[k]});
+  if (mars_) mars_->standing(out);
   return out;
 }
 
@@ -1826,6 +1864,10 @@ std::vector<uint8_t> Genesis::vgm(const std::vector<ChipWrite>& standing, const 
     if (w.where < 64) return true;  // (as the search sees it)
     if (w.where >= 0x1000 && w.where < 0x1200) {
       out.push_back(uint8_t(0x52 + ((w.where >> 8) & 1))), out.push_back(uint8_t(w.where)), out.push_back(w.value);
+    } else if (w.where >= 0x4000) {
+      // The PWM: which register, its twelve bits.
+      static const uint8_t reg[4] = {0x20, 0x30, 0x40, 0x10};
+      out.push_back(0xB2), out.push_back(uint8_t(reg[(w.where >> 12 & 7) - 4] | (w.where & 15))), out.push_back(w.value);
     } else if (w.where == 0x1200) {
       psg(w.value);
     } else if (w.where >= 0x2000 && w.where < 0x2200) {
@@ -1846,6 +1888,7 @@ std::vector<uint8_t> Genesis::vgm(const std::vector<ChipWrite>& standing, const 
   auto out = vgmOf(standing, writes, from, until, loop, clock_, 0x2C, pal_ ? 7600489 : kFm, 0x52, memory);
   const uint32_t psgClock = pal_ ? 3546893 : 3579545;
   for (int i = 0; i < 4; ++i) out[size_t(0x0C + i)] = uint8_t(psgClock >> (8 * i));
+  if (mars_) for (int i = 0; i < 4; ++i) out[size_t(0x70 + i)] = uint8_t(23011361u >> (8 * i));
   out[0x28] = 0x09, out[0x29] = 0x00, out[0x2A] = 16, out[0x2B] = 0;
   return out;
 }
@@ -1874,6 +1917,7 @@ bool genesisPal(const std::vector<uint8_t>& rom) {
   const int bits = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 4;
   return (bits & 8) && !(bits & 5);
 }
+std::string genesisTold(const ChipMachine& m) { return static_cast<const Genesis&>(m).told(); }
 int genesisMode(const ChipMachine& m) { return static_cast<const Genesis&>(m).mode(); }
 
 } // namespace gamemusic

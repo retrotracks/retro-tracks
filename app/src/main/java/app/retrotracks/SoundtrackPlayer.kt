@@ -99,7 +99,11 @@ object SoundtrackPlayer {
         e.onStart = { r -> main.post { shown(r) } }
         e.onEnd = { following(it, false) }
         e.onFail = { r ->
-            main.post { asked = null; android.widget.Toast.makeText(app, tr("“{1}” can't be played", r.song.title), android.widget.Toast.LENGTH_SHORT).show() }
+            val lacks = Soundtracks.lacks(c.applicationContext, r.album.system)
+            main.post {
+                asked = null
+                android.widget.Toast.makeText(app, lacks ?: tr("“{1}” can't be played", r.song.title), if (lacks != null) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT).show()
+            }
             following(r, true)
         }
         e.onStop = { main.post { stopped() } }
@@ -772,6 +776,7 @@ class MusicJobService : Service() {
         Soundtracks.progress.value?.takeIf { !it.ended }?.let { Task(it.title, tr("{1} of {2}", minOf(it.done + 1, it.total), it.total) + "  ·  " + it.now, (it.done + it.part) / it.total) },
         SongFiles.progress.value?.takeIf { !it.ended }?.let { Task(tr("Exporting songs"), tr("{1} of {2}", it.done + 1, it.total) + "  ·  " + it.now, (it.done + it.part) / it.total) },
         Scraper.progress.value?.takeIf { !it.ended }?.let { Task(tr("Scraping"), tr("{1} of {2}", (it.done + 1).coerceAtMost(it.total), it.total) + "  ·  " + it.now, it.done / it.total.toFloat()) },
+        (DataMove.state.value as? DataMove.State.Work)?.let { Task(it.title, it.text, it.part) },
         SoundKeep.progress.value?.takeIf { !it.ended }?.let { Task(tr("Keeping music"), tr("{1} of {2}", it.done + 1, it.total) + "  ·  " + it.now, (it.done + it.part) / it.total) },
         Splits.progress.value?.takeIf { !it.ended }?.let { Task(it.title, it.now, if (it.total > 0) (it.done + it.part) / it.total else -1f) },
     )
@@ -789,7 +794,7 @@ class MusicJobService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int { if (intent?.action == "stop") stopAll(); return START_NOT_STICKY }
     override fun onTimeout(startId: Int, fgsType: Int) { stopAll(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
     override fun onDestroy() { main.removeCallbacks(look); wake?.let { if (it.isHeld) it.release() }; super.onDestroy() }
-    private fun stopAll() { Soundtracks.stop(); SongFiles.stop(); Scraper.stop(); SoundKeep.stop(); Splits.stop() }
+    private fun stopAll() { Soundtracks.stop(); SongFiles.stop(); Scraper.stop(); SoundKeep.stop(); Splits.stop(); DataMove.stop() }
 
     private fun build(t: List<Task>): Notification {
         val b = Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_song_note).setOngoing(true).setOnlyAlertOnce(true)

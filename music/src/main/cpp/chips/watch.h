@@ -170,6 +170,7 @@ public:
   virtual bool resting() const = 0;
   // Runs until the game calls this function and stays right there, its return address taken off. False when it does not in time.
   virtual bool arrive(uint32_t function, uint64_t most) { (void)function, (void)most; return false; }
+  virtual void whole(bool on) { (void)on; }        // write down everything that sounds, not only what the search looks at
   virtual void still(bool on) = 0;                 // no interrupts from now on (or again)
   virtual std::vector<double> chipTimers() const { return {}; }  // (the sound chip's own timers, those that run: clocks between two of their turns)
   virtual double pace() const { return 0; }        // clocks between two interrupts of the timer as the game has set it now; 0: none
@@ -237,9 +238,10 @@ std::unique_ptr<ChipMachine> famicomDisk(std::shared_ptr<const std::vector<uint8
 // kind: 0 Master System, 1 Game Gear, 2 SG-1000 (sms.cpp).
 std::unique_ptr<ChipMachine> segaMasterSystem(std::shared_ptr<const std::vector<uint8_t>> rom, int kind, bool pal = false);
 // mode: 0 = which processor plays is found by listening, 1 = the 68000 is watched, 2 = the Z80; genesisMode(): which it is.
-// 4 on top: a European console.
+// 4 on top: a European console; 8: with a 32X.
 std::unique_ptr<ChipMachine> genesis(std::shared_ptr<const std::vector<uint8_t>> rom, int mode = 0);  // genesis.cpp
 int genesisMode(const ChipMachine& m);
+std::string genesisTold(const ChipMachine& m);  // for the test tool: where its processors are
 bool genesisPal(const std::vector<uint8_t>& rom);  // for a European console only: mode 4 (and 5, 6)
 std::unique_ptr<ChipMachine> pcEngine(std::shared_ptr<const std::vector<uint8_t>> rom, bool super);  // pce.cpp; super: a SuperGrafx
 std::unique_ptr<ChipMachine> msx(std::shared_ptr<const std::vector<uint8_t>> rom);  // msx.cpp

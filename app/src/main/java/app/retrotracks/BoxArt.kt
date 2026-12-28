@@ -17,7 +17,7 @@ import kotlin.concurrent.thread
 /**
  * Box art from the libretro collection (the one RetroArch uses), for games in the user's own
  * folders. One request at a time with a pause in between, what is on the screen first, only on Wi-Fi unless allowed
- * otherwise, and each picture once: they are kept, smaller, in the app's own folder. A switch in the settings turns it off.
+ * otherwise, and each picture once: they are kept, smaller, in the app's folder ([HomeFiles]). A switch in the settings turns it off.
  */
 object BoxArt {
     private const val AGENT = "RetroTracks/${BuildConfig.VERSION_NAME} (Android; box art)"
@@ -40,28 +40,31 @@ object BoxArt {
     fun setAnyNetwork(c: Context, on: Boolean) = prefs(c).edit().putBoolean("art_mobile", on).apply()
 
     private fun dir(c: Context) = File(c.filesDir, "art")
-    private fun folder(c: Context, system: String) = File(dir(c), system.ifEmpty { "other" })
+    /** What the app notes of a console's games, in its own storage: looked for, and not there. */
+    internal fun marks(c: Context, system: String) = File(dir(c), system.ifEmpty { "other" })
     internal fun key(path: String) = SongFiles.fileName(File(path).nameWithoutExtension).take(120)
-    private fun picture(c: Context, system: String, path: String) = File(folder(c, system), key(path) + ".webp")
+    private fun picture(c: Context, system: String, path: String) = HomeFiles.own(c, system, key(path), HomeFiles.COVERS)
     /** Looked for and not there (asked again after a month). */
-    private fun none(c: Context, system: String, path: String) = File(folder(c, system), key(path) + ".none")
+    private fun none(c: Context, system: String, path: String) = File(marks(c, system), key(path) + ".none")
+    /** The game called [name] (as [key] makes it) has no picture on purpose, or may be looked for again. */
+    internal fun unwanted(c: Context, system: String, name: String, yes: Boolean) { File(marks(c, system), "$name.none").let { if (yes) { it.parentFile?.mkdirs(); it.writeText("") } else it.delete() } }
 
     /** Not to be had anywhere, said the scraper. */
-    internal fun nothing(c: Context, system: String, path: String) = File(folder(c, system), key(path) + ".noart")
-    /** What is kept for a console: file names, and when each was written. */
-    internal fun kept(c: Context, system: String): Map<String, Long> = folder(c, system).listFiles().orEmpty().associate { it.name to it.lastModified() }
+    internal fun nothing(c: Context, system: String, path: String) = File(marks(c, system), key(path) + ".noart")
+    /** When a console's games were looked for in vain: the names of the marks, and when each was written. */
+    internal fun vain(c: Context, system: String): Map<String, Long> = marks(c, system).listFiles().orEmpty().associate { it.name to it.lastModified() }
 
-    private fun own(c: Context, system: String, path: String) = picture(c, system, path).takeIf { it.isFile && it.length() > 0 }
+    private fun own(c: Context, system: String, path: String) = HomeFiles.find(c, system, key(path), HomeFiles.COVERS)
     fun have(c: Context, system: String, path: String) = own(c, system, path) != null || MediaFolder.file(c, system, path, MediaFolder.COVERS) != null
     /** Keeps [bytes] (any picture) as the game's box art. */
     fun put(c: Context, system: String, path: String, bytes: ByteArray): Boolean {
-        save(small(bytes) ?: return false, picture(c, system, path))
+        save(c, small(bytes) ?: return false, picture(c, system, path))
         SoundtrackArt.forget(); version.value++
         return true
     }
     /** Looks for the game's picture in the libretro collection now. Not for the main thread. */
     fun fromCollection(c: Context, g: Game): Boolean {
-        save(find(c, g.system, g.path) ?: return false, picture(c, g.system, g.path))
+        save(c, find(c, g.system, g.path) ?: return false, picture(c, g.system, g.path))
         SoundtrackArt.forget(); version.value++
         return true
     }
@@ -73,16 +76,18 @@ object BoxArt {
         return null
     }
 
-    /** A picture of the user's own ([from] null: away with it, the collection's is fetched again). */
+    /**
+     * A picture of the user's own ([from] null: away with it, the downloaded one shows again, or is fetched anew). It lies in
+     * "my covers", where nothing but this replaces it; the one that was there goes to the recycle bin.
+     */
     fun setOwn(c: Context, system: String, path: String, from: Uri?): Boolean {
-        val f = picture(c, system, path)
+        val name = key(path)
+        val new = if (from == null) null else runCatching { c.contentResolver.openInputStream(from)?.use { it.readBytes() } }.getOrNull()?.let(::small) ?: return false
         none(c, system, path).delete()
-        if (from == null) f.delete()
-        else {
-            val b = runCatching { c.contentResolver.openInputStream(from)?.use { it.readBytes() } }.getOrNull()?.let(::small) ?: return false
-            save(b, f)
-        }
-        SoundtrackArt.forget(); version.value++
+        val was = HomeFiles.mine(c, system, name, HomeFiles.COVERS) ?: if (new == null) HomeFiles.find(c, system, name, HomeFiles.COVERS) else null
+        if (was != null && RecycleBin.put(c, DataItem(DataKind.ART, system, LibraryDb.cleanTitle(File(path).nameWithoutExtension), listOf(was), 1, was.length(), was.lastModified())).isNotEmpty()) return false
+        if (new != null) save(c, new, HomeFiles.chosen(c, system, name, HomeFiles.COVERS))
+        HomeFiles.shown()
         return true
     }
 
@@ -98,6 +103,8 @@ object BoxArt {
     /** The newest wish goes first: that is what is on the screen. */
     private fun want(c: Context, system: String, path: String) {
         if (!on(c) || path.isEmpty()) return
+        // (Nowhere to put it: the memory card is out, or the folder is being moved.)
+        if (!HomeFiles.ready(c)) return
         val no = none(c, system, path)
         if (no.isFile && System.currentTimeMillis() - no.lastModified() < MONTH) return
         synchronized(asked) {
@@ -121,15 +128,15 @@ object BoxArt {
             if (w == null) { synchronized(asked) { if (queue.isEmpty()) { worker = null; waiting.value = 0; return } }; continue }
             waiting.value = queue.size
             // No network, or the site is down: what is waiting is forgotten, and asked for again when it is next seen.
-            if (!allowed(c) || wrong >= 4) {
-                Jobs.note(c, if (wrong >= 4) "Box art: the site doesn't answer, tried again later" else "Box art: waits for Wi-Fi")
+            if (!allowed(c) || wrong >= 4 || !HomeFiles.ready(c)) {
+                if (HomeFiles.ready(c)) Jobs.note(c, if (wrong >= 4) "Box art: the site doesn't answer, tried again later" else "Box art: waits for Wi-Fi")
                 synchronized(asked) { asked.clear(); queue.clear(); worker = null; waiting.value = 0 }
                 return
             }
             runCatching { find(c, w.system, w.path) }
                 .onSuccess { b ->
                     wrong = 0
-                    if (b != null) { save(b, picture(c, w.system, w.path)); SoundtrackArt.forget(); version.value++ }
+                    if (b != null) { save(c, b, picture(c, w.system, w.path)); SoundtrackArt.forget(); version.value++ }
                     else Jobs.note(c, "No box art for ${File(w.path).name}")
                     if (b == null) none(c, w.system, w.path).apply { parentFile?.mkdirs(); writeText("") }
                 }
@@ -190,8 +197,9 @@ object BoxArt {
         return if (now <= SIDE) b else Bitmap.createScaledBitmap(b, b.width * SIDE / now, b.height * SIDE / now, true)
     }
 
-    private fun save(b: Bitmap, to: File) {
-        to.parentFile?.mkdirs()
+    private fun save(c: Context, b: Bitmap, to: File) {
+        check(HomeFiles.ready(c)) { "the folder isn't there" }
+        HomeFiles.place(c, to)
         @Suppress("DEPRECATION") val kind = if (android.os.Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
         SafeWrite.write(to) { b.compress(kind, 86, it) }
     }

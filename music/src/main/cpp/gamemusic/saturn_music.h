@@ -21,10 +21,14 @@ struct SaturnSong {
   int songs = 1;            // how many the bank holds (one alone is music; effects come many to a bank)
   std::string tonFile;      // the file that holds the tone bank that goes with it
   int64_t tonAt = 0, tonSize = 0;
+  // Further tone banks, by the number the song asks for them (all other numbers: the one above).
+  struct Tone { int number = 0; std::string file; int64_t at = 0, size = 0; };
+  std::vector<Tone> more;
   std::string title;
   int64_t length = 0, loopStart = -1, loopEnd = -1;  // samples at 44,100, one time through (loopEnd = length)
 
   // "<seqFile>/@score~saturn~<song>~<seqAt>~<tonAt>~<tonSize>~<tonFile>.satseq": all that is needed to play it again.
+  // (Behind tonFile, for each further bank: "*<number>~<at>~<size>~<file>".)
   std::string path() const;
 };
 

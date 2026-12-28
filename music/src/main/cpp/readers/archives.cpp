@@ -677,7 +677,10 @@ public:
       const Entry* parent = rawFrom(said, sound) || joinedFrom(said, pieces) ? find(entry.path.substr(0, mark)) : nullptr;
       if (parent) {
         auto file = open(*parent);
-        return !file ? nullptr : pieces.empty() ? openRaw(file, sound) : openJoined(file, pieces);
+        std::shared_ptr<Source> right;
+        if (sound.codec == 'y' || sound.codec == 't') if (const Entry* other = find(rightSide(parent->path))) right = open(*other);
+        if (sound.codec == 'g') return openParts(*this, parent->path, sound);
+        return !file ? nullptr : pieces.empty() ? openRaw(file, sound, right) : openJoined(file, pieces);
       }
     }
     const auto zipped = zipped_.find(entry.path);

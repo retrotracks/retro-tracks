@@ -257,16 +257,17 @@ GameIdentity gameIdentity(Container& container) {
     if (!title.empty()) id.family = id.console + ":" + title;
     id.version = "1." + std::to_string(at(0x14C));
     wholeCrc(container, "rom.gb", 0, id);
-  } else if (container.find("rom.md")) {
-    // The Genesis: its serial ("GM 00001009-00") and regions in its head, and the whole file's CRC-32.
-    const std::string head = textOf(container, "rom.md", 0x200);
-    id.console = "genesis";
+  } else if (container.find("rom.md") || container.find("rom.32x")) {
+    const char* rom = container.find("rom.md") ? "rom.md" : "rom.32x";
+    // The Genesis (and the 32X): its serial ("GM 00001009-00") and regions in its head, and the whole file's CRC-32.
+    const std::string head = textOf(container, rom, 0x200);
+    id.console = rom[4] == 'm' ? "genesis" : "32x";
     if (head.size() == 0x200) {
       for (size_t i = 0x183; i < 0x18E; ++i) if (std::isalnum(uint8_t(head[i])) || head[i] == '-') id.serial += head[i];
       while (!id.serial.empty() && id.serial.back() == '-') id.serial.pop_back();
       for (size_t i = 0x1F0; i < 0x1F3; ++i) if (std::isalpha(uint8_t(head[i]))) id.region += head[i];
     }
-    wholeCrc(container, "rom.md", 0, id);
+    wholeCrc(container, rom, 0, id);
   } else if (const Entry* virtualBoy = container.find("rom.vb")) {
     // Its code and version stand near the end, before the processor's own table of ways in.
     id.console = "vb";

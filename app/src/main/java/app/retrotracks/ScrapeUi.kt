@@ -38,7 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** "1,234" */
-private fun Int.said() = java.text.NumberFormat.getIntegerInstance().format(this)
+internal fun Int.said() = java.text.NumberFormat.getIntegerInstance().format(this)
 
 /**
  * Scrape: which consoles' games get their box art (and videos) from ScreenScraper. Rescrape on: every game of the chosen
@@ -153,25 +153,26 @@ fun AccountScreen(shell: Shell) {
         }.getOrNull() }
     }
     val pick = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) Prefs.treeUriToPath(uri)?.let { MediaFolder.pick(c, it); media = it; tick++ } ?: toast(c, tr("That folder can't be used. Pick one in the phone's storage or on a memory card."))
+        // (The app's own folder: that is what is used without picking one.)
+        if (uri != null) Prefs.treeUriToPath(uri)?.let { p -> val own = p == DataFolder.get(c).path || p.startsWith(HomeFiles.media(c).path); MediaFolder.pick(c, p.takeIf { !own }); media = p.takeIf { !own }; tick++ } ?: toast(c, tr("That folder can't be used. Pick one in the phone's storage or on a memory card."))
     }
     Column(Modifier.fillMaxSize()) {
         TopBar(tr("ScreenScraper Settings"), shell::back)
         WrapColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
             item { SettingsGroup(tr("Media folder")) }
             item {
-                SettingRow(tr("Downloaded media"), media ?: tr("This app's own folder"), value = tr("Change")) { runCatching { pick.launch(null) }.onFailure { toast(c, tr("This phone has no folder picker")) } }
+                SettingRow(tr("Downloaded media"), media ?: tr("Retro Tracks folder"), value = tr("Change")) { runCatching { pick.launch(null) }.onFailure { toast(c, tr("This phone has no folder picker")) } }
             }
             item {
                 val t = there
                 Text(when {
                     media == null -> tr("Already scraped with ES-DE or another app? Pick its downloaded_media folder: its box art and videos are used, and new ones are added there.")
                     t == null -> tr("Looking…")
-                    !t.first -> tr("That folder isn't there right now. New media goes into this app's own folder.")
+                    !t.first -> tr("That folder isn't there right now. New media goes into the Retro Tracks folder.")
                     else -> tr("Found for your games: {1} box art, {2} videos. New ones are added there; nothing in it is replaced or deleted.", t.second.first.said(), t.second.second.said())
                 }, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (media != null) item { SettingRow(tr("Use this app's own folder"), tr("The other folder stays as it is")) { MediaFolder.pick(c, null); media = null } }
+            if (media != null) item { SettingRow(tr("Use the Retro Tracks folder"), tr("The other folder stays as it is")) { MediaFolder.pick(c, null); media = null } }
             item { SettingsGroup(tr("Account")) }
             item {
                 Text(tr("ScreenScraper's pictures and videos are collected by its members. A free account gets you more of them each day."),

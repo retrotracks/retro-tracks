@@ -11,9 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.os.Build
 import android.os.Bundle
-import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
 import java.util.concurrent.Executors
@@ -83,16 +81,9 @@ object SoundWidgets {
     private fun big(c: Context, now: SoundtrackPlayer.Now?, cover: Cover?, height: Int) = RemoteViews(c.packageName, R.layout.widget_music).apply {
         setTextViewText(R.id.m_title, now?.song?.title ?: tr("Nothing playing"))
         setTextViewText(R.id.m_game, now?.album?.title ?: tr("Play shuffles all your music"))
-        // (Two rows of the home screen can be low: the game's name goes first. High ones have room for more.)
+        // (Sizes come from the layout, by the height the widget really has: some home screens say more than they give, and the
+        // song's name was cut off (a user, 27 Dec). Only in a very low one the game's name goes, by what the home screen says.)
         setViewVisibility(R.id.m_game, if (height in 1..84) View.GONE else View.VISIBLE)
-        val high = height >= 150
-        setTextViewTextSize(R.id.m_title, TypedValue.COMPLEX_UNIT_SP, if (high) 18f else 15f)
-        setTextViewTextSize(R.id.m_game, TypedValue.COMPLEX_UNIT_SP, if (high) 15f else 13f)
-        if (Build.VERSION.SDK_INT >= 31) {
-            setViewLayoutHeight(R.id.m_buttons, if (high) 56f else 44f, TypedValue.COMPLEX_UNIT_DIP)
-            setViewLayoutMargin(R.id.m_bar, RemoteViews.MARGIN_TOP, if (high) 14f else 7f, TypedValue.COMPLEX_UNIT_DIP)
-            setViewLayoutMargin(R.id.m_buttons, RemoteViews.MARGIN_TOP, if (high) 8f else 2f, TypedValue.COMPLEX_UNIT_DIP)
-        }
         setProgressBar(R.id.m_bar, 1000, now?.let { part(it, if (SoundtrackPlayer.now != null) SoundtrackPlayer.position else Soundtracks.prefs(c).getFloat("pos", 0f).toDouble()) } ?: 0, false)
         val favourite = now?.song?.favorite == true
         button(c, R.id.m_favorite, if (favourite) R.drawable.ic_song_favorite_on else R.drawable.ic_song_favorite, if (favourite) tr("Remove from favourites") else tr("Favourite"), SoundtrackService.FAVORITE)

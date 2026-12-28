@@ -114,11 +114,13 @@ object SoundFinds {
         if (rows.isEmpty() && moves.isEmpty()) return null
         val dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS).apply { mkdirs() }
         val f = File(dir, "Retro Tracks music finds ${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())}.txt")
-        f.writeTextSafe("# Retro Tracks music finds: where the music lies in ${rows.size} games, and how it is read.\n" +
+        val part = File(dir, ".${f.name}.part")
+        part.writeText("# Retro Tracks music finds: where the music lies in ${rows.size} games, and how it is read.\n" +
             "# It holds numbers and places only: no music, no part of a game, nothing about the person who made it.\n" +
             "# In Retro Tracks: Settings, Shared music finds.\n# $COLUMNS\n" +
             (rows.values + moves).joinToString("\n", postfix = "\n"))
-        return f
+        // (One from earlier today stays: this one gets a number.)
+        return SongFiles.settle(part, f)?.file
     }
 
     fun share(context: Context, f: File) {

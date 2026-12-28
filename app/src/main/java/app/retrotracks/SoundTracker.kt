@@ -82,7 +82,7 @@ object SoundTracker {
     private fun open(app: Context): TrackerDb {
         val mine = app.getDatabasePath(FILE)
         val copy = copyFile(app)
-        if (!mine.exists() && runCatching { copy.isFile && copy.canRead() }.getOrDefault(false)) {
+        if (!mine.exists() && !waits(app) && runCatching { copy.isFile && copy.canRead() }.getOrDefault(false)) {
             mine.parentFile?.mkdirs()
             runCatching { copy.copyTo(mine, true) }.onFailure { mine.delete() }
             // (Only a whole tracker is taken: anything else is left where it is, and a new one begun.)
@@ -102,6 +102,25 @@ object SoundTracker {
         .use { c -> buildSet { while (c.moveToNext()) add(c.getString(0) + " " + c.getString(1)) } } == setOf("table games", "table marks", "table lists", "table listed")
 
     private fun prefs(c: Context) = Soundtracks.prefs(c)
+
+    /** At the first start: where the copy lies is still to be chosen. Until then none is read or written. */
+    private fun waits(c: Context) = prefs(c).getBoolean("tracker_waits", false)
+    fun wait(context: Context, on: Boolean) {
+        prefs(context).edit().apply { if (on) putBoolean("tracker_waits", true) else remove("tracker_waits") }.commit()
+        if (!on) begin(context)
+    }
+
+    /**
+     * The app's folder is another one from now on. What a copy lying there says is added to what is known here; that copy itself
+     * stays, as "tracker.db.old", beside the new one. Not for the screen's thread.
+     */
+    fun moved(context: Context): Unit = synchronized(this) {
+        prefs(context).edit().remove("tracker_joined").remove("tracker_back").putBoolean("tracker_new", true).commit()
+        remember(context)
+        copyFile(context).let { if (it.isFile) SongFiles.aside(it) }
+        prefs(context).edit().putBoolean("tracker_new", true).commit()
+        publish(context)
+    }
     private fun version(c: Context) = runCatching { c.packageManager.getPackageInfo(c.packageName, 0).versionName }.getOrNull().orEmpty()
 
     // ---- games ----------------------------------------------------------------------------------------------------------
@@ -147,9 +166,10 @@ object SoundTracker {
                     put("line", l.line)
                     if (was != null && was[4] != 0L && was[1] != music.toLong()) put("shared", 0)
                     if (was != null && l.line.isEmpty() && l.known < 3) v.remove("line")  // (known from the first time)
-                } else for (k in listOf("state", "level", "why")) v.remove(k)
+                } else for (k in listOf("state", "why")) v.remove(k)
                 if (was == null) db.insertWithOnConflict("games", null, v.apply { put("print", l.print); put("first", now) }, SQLiteDatabase.CONFLICT_REPLACE)
                 else db.update("games", v, "print = ?", arrayOf(l.print))
+                if (l.why.isEmpty() && files(context).isNotEmpty()) fileKey(l.path).let { k -> if (files(context).remove(k) != null) db.delete("games", "print = ?", arrayOf(k)) }
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
@@ -161,20 +181,77 @@ object SoundTracker {
     private fun packed(lines: List<String>): ByteArray = ByteArrayOutputStream().also { out -> DeflaterOutputStream(out).use { it.write(lines.joinToString("\n").toByteArray()) } }.toByteArray()
     private fun unpacked(b: ByteArray): List<String> = InflaterInputStream(ByteArrayInputStream(b)).use { it.readBytes().toString(Charsets.UTF_8) }.split('\n').filter { it.isNotEmpty() }
 
+    /** What an earlier scan here says of a game: its song list (empty: it has no music), or [why] it could not be read. */
+    class Before(val lines: List<String>, val why: String = "")
+
     /**
-     * What an earlier scan here found in the game with this [print]: its song list, an empty one when nothing was found, or
-     * null when it has to be looked through (never scanned here, or by a reader that knew less, or it failed). [known]: what
-     * the database says of it now; a game without music is looked through again once that is more than it was.
+     * What an earlier scan here found in the game with this [print], or null when it has to be looked through: never scanned
+     * here, or by a reader that knew less. A game that gave no music (it has none, took too long, could not be read) is
+     * looked through again only by a newer app or with a newer database than the last time. [known]: what the database says of it now.
      */
-    fun own(context: Context, print: String, known: Int, level: String): List<String>? = synchronized(this) {
-        waiting[print]?.let { l -> return@synchronized if (l.why.isEmpty() && l.level == level) l.lines else null }
+    fun before(context: Context, print: String, known: Int, level: String): Before? = synchronized(this) {
+        waiting[print]?.let { l -> return@synchronized if (l.level != level) null else if (l.why.isNotEmpty()) Before(emptyList(), l.why) else l.lines?.let { Before(it) } }
         runCatching {
-            db(context).rawQuery("SELECT state, known, lines FROM games WHERE print = ? AND level = ? AND state IN (1, 2)", arrayOf(print, level)).use { c ->
-                if (!c.moveToFirst()) null
-                else if (c.getInt(0) == 2) if (known <= c.getInt(1)) emptyList() else null
-                else if (c.isNull(2)) null else unpacked(c.getBlob(2))
+            db(context).rawQuery("SELECT state, known, lines, app, base, why, music + jingles, system FROM games WHERE print = ? AND level = ?", arrayOf(print, level)).use { c ->
+                if (!c.moveToFirst()) return@use null
+                val lines = if (c.isNull(2)) null else unpacked(c.getBlob(2))
+                if (c.getInt(0) == 1 && c.getInt(6) > 0) return@use lines?.let { Before(it) }
+                if (known > c.getInt(1) || updated(context, c.getString(3), c.getInt(4)) || Soundtracks.keysNew(context, c.getString(7))) return@use null
+                when (c.getInt(0)) { 3 -> Before(emptyList(), c.getString(5)); 2 -> Before(emptyList()); else -> lines?.let { Before(it) } }
             }
         }.getOrNull()
+    }
+
+    /** Is the app or its database newer than the ones a game was last scanned with? */
+    private fun updated(context: Context, app: String, base: Int) = SoundBase.info(context).version > base || newer(version(context), app)
+
+    /** Is version [a] newer than [b]? "0.10" is newer than "0.9", "0.7" than "0.7-preview2", and any than none at all. */
+    internal fun newer(a: String, b: String): Boolean {
+        fun numbers(t: String) = Regex("\\d+").findAll(t).map { it.value.toLongOrNull() ?: 0L }.toList()
+        fun compare(x: List<Long>, y: List<Long>): Int {
+            for (i in 0 until maxOf(x.size, y.size)) (x.getOrNull(i) ?: 0L).compareTo(y.getOrNull(i) ?: 0L).let { if (it != 0) return it }
+            return 0
+        }
+        if (a.isEmpty() || b.isEmpty()) return a.isNotEmpty()
+        compare(numbers(a.substringBefore('-')), numbers(b.substringBefore('-'))).let { if (it != 0) return it > 0 }
+        val x = a.substringAfter('-', ""); val y = b.substringAfter('-', "")
+        return if (x.isEmpty() || y.isEmpty()) x.isEmpty() && y.isNotEmpty() else compare(numbers(x), numbers(y)) > 0
+    }
+
+    // Files that failed before their game could be told by its contents (the app closed twice over them, or they never came
+    // to an end while they were opened): known by name and size. In the table like the others, under a print no game can have.
+    private fun fileKey(path: String): String = File(path).let { f ->
+        "x" + java.security.MessageDigest.getInstance("SHA-1").digest("${f.name}|${f.length()}".toByteArray()).joinToString("") { "%02x".format(it) }.take(15)
+    }
+    private class Failed(val why: String, val app: String, val base: Int, val level: String)
+    private var failed: HashMap<String, Failed>? = null
+    private fun files(context: Context): HashMap<String, Failed> = failed ?: HashMap<String, Failed>().also { m ->
+        db(context).rawQuery("SELECT print, why, app, base, level FROM games WHERE print LIKE 'x%'", null).use { c ->
+            while (c.moveToNext()) m[c.getString(0)] = Failed(c.getString(1), c.getString(2), c.getInt(3), c.getString(4))
+        }
+        failed = m
+    }
+
+    fun fileFailed(context: Context, album: Soundtrack, path: String, why: String, level: String): Unit = synchronized(this) {
+        val f = File(path)
+        if (!f.exists()) return@synchronized
+        val key = fileKey(path); val now = System.currentTimeMillis()
+        val new = Failed(why, version(context), SoundBase.info(context).version, level)
+        val known = files(context)
+        db(context).insertWithOnConflict("games", null, ContentValues().apply {
+            put("print", key); put("system", album.system); put("title", album.title); put("file", f.name); put("size", f.length()); put("date", f.lastModified())
+            put("first", now); put("last", now); put("app", new.app); put("base", new.base); put("level", level); put("known", 0); put("origin", 0)
+            put("state", 3); put("why", why); put("music", 0); put("jingles", 0); put("sounds", 0)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+        known[key] = new
+        prefs(context).edit().putBoolean("tracker_new", true).apply()
+    }
+
+    /** Why the file at [path] could not even be opened the last time; null: it is to be tried (again). */
+    fun fileBefore(context: Context, path: String, level: String): String? = synchronized(this) {
+        val known = runCatching { files(context) }.getOrNull()
+        if (known.isNullOrEmpty()) null
+        else known[fileKey(path)]?.takeIf { it.level == level && !updated(context, it.app, it.base) }?.why
     }
 
     /** What the page says of it: games scanned, those the database did not know, and of these the ones with music. */
@@ -193,6 +270,7 @@ object SoundTracker {
     /** Something was marked, played or put in a list: written down a little later, together with what follows. */
     fun soon(seconds: Long = 6) {
         val c = app ?: return
+        if (waits(c)) return
         synchronized(soonLock) {
             next?.let { if (!it.isDone && it.getDelay(TimeUnit.SECONDS) <= seconds) return else it.cancel(false) }
             next = hand.schedule({ runCatching { remember(c); publish(c) }.onFailure { android.util.Log.w(TAG, "marks: $it") } }, seconds, TimeUnit.SECONDS)
@@ -210,6 +288,7 @@ object SoundTracker {
 
     /** Takes the marks and playlists as they are now. Those of songs that are not here at the moment stay as they were. */
     fun remember(context: Context): Unit = synchronized(this) {
+        if (waits(context)) return@synchronized
         flush(context)
         join(context)
         fill(context)
@@ -330,6 +409,7 @@ object SoundTracker {
                     if (whole) {
                         db.execSQL("ATTACH DATABASE ? AS was", arrayOf<Any>(tmp.path))
                         // (Written by another version of the app: what both know goes over.)
+                        val keys = db.rawQuery("SELECT key FROM was.marks UNION SELECT key FROM was.listed", null).use { c -> buildSet { while (c.moveToNext()) add(c.getString(0)) } }
                         fun columns(of: String) = db.rawQuery("PRAGMA $of", null).use { c -> buildList { while (c.moveToNext()) add(c.getString(1)) } }
                         try {
                             for (t in listOf("games", "marks", "lists", "listed")) {
@@ -337,13 +417,18 @@ object SoundTracker {
                                 if (both.isNotEmpty()) db.execSQL("INSERT OR IGNORE INTO main.$t ($both) SELECT $both FROM was.$t")
                             }
                         } finally { db.execSQL("DETACH DATABASE was") }
+                        failed = null
+                        // (Games that are here already, when the folder was changed: their songs get now what was said of them there.)
+                        val store = Soundtracks.db(context)
+                        val here = store.signed().filter { it.state == 1 }.map { it.id to it.print } + store.albums().filter { !it.own && it.state == 1 }.map { it.id to "" }
+                        for ((id, print) in here) store.album(id)?.let { if (Soundtracks.keyOf(print, it.system, it.path) in keys) give(context, it, print) }
                         p.edit().putBoolean("tracker_back", true).commit()
                     } else throw java.io.IOException("not whole")
                 } finally { SQLiteDatabase.deleteDatabase(tmp) }
             }.onFailure {
                 // (Kept beside the new one, which would be written over it.)
                 android.util.Log.w(TAG, "the copy from before: $it")
-                copy.renameTo(File(copy.path + ".old"))
+                SongFiles.aside(copy)
             }
             p.edit().putBoolean("tracker_joined", true).commit()
         }

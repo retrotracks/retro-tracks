@@ -33,11 +33,11 @@ constexpr double kSteps = 64;  // of a clock: what the pace is written in
 constexpr int kModeShift = 60;  // where a recipe keeps the Genesis's mode (its player's mapper is never used there)
 // (4 on top: a European console.)
 // (Two processors, either of which may play.)
-bool twoMinds(const std::string& rom) { return hasSuffix(rom, ".md") || hasSuffix(rom, ".ngp"); }
+bool twoMinds(const std::string& rom) { return hasSuffix(rom, ".md") || hasSuffix(rom, ".32x") || hasSuffix(rom, ".ngp"); }
 int modeOf(const std::string& rom, const ChipRecipe& r) { return twoMinds(rom) ? int(r.playerMapper >> kModeShift) & 7 : r.pal ? 4 : 0; }
 // Is this cartridge for a European console only (which draws 50 pictures a second, and plays that much slower)?
 int palOf(Container& container, const std::string& rom, const std::vector<uint8_t>& bytes) {
-  bool pal = (hasSuffix(rom, ".md") && genesisPal(bytes)) || (hasSuffix(rom, ".nes") && famicomPal(bytes));
+  bool pal = ((hasSuffix(rom, ".md") || hasSuffix(rom, ".32x")) && genesisPal(bytes)) || (hasSuffix(rom, ".nes") && famicomPal(bytes));
   if (hasSuffix(rom, ".sms")) {
     // (Nothing in a Master System cartridge says so; the file's name does: "Sonic Chaos (Europe).sms".)
     std::lock_guard<std::mutex> hold(container.noteLock);
@@ -72,6 +72,7 @@ std::unique_ptr<ChipMachine> machineFor(const std::string& rom, std::shared_ptr<
   if (hasSuffix(rom, ".gg")) return segaMasterSystem(std::move(bytes), 1);
   if (hasSuffix(rom, ".sg")) return segaMasterSystem(std::move(bytes), 2);
   if (hasSuffix(rom, ".md")) return genesis(std::move(bytes), mode);
+  if (hasSuffix(rom, ".32x")) return genesis(std::move(bytes), mode | 8);
   if (hasSuffix(rom, ".vb")) return virtualBoy(std::move(bytes));
   if (hasSuffix(rom, ".ws")) return wonderSwan(std::move(bytes));
   if (hasSuffix(rom, ".ngp")) return neoGeoPocket(std::move(bytes), mode);
@@ -185,7 +186,7 @@ Track trackOf(const std::string& rom, const std::string& recipe, const ChipSong&
   t.sampleRate = kRate, t.channels = 2;
   t.samples = std::llround(s.seconds * kRate);
   if (s.loop >= 0) t.loops = true, t.loopStart = std::llround(s.loop * kRate), t.loopEnd = t.samples;
-  t.codec = boardFile(rom) ? boardCodec(rom) : hasSuffix(rom, ".nes") ? "NES sequence" : hasSuffix(rom, ".fds") ? "Famicom Disk System sequence" : hasSuffix(rom, ".sms") ? "Master System sequence" : hasSuffix(rom, ".gg") ? "Game Gear sequence" : hasSuffix(rom, ".sg") ? "SG-1000 sequence" : hasSuffix(rom, ".md") ? "Genesis sequence" : hasSuffix(rom, ".vb") ? "Virtual Boy sequence" : hasSuffix(rom, ".ws") ? "WonderSwan sequence" : hasSuffix(rom, ".ngp") ? "Neo Geo Pocket sequence" : hasSuffix(rom, ".pce") ? "PC Engine sequence" : hasSuffix(rom, ".sgx") ? "SuperGrafx sequence" : hasSuffix(rom, ".msx") ? "MSX sequence" : hasSuffix(rom, ".col") ? "ColecoVision sequence" : hasSuffix(rom, ".sfc") ? "Super Nintendo sequence" : hasSuffix(rom, ".gba") ? "Game Boy Advance program" : "Game Boy sequence";
+  t.codec = boardFile(rom) ? boardCodec(rom) : hasSuffix(rom, ".nes") ? "NES sequence" : hasSuffix(rom, ".fds") ? "Famicom Disk System sequence" : hasSuffix(rom, ".sms") ? "Master System sequence" : hasSuffix(rom, ".gg") ? "Game Gear sequence" : hasSuffix(rom, ".sg") ? "SG-1000 sequence" : hasSuffix(rom, ".md") ? "Genesis sequence" : hasSuffix(rom, ".32x") ? "32X sequence" : hasSuffix(rom, ".vb") ? "Virtual Boy sequence" : hasSuffix(rom, ".ws") ? "WonderSwan sequence" : hasSuffix(rom, ".ngp") ? "Neo Geo Pocket sequence" : hasSuffix(rom, ".pce") ? "PC Engine sequence" : hasSuffix(rom, ".sgx") ? "SuperGrafx sequence" : hasSuffix(rom, ".msx") ? "MSX sequence" : hasSuffix(rom, ".col") ? "ColecoVision sequence" : hasSuffix(rom, ".sfc") ? "Super Nintendo sequence" : hasSuffix(rom, ".gba") ? "Game Boy Advance program" : "Game Boy sequence";
   t.music = s.music;
   return t;
 }
@@ -274,10 +275,12 @@ std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& image, c
   // "TMR SEGA" a Master System looks for; its region says Game Gear or not.
   if (image && image->size() >= 0x2000 && image->size() <= (8 << 20)) {
     auto sega = [&](const char* console, const char* name) { return std::make_unique<ListedContainer>(console, image, std::vector<Entry>{{name, 0, image->size()}}); };
-    // The Genesis: by its name, or by the "SEGA" its head begins with (not the 32X's).
+    // The Genesis: by its name, or by the "SEGA" its head begins with. The 32X: by its name, or by "MARS CHECK MODE" further on.
     char head[16] = {};
     const bool said = image->size() >= 0x8000 && image->read(0x100, reinterpret_cast<uint8_t*>(head), sizeof head);
     const bool sega16 = said && std::memcmp(head, "SEGA", 4) == 0 && !std::strstr(std::string(head, sizeof head).c_str(), "32X");
+    char check[16] = {};
+    if ((said || kind == "32x") && image->read(0x3C0, reinterpret_cast<uint8_t*>(check), sizeof check) && (std::memcmp(check, "MARS CHECK MODE", 15) == 0 || (kind == "32x" && std::memcmp(head, "SEGA", 4) == 0))) return sega("32X", "rom.32x");
     if (kind == "md" || kind == "gen" || (sega16 && kind != "32x" && kind != "sms" && kind != "gg")) return sega("Genesis", "rom.md");
     if (kind == "sms") return sega("Master System", "rom.sms");
     if (kind == "gg") return sega("Game Gear", "rom.gg");
@@ -571,7 +574,7 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
   if (!mode && twoMinds(rom)) {
     // The Genesis (and the Neo Geo Pocket): when watching the processor that seemed to play finds little, the other one.
     const auto& musicIn = musicOf;
-    mode = hasSuffix(rom, ".md") ? genesisMode(*machine) : neoGeoPocketMode(*machine);
+    mode = hasSuffix(rom, ".md") || hasSuffix(rom, ".32x") ? genesisMode(*machine) : neoGeoPocketMode(*machine);
     if (musicIn(finds) < 3 && !scanStopped()) {
       auto other = machineFor(rom, bytes, (3 - mode) | pal);
       until = worked() + budget * 0.75;

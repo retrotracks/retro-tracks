@@ -34,6 +34,8 @@ object SongFiles {
     val progress = MutableStateFlow<Progress?>(null)
     @Volatile private var stop = false
     fun stop() { stop = true }
+    // Files that hold every song of a game (NSF, GBS...) and were copied in this export: once is enough.
+    private val copied = HashMap<String, Made>()
 
     /**
      * Where MP3 and FLAC files go: the folder picked in the Soundtracks settings, else the phone's Download folder. In it
@@ -96,8 +98,11 @@ object SongFiles {
             val db = Soundtracks.db(app)
             val made = ArrayList<String>()
             var done = 0
+            var there = 0
             var failed = 0
             var full = false
+            var lacks: String? = null
+            copied.clear()
             var lastFolder = root.path
             val titles = db.albums().filter { it.state == 1 }.groupBy { it.title.lowercase() }
             for ((i, s) in songs.withIndex()) {
@@ -118,28 +123,31 @@ object SongFiles {
                     val ready = !s.cut && (from == "mp3" || from == "flac")
                     Soundtracks.open(app, album, s.part)?.use { open ->
                         var flac: File? = null
+                        val outs = ArrayList<Made>()
                         for ((k, kind) in order.withIndex()) {
                             if (stop) break
                             val step = { p: Float -> progress.value = Progress(i, songs.size, s.title, (k + p) / order.size, failed, lastFolder, false); !stop }
                             val dir = File(folderOf(app, kind), game)
                             lastFolder = dir.path
-                            val out: File? = when (kind) {
+                            val out: Made? = when (kind) {
                                 // (An MP3 is kept an MP3: as FLAC it would only be bigger.)
-                                ExportKind.FLAC -> if (ready) copy(open, s.file, File(dir, "$name.$from"))?.also { dress(it, tags) }
-                                    else render(open, s, File(dir, "$name.flac"), true, tags, step)?.also { flac = it }
-                                ExportKind.MP3 -> if (ready && from == "mp3") copy(open, s.file, File(dir, "$name.mp3"))?.also { dress(it, tags) }
+                                ExportKind.FLAC -> if (ready) copy(open, s.file, File(dir, "$name.$from"), tags)
+                                    else render(open, s, File(dir, "$name.flac"), true, tags, step)?.also { flac = it.file }
+                                ExportKind.MP3 -> if (ready && from == "mp3") copy(open, s.file, File(dir, "$name.mp3"), tags)
                                     else render(open, s, File(dir, "$name.mp3"), false, tags, step)
-                                else -> own(open, s, from, dir, name, game)?.also { if (ready) dress(it, tags) }
+                                else -> own(open, s, from, dir, name, game, if (ready) tags else null)
                                     // No file of its own (a song made as the game runs, a piece of a longer track): FLAC, the same sound.
-                                    ?: if (stop) null else flac?.let { f -> copyFile(f, File(dir, f.name)) } ?: render(open, s, File(dir, "$name.flac"), true, tags, step)
+                                    ?: if (stop) null else flac?.let { f -> copyFile(f, File(dir, "$name.flac")) } ?: render(open, s, File(dir, "$name.flac"), true, tags, step)
                             }
-                            if (out != null && kind != ExportKind.SOUND) made += out.path
+                            if (out != null) outs += out
+                            if (out != null && out.fresh && kind != ExportKind.SOUND) made += out.file.path
                         }
+                        if (outs.isNotEmpty() && outs.none { it.fresh }) there++
                     } ?: error(tr("The game's file can't be opened"))
                     !stop
                 }
                 r.onSuccess { if (it) { done++; job.done("${s.id}") } }
-                    .onFailure { failed++; android.util.Log.w("SongFiles", "${s.title}: $it"); job.failed("${s.id}", it.message) }
+                    .onFailure { failed++; if (lacks == null) lacks = db.album(s.album)?.let { a -> Soundtracks.lacks(app, a.system) }; android.util.Log.w("SongFiles", "${s.title}: $it"); job.failed("${s.id}", it.message) }
             }
             // Other music players find them at once.
             if (made.isNotEmpty()) MediaScannerConnection.scanFile(app, made.toTypedArray(), null, null)
@@ -147,7 +155,8 @@ object SongFiles {
             // (A short note, then the bar goes: the line used to stay on the page.)
             val places = order.map { if (it == ExportKind.SOUND) tr("Kept music") + "/" + soundFolder(app).name else folderOf(app, it).path }.distinct()
             val note = trPlural(done, "{1} song exported to {2}", "{1} songs exported to {2}", done, places.joinToString("  ·  ")) +
-                (if (failed > 0) "  ·  " + tr("{1} could not be exported", failed) else "") + (if (full) "  ·  " + tr("The storage is almost full") else "")
+                (if (there > 0) "  ·  " + trPlural(there, "{1} was there already", "{1} were there already", there) else "") +
+                (if (failed > 0) "  ·  " + tr("{1} could not be exported", failed) + (lacks?.let { ": $it" } ?: "") else "") + (if (full) "  ·  " + tr("The storage is almost full") else "")
             android.os.Handler(android.os.Looper.getMainLooper()).post { toast(app, note) }
             progress.value = null
         }
@@ -169,19 +178,20 @@ object SongFiles {
      * Copies the song's own music file into [dir], with any library file it needs; null when it has none other players
      * can open: a song made as the game runs, one in a bank with others, a piece cut from a longer track.
      */
-    private fun own(open: app.retrotracks.music.OpenAlbum, s: Song, ending: String, dir: File, name: String, game: String): File? {
+    private fun own(open: app.retrotracks.music.OpenAlbum, s: Song, ending: String, dir: File, name: String, game: String, /** For music files made ready by others. */ tags: SongTags?): Made? {
         if (s.cut) return null
-        if (ending in MULTI) return File(dir, "$game.$ending").let { f -> if (f.isFile) f else runCatching { copy(open, s.file, f) }.getOrNull() }
+        if (ending in MULTI) {
+            val key = "$dir\t$game\t${s.album}\t${s.part}\t${s.file}"
+            return copied[key] ?: runCatching { copy(open, s.file, File(dir, "$game.$ending")) }.getOrNull()?.also { copied[key] = it }
+        }
         val psf = PSF.matches(ending)
         if (s.sub > 1 || (ending !in OWN && !psf)) return null
-        val out = runCatching { copy(open, s.file, File(dir, "$name.$ending")) }.getOrNull() ?: return null
+        val out = runCatching { copy(open, s.file, File(dir, "$name.$ending"), tags) }.getOrNull() ?: return null
         if (psf) {
             val base = s.file.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
-            for (lib in psfLibs(out)) {
-                val to = File(dir, lib)
-                if (to.isFile) continue
-                if (runCatching { copy(open, base + lib, to) }.getOrNull() == null) { out.delete(); return null }
-            }
+            // (A library has to have the very name the song asks for. Another one by that name stays, and the song goes as FLAC.)
+            for (lib in psfLibs(out.file))
+                if (runCatching { copy(open, base + lib, File(dir, lib), exact = true) }.getOrNull() == null) { if (out.fresh) out.file.delete(); return null }
         }
         return out
     }
@@ -207,29 +217,79 @@ object SongFiles {
         }
     }.getOrDefault(emptyList())
 
-    // ---- writing through a part file ---------------------------------------------------------------------------------
+    // ---- writing through a part file: a file that is there already is never replaced -----------------------------------
 
-    /** Makes [out] through a hidden ".part" file, so nothing half written is left; null when stopped. */
-    private fun into(out: File, make: (File) -> Unit): File? {
+    /** A file that was asked for: made just now ([fresh]), or there already with the very same contents. */
+    class Made(val file: File, val fresh: Boolean)
+
+    /** The same, byte for byte. */
+    internal fun same(a: File, b: File): Boolean {
+        if (!b.isFile || a.length() != b.length()) return false
+        val x = ByteArray(1 shl 16); val y = ByteArray(1 shl 16)
+        var left = a.length()
+        java.io.DataInputStream(a.inputStream()).use { p -> java.io.DataInputStream(b.inputStream()).use { q ->
+            while (left > 0) {
+                val n = minOf(left, x.size.toLong()).toInt()
+                p.readFully(x, 0, n); q.readFully(y, 0, n)
+                if (!x.contentEquals(y)) return false
+                left -= n
+            }
+        } }
+        return true
+    }
+
+    /** Puts a file that is about to be written anew out of the way, as "name.old", "name.old2"...: where it is now, null when it can't be done. */
+    fun aside(f: File): File? {
+        val to = generateSequence(1) { it + 1 }.map { File(f.path + ".old" + if (it > 1) "$it" else "") }.first { !it.exists() }
+        return to.takeIf { f.renameTo(it) }
+    }
+
+    /**
+     * Gives the finished file [part] the name [out]. What has that name already stays as it is: when it holds the very same,
+     * no second copy is made; else the new one is called "Name (2)", "Name (3)"... Null ([exact]): only this name will do, and it is taken.
+     */
+    fun settle(part: File, out: File, exact: Boolean = false): Made? {
+        val ending = out.extension.let { if (it.isEmpty()) "" else ".$it" }
+        var n = 1
+        while (true) {
+            val to = if (n == 1) out else File(out.parentFile, "${out.nameWithoutExtension} ($n)$ending")
+            n++
+            if (to.exists()) {
+                if (same(part, to)) { part.delete(); return Made(to, false) }
+                if (exact) { part.delete(); return null }
+                continue
+            }
+            // (Not renameTo: that would go over a file that appeared meanwhile.)
+            try { java.nio.file.Files.move(part.toPath(), to.toPath()) }
+            catch (e: java.nio.file.FileAlreadyExistsException) { continue }
+            catch (e: java.io.IOException) { android.util.Log.w("SongFiles", "$to: $e"); error(tr("The folder can't be written to")) }
+            return Made(to, true)
+        }
+    }
+
+    /** Makes [out] through a hidden ".part" file, so nothing half written is left; null when stopped, or [settle] says so. */
+    private fun into(out: File, exact: Boolean = false, make: (File) -> Unit): Made? {
         out.parentFile?.mkdirs()
         val part = File(out.parentFile, ".${out.name}.part")
         Jobs.temp(part)
         try {
             make(part)
             if (stop) { part.delete(); return null }
-            if (!part.renameTo(out)) { out.delete(); check(part.renameTo(out)) { tr("The folder can't be written to") } }
-            return out
+            return settle(part, out, exact)
         } catch (e: Throwable) { part.delete(); throw e } finally { Jobs.tempDone(part) }
     }
 
-    /** One file of the game (or of a downloaded soundtrack) as it is. */
-    private fun copy(open: app.retrotracks.music.OpenAlbum, file: String, out: File): File? =
-        into(out) { part -> check(open.copy(file, part.path)) { tr("The game's file can't be read") } }
+    /** One file of the game (or of a downloaded soundtrack) as it is; with [tags] an MP3 or FLAC gets the game's name and box art. */
+    private fun copy(open: app.retrotracks.music.OpenAlbum, file: String, out: File, tags: SongTags? = null, exact: Boolean = false): Made? =
+        into(out, exact) { part ->
+            check(open.copy(file, part.path)) { tr("The game's file can't be read") }
+            if (tags != null) dress(part, tags, out.extension)
+        }
 
-    private fun copyFile(from: File, out: File): File? = into(out) { part -> from.copyTo(part, overwrite = true) }
+    private fun copyFile(from: File, out: File): Made? = into(out) { part -> from.copyTo(part, overwrite = true) }
 
     /** The song played through once and written as FLAC ([flac]) or MP3, at its own loudness setting. */
-    private fun render(open: app.retrotracks.music.OpenAlbum, s: Song, out: File, flac: Boolean, tags: SongTags, step: (Float) -> Boolean): File? = into(out) { part ->
+    private fun render(open: app.retrotracks.music.OpenAlbum, s: Song, out: File, flac: Boolean, tags: SongTags, step: (Float) -> Boolean): Made? = into(out) { part ->
         (open.play(s, false) ?: error(tr("It can't be played"))).use { t ->
             write(t, if (MusicEngine.even) s.gain else 1f, s.seconds, flac, part, tags, step)
         }
@@ -373,10 +433,10 @@ object SongFiles {
     private fun java.io.InputStream.pass(n: Long) { var left = n; while (left > 0) { val k = skip(left); if (k > 0) left -= k else if (read() < 0) return else left-- } }
 
     /** Gives a downloaded MP3 or FLAC file the game's name and box art (its own tags stay where they say more). */
-    fun dress(file: File, tags: SongTags) {
+    fun dress(file: File, tags: SongTags, kind: String = file.extension) {
         val tmp = File(file.parentFile, ".${file.name}.tmp")
         runCatching {
-            when (file.extension.lowercase()) {
+            when (kind.lowercase()) {
                 "mp3" -> {
                     tmp.outputStream().buffered(1 shl 16).use { o ->
                         o.write(Id3.tag(tags))

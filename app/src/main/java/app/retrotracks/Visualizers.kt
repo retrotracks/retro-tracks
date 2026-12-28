@@ -25,6 +25,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -32,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +46,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -368,8 +373,15 @@ object Visualizers {
     enum class NewSong(val label: String) { SAME("Keep it"), NEXT("The next one"), RANDOM("A random one") }
 
     private fun p(c: Context) = Soundtracks.prefs(c)
-    fun show(c: Context) = runCatching { Show.valueOf(p(c).getString("viz_show", null) ?: "") }.getOrDefault(Show.COVER)
-    fun setShow(c: Context, v: Show) = p(c).edit().putString("viz_show", v.name).apply()
+    /** The user's order (user, 27 Dec): Now playing shows the first of these the game has. */
+    fun order(c: Context): List<Show> {
+        val said = p(c).getString("viz_order", null)?.split(',')?.mapNotNull { n -> Show.entries.firstOrNull { it.name == n } }?.distinct()
+        // (Before there was an order: the picture picked last goes first.)
+            ?: listOfNotNull(runCatching { Show.valueOf(p(c).getString("viz_show", null) ?: "") }.getOrNull())
+        return said + ORDER.filter { it !in said }
+    }
+    fun setOrder(c: Context, v: List<Show>) = p(c).edit().putString("viz_order", v.joinToString(",") { it.name }).apply()
+    val ORDER = listOf(Show.COVER, Show.VIDEO, Show.VISUALIZER)
     fun chosen(c: Context): String = p(c).getString("viz_id", null)?.takeIf { kind(it) != null } ?: all.first().id
     fun setChosen(c: Context, id: String) = p(c).edit().putString("viz_id", id).apply()
     fun off(c: Context): Set<String> = p(c).getStringSet("viz_off", null)?.toSet().orEmpty()
@@ -487,19 +499,34 @@ private fun DrawScope.scanLines(step: Float) {
 // ---- the picture on Now playing -----------------------------------------------------------------------------------------
 
 /**
- * Now playing's picture: the box art, a visualizer or the game's video. A tap (A with a controller) goes to the next of
- * them; on a visualizer a swipe (left / right with a controller) changes it. Its name and place show for a moment
- * after a change.
+ * Now playing's picture: the box art, the game's video or a visualizer: the first of the user's order the game has. A tap
+ * (A with a controller) goes to the next of them, for this game; on a visualizer a swipe (left / right with a controller)
+ * changes it. Its name and place show for a moment after a change.
  */
 @Composable
 fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus: Modifier, cover: @Composable BoxScope.() -> Unit) {
     val c = LocalContext.current
-    var show by remember { mutableStateOf(Visualizers.show(c)) }
     var vizId by remember { mutableStateOf(Visualizers.current(c, album.system)) }
     var label by remember { mutableIntStateOf(0) }      // counts up to show the name again
-    val video by produceState<String?>(null, album.id) { value = withContext(Dispatchers.IO) { Visualizers.videoOf(c, album) } }
-    val videoOk = video != null && Visualizers.videoInCycle(c)
-    val shown = if (show == Visualizers.Show.VIDEO && !videoOk) Visualizers.Show.VISUALIZER else show
+    var bySong by remember { mutableStateOf(false) }    // ... at a new song: only a visualizer says its name by itself
+    val order = remember { Visualizers.order(c) }
+    // What this game has. Until that is read (a moment, at a new game) the picture stays what it was.
+    val has by produceState<GamePictures?>(null, album.id) {
+        value = withContext(Dispatchers.IO) {
+            GamePictures(album.id, runCatching { SoundtrackArt.file(c, album) }.getOrNull() != null,
+                if (Visualizers.videoInCycle(c)) Visualizers.videoOf(c, album) else null)
+        }
+    }
+    val video = has?.takeIf { it.album == album.id }?.video
+    val there = has?.takeIf { it.album == album.id }?.let { h ->
+        order.filter { it == Visualizers.Show.VISUALIZER || it == Visualizers.Show.COVER && h.art || it == Visualizers.Show.VIDEO && h.video != null } }
+    var tapped by remember { mutableStateOf(PictureControl.tapped) }
+    var before by remember { mutableStateOf<Visualizers.Show?>(null) }
+    val shown = if (there == null) before ?: order.first().takeIf { it != Visualizers.Show.VIDEO } ?: Visualizers.Show.COVER
+        else tapped?.takeIf { it.first == album.id && it.second in there }?.second ?: there.first()
+    LaunchedEffect(shown) { before = shown }
+    val videoOk = video != null
+    fun put(s: Visualizers.Show) { tapped = album.id to s; PictureControl.tapped = tapped; bySong = false; label++ }
     // A new song: keep the visualizer, take the next or a random one (Visualizer settings); Match the console goes first.
     var lastSong by remember { mutableLongStateOf(songId) }
     LaunchedEffect(songId, album.system) {
@@ -512,30 +539,25 @@ fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus
             Visualizers.NewSong.NEXT -> Visualizers.step(c, vizId, 1).also { Visualizers.setChosen(c, it) }
             Visualizers.NewSong.RANDOM -> (rot.filter { it.id != vizId }.ifEmpty { rot }).random().id.also { Visualizers.setChosen(c, it) }
         }
-        if (shown == Visualizers.Show.VISUALIZER) label++
+        if (shown == Visualizers.Show.VISUALIZER) { bySong = true; label++ }
     }
     fun next() {
-        show = when (shown) {
-            Visualizers.Show.COVER -> Visualizers.Show.VISUALIZER
-            Visualizers.Show.VISUALIZER -> if (videoOk) Visualizers.Show.VIDEO else Visualizers.Show.COVER
-            Visualizers.Show.VIDEO -> Visualizers.Show.COVER
-        }
-        Visualizers.setShow(c, show)
-        label++
+        val all = there ?: return
+        put(all[(all.indexOf(shown) + 1).mod(all.size)])
     }
     fun change(step: Int) {
         if (shown != Visualizers.Show.VISUALIZER) return
-        vizId = Visualizers.step(c, vizId, step); Visualizers.setChosen(c, vizId); label++
+        vizId = Visualizers.step(c, vizId, step); Visualizers.setChosen(c, vizId); bySong = false; label++
     }
     // The Start menu's choices reach here through these.
-    DisposableEffect(Unit) {
+    DisposableEffect(album.id, there) {
         PictureControl.next = ::next
         PictureControl.change = ::change
-        PictureControl.set = { s -> show = s; Visualizers.setShow(c, s); label++ }
-        PictureControl.pick = { id -> vizId = id; Visualizers.setChosen(c, id); show = Visualizers.Show.VISUALIZER; Visualizers.setShow(c, show); label++ }
+        PictureControl.set = ::put
+        PictureControl.pick = { id -> vizId = id; Visualizers.setChosen(c, id); put(Visualizers.Show.VISUALIZER) }
         onDispose { PictureControl.next = null; PictureControl.change = null; PictureControl.set = null; PictureControl.pick = null }
     }
-    PictureControl.showing = shown; PictureControl.vizId = vizId; PictureControl.hasVideo = videoOk
+    PictureControl.showing = shown; PictureControl.vizId = vizId; PictureControl.there = there.orEmpty()
     val density = LocalDensity.current
     val shape = RoundedCornerShape(12.dp)
     Box(modifier.then(focus).clip(shape)
@@ -560,16 +582,19 @@ fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus
                 video?.let { ScaledVideo(it, VideoFit.FIT, sound = false, modifier = Modifier.fillMaxSize()) }
             }
         }
-        PictureLabel(label, shown, vizId, videoOk, ::change)
+        PictureLabel(if (bySong && shown != Visualizers.Show.VISUALIZER) 0 else label, shown, vizId, videoOk, ::change)
     }
 }
+
+/** What a game has for the picture on Now playing. */
+private class GamePictures(val album: Long, val art: Boolean, val video: String?)
 
 /** The name and the dots, shown for two seconds after a change. */
 @Composable
 private fun BoxScope.PictureLabel(label: Int, shown: Visualizers.Show, vizId: String, videoOk: Boolean, change: (Int) -> Unit) {
     val c = LocalContext.current
     var visible by remember { mutableStateOf(false) }
-    LaunchedEffect(label) { if (label == 0) return@LaunchedEffect; visible = true; delay(2200); visible = false }
+    LaunchedEffect(label) { if (label == 0) { visible = false; return@LaunchedEffect }; visible = true; delay(2200); visible = false }
     AnimatedVisibility(visible, Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp), enter = fadeIn(), exit = fadeOut()) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             val rot = Visualizers.rotation(c)
@@ -603,13 +628,15 @@ object PictureControl {
     var pick: ((String) -> Unit)? = null
     var showing = Visualizers.Show.COVER
     var vizId = ""
-    var hasVideo = false
+    /** What the game playing has, in the user's order. */
+    var there: List<Visualizers.Show> = emptyList()
+    /** What a tap chose, for that game only (its album): the next one goes by the order again. */
+    var tapped: Pair<Long, Visualizers.Show>? = null
 
     /** The Start menu's rows for the picture. */
     fun menu(): List<NavItem> {
         if (set == null) return emptyList()
-        val shows = Visualizers.Show.entries.filter { it != Visualizers.Show.VIDEO || hasVideo }
-        val rows = mutableListOf(navChoice("Picture", shows, showing, { it.label }) { set?.invoke(it) })
+        val rows = mutableListOf(navChoice("Picture", there.ifEmpty { listOf(showing) }, showing, { it.label }) { set?.invoke(it) })
         val kinds = Visualizers.all
         rows += navChoice("Visualizer", kinds, kinds.firstOrNull { it.id == vizId } ?: kinds.first(), { it.name }) { pick?.invoke(it.id) }
         return rows
@@ -617,6 +644,36 @@ object PictureControl {
 }
 
 // ---- Visualizer settings ------------------------------------------------------------------------------------------------
+
+/** Soundtrack settings → Playing: which picture Now playing shows first, moved up and down with arrows. */
+@Composable
+fun PictureOrderRow() {
+    val c = LocalContext.current
+    var order by remember { mutableStateOf(Visualizers.order(c)) }
+    fun move(s: Visualizers.Show, by: Int) {
+        val i = order.indexOf(s); val to = i + by
+        if (to !in order.indices) return
+        order = order.toMutableList().apply { add(to, removeAt(i)) }
+        Visualizers.setOrder(c, order)
+        PictureControl.tapped = null
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+        Text(tr("Picture on Now playing"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        Text(tr("Shows the first one the game has."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        order.forEachIndexed { i, s ->
+            // (By its name: the highlight goes along with the one being moved.)
+            key(s) {
+                Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${i + 1}", Modifier.width(26.dp), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    Text(tr(s.label), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    RoundButton(Icons.Filled.KeyboardArrowUp, tr("Move {1} up", tr(s.label)), 44.dp, Modifier.alpha(if (i > 0) 1f else 0.35f)) { move(s, -1) }
+                    Spacer(Modifier.width(6.dp))
+                    RoundButton(Icons.Filled.KeyboardArrowDown, tr("Move {1} down", tr(s.label)), 44.dp, Modifier.alpha(if (i < order.lastIndex) 1f else 0.35f)) { move(s, 1) }
+                }
+            }
+        }
+    }
+}
 
 /** Soundtrack settings → Visualizers: which are in the rotation, what a new song does, and how they look. */
 @Composable
@@ -634,8 +691,7 @@ fun VisualizerSettingsScreen(shell: Shell) {
         TopBar(tr("Visualizers"), shell::back)
         WrapColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
             item {
-                Text(tr("Tap the box art (or A) for a visualizer, the game's video, then the box again. Swipe " +
-                    "changes the visualizer."),
+                Text(tr("Tap the picture on Now playing (or A) for the next one. Swipe changes the visualizer."),
                     Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             item {
@@ -651,7 +707,7 @@ fun VisualizerSettingsScreen(shell: Shell) {
                 }
             }
             item {
-                ChoiceRow(tr("Game video in the taps"), switch, onOff(video), default = "on", inset = false,
+                ChoiceRow(tr("Game videos"), switch, onOff(video), default = "on", inset = false,
                     note = tr("Without its sound. Scrape games gets the videos.")) {
                     video = it == "on"; Visualizers.setVideoInCycle(c, video)
                 }

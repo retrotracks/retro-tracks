@@ -25,12 +25,12 @@ import kotlin.concurrent.thread
 
 /** The short gameplay videos ScreenScraper has: one for each game, shown on Now playing. */
 object GameVideos {
-    private fun folder(c: Context, system: String) = File(c.getExternalFilesDir("videos") ?: File(c.filesDir, "videos"), system.ifEmpty { "other" })
-    fun to(c: Context, system: String, path: String) = File(folder(c, system), BoxArt.key(path) + ".mp4")
+    /** Where a clip is written to, in the app's folder ([HomeFiles]). */
+    fun to(c: Context, system: String, path: String) = HomeFiles.own(c, system, BoxArt.key(path), HomeFiles.VIDEOS)
     /** The game's video, when it was scraped. */
-    fun file(c: Context, system: String, path: String): File? = to(c, system, path).takeIf { it.isFile && it.length() > 0 } ?: MediaFolder.file(c, system, path, MediaFolder.VIDEOS)
-    internal fun kept(c: Context, system: String): Map<String, Long> = folder(c, system).listFiles().orEmpty().associate { it.name to it.lastModified() }
-    internal fun none(c: Context, system: String, path: String) = File(folder(c, system), BoxArt.key(path) + ".novideo")
+    fun file(c: Context, system: String, path: String): File? = HomeFiles.find(c, system, BoxArt.key(path), HomeFiles.VIDEOS) ?: MediaFolder.file(c, system, path, MediaFolder.VIDEOS)
+    /** Looked for, and the site has none. */
+    internal fun none(c: Context, system: String, path: String) = File(BoxArt.marks(c, system), BoxArt.key(path) + ".novideo")
 }
 
 /**
@@ -46,7 +46,7 @@ object Scraper {
     /** What ScreenScraper calls our consoles. */
     private val SYSTEMS = mapOf("nes" to 3, "fds" to 106, "snes" to 4, "gb" to 9, "gbc" to 10, "gba" to 12, "vb" to 11, "n64" to 14, "n64dd" to 122, "nds" to 15, "n3ds" to 17,
         "gc" to 13, "wii" to 16, "wiiu" to 18, "switch" to 225, "psx" to 57, "ps2" to 58, "ps3" to 59, "psp" to 61, "psvita" to 62, "xbox" to 32, "xbox360" to 33,
-        "sg1000" to 109, "sms" to 2, "gg" to 21, "genesis" to 1, "segacd" to 20, "saturn" to 22, "dreamcast" to 23, "pcecd" to 114, "neocd" to 70, "3do" to 29,
+        "sg1000" to 109, "sms" to 2, "gg" to 21, "genesis" to 1, "segacd" to 20, "32x" to 19, "saturn" to 22, "dreamcast" to 23, "pcecd" to 114, "neocd" to 70, "3do" to 29,
         "cdi" to 133, "cd32" to 130, "cdtv" to 129)
     fun covers(system: String) = system in SYSTEMS
 
@@ -223,18 +223,19 @@ object Scraper {
     /** The games among [games] that have no box art, or with [videos] no video, and weren't looked up in vain lately. */
     fun missing(c: Context, games: List<Game>, videos: Boolean): List<Game> = games.groupBy { it.system }.flatMap { (system, l) ->
         if (!covers(system)) return@flatMap emptyList()
-        val art = BoxArt.kept(c, system)
-        val films = if (videos) GameVideos.kept(c, system) else emptyMap()
+        val vain = BoxArt.vain(c, system)
+        val art = HomeFiles.names(c, system, HomeFiles.COVERS)
+        val films = if (videos) HomeFiles.names(c, system, HomeFiles.VIDEOS) else emptySet()
         l.filter { g ->
             val k = BoxArt.key(g.path)
-            ("$k.webp" !in art && !fresh(art["$k.noart"]) && MediaFolder.file(c, system, g.path, MediaFolder.COVERS) == null) ||
-                (videos && "$k.mp4" !in films && !fresh(films["$k.novideo"]) && MediaFolder.file(c, system, g.path, MediaFolder.VIDEOS) == null)
+            (k !in art && !fresh(vain["$k.noart"]) && MediaFolder.file(c, system, g.path, MediaFolder.COVERS) == null) ||
+                (videos && k !in films && !fresh(vain["$k.novideo"]) && MediaFolder.file(c, system, g.path, MediaFolder.VIDEOS) == null)
         }
     }
 
     /** Scrapes [games] in the background: what is missing, or with [again] everything anew. False when it is at it already. */
     @Synchronized fun start(c: Context, games: List<Game>, videos: Boolean, again: Boolean): Boolean {
-        if (running || games.isEmpty()) return false
+        if (running || DataMove.running || games.isEmpty()) return false
         val app = c.applicationContext
         stopped = false
         progress.value = Progress(0, games.size, games.first().displayTitle, 0, 0, false)
@@ -300,7 +301,10 @@ object Scraper {
         if (film) {
             val bytes = jeu?.let { media(it, g, "video-normalized", "video") }?.let(::download)
             if (bytes != null) {
-                if (!MediaFolder.add(c, g.system, g.path, MediaFolder.VIDEOS, bytes)) SafeWrite.write(GameVideos.to(c, g.system, g.path).apply { parentFile?.mkdirs() }) { it.write(bytes) }
+                if (!MediaFolder.add(c, g.system, g.path, MediaFolder.VIDEOS, bytes)) {
+                    if (!HomeFiles.ready(c)) throw Problem(tr("The Retro Tracks folder isn't there right now"), stop = true)
+                    SafeWrite.write(HomeFiles.place(c, GameVideos.to(c, g.system, g.path))) { it.write(bytes) }
+                }
                 any = true
             }
             GameVideos.none(c, g.system, g.path).let { if (bytes != null) it.delete() else { it.parentFile?.mkdirs(); it.writeText(""); it.setLastModified(System.currentTimeMillis()) } }

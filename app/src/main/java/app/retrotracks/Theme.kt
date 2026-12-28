@@ -249,4 +249,4 @@ fun ConsoleBadge(id: String, maker: String, modifier: Modifier = Modifier) {
 private val MAKERS = mapOf("Nintendo" to (Color(0xFFD8475E) to Color.White), "Sony" to (Color(0xFF4C7BE8) to Color.White), "Sega" to (Color(0xFF2FA7C9) to Color.White),
     "Microsoft" to (Color(0xFF52A84E) to Color.White), "NEC" to (Color(0xFFE08A2E) to Color.White), "Arcade" to (Color(0xFFE5B93C) to Color(0xFF2B2000)))
 private val SHORT = mapOf("snes" to "SNES", "n64dd" to "64DD", "nds" to "DS", "n3ds" to "3DS", "gc" to "GC", "wiiu" to "Wii U", "wii" to "Wii", "switch" to "Switch", "psx" to "PS1", "psvita" to "Vita",
-    "xbox" to "Xbox", "xbox360" to "X360", "segacd" to "SCD", "saturn" to "Saturn", "dreamcast" to "DC", "pcecd" to "PCE CD", "neocd" to "NG CD", "genesis" to "MD", "sg1000" to "SG", "cdi" to "CD-i")
+    "xbox" to "Xbox", "xbox360" to "X360", "segacd" to "SCD", "32x" to "32X", "saturn" to "Saturn", "dreamcast" to "DC", "pcecd" to "PCE CD", "neocd" to "NG CD", "genesis" to "MD", "sg1000" to "SG", "cdi" to "CD-i")

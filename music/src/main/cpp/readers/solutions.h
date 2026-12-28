@@ -15,7 +15,8 @@ constexpr const char* kLately = " ps2 nds gb gbc nes snes gba n3ds gc n64 psx ";
 constexpr const char* kNewest = " wii saturn n64 ";  // and last of all (N64: plain and packed MIDI files, every Banjo-Tooie, Yoshi Story (Japan), small homebrew; Saturn: songs for Sega's sound driver, played by it; Wii: Vicious Engine's bare .mus / .str, Blitz Games' .rev archives; at 7: songs as .dspl + .dspr, Terminal Reality's POD4/POD5 archives)
 // N64: packed songs and banks (deflate, RNC, LZSS, Nintendo's own), Midway's system, the older sample tables, each
 // game's own rate, Turok, Beetle Adventure Racing, Pokemon Stadium 2.
-constexpr const char* kLast = " n64 ";
+// Saturn: every song of a bank, more tone banks. Dreamcast: streams without a header. 32X: new.
+constexpr const char* kLast = " n64 saturn dreamcast 32x ";
 inline int readerFor(const std::string& console) {
   if (std::string(kLast).find(" " + console + " ") != std::string::npos) return kReaderLast;
   if (std::string(kNewest).find(" " + console + " ") != std::string::npos) return kReaderNewest;
@@ -93,7 +94,7 @@ std::string releaseLine(Container& container);
 std::string releaseOf(const std::string& print, const std::string& family);
 // The database in use: the one built in, or a newer one from a file (tools/soundtracks/release.py makes it, the app fetches
 // it). `needs`: the ways of reading it speaks of; one that needs more than this reader's kWays is not taken.
-constexpr int kWays = 2;
+constexpr int kWays = 3;  // (3: 32X cartridges, Saturn songs with more than one tone bank, Dreamcast streams)
 struct DatabaseInfo { int version = 0, games = 0, music = 0, songs = 0, names = 0; };
 DatabaseInfo databaseInfo();
 bool useDatabase(const std::string& path);

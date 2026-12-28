@@ -17,6 +17,7 @@
 #include "saturn_music.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -153,15 +154,20 @@ struct Walk {
   bool ok = false;
   int64_t end = 0, loopFrom = -1, loopTo = -1;  // steps
   int notes = 0;
+  unsigned banks = 0;  // the tone banks it asks for (controller 32), a bit each
+  std::array<uint8_t, 16> voices{};  // how many voices each of them must have at least (0: nothing plays on it)
   size_t last = 0;  // the bank's bytes it reaches
 };
 
-Walk walk(const uint8_t* b, size_t size, size_t song) {
+// `played`: how often each note is played, by bank << 16 | voice << 8 | note.
+using Played = std::map<uint32_t, int>;
+Walk walk(const uint8_t* b, size_t size, size_t song, Played* played = nullptr) {
   Walk w;
   if (song + 8 > size) return w;
   const size_t base = song + u16(b + song + 4);
   if (base >= size) return w;
   int64_t t = 0, lastOff = 0, gateExtra = 0;
+  uint8_t bankOf[32] = {}, voiceOf[32] = {};  // of each channel
   std::vector<std::pair<size_t, int>> calls;  // (where to come back to, events left)
   std::vector<int64_t> loops;
   size_t p = base;
@@ -175,13 +181,18 @@ Walk walk(const uint8_t* b, size_t size, size_t song) {
       const int64_t gate = (s & 0x40 ? 256 : 0) + b[p + 3] + gateExtra;
       gateExtra = 0;
       lastOff = std::max(lastOff, t + gate), ++w.notes;
+      auto& needs = w.voices[bankOf[s & 0x1F]];
+      needs = std::max(needs, uint8_t(voiceOf[s & 0x1F] + 1));
+      if (played) ++(*played)[uint32_t(bankOf[s & 0x1F]) << 16 | uint32_t(voiceOf[s & 0x1F]) << 8 | (b[p + 1] & 0x7Fu)];
       t += (s & 0x20 ? 256 : 0) + b[p + 4];
       p += 5;
     } else if ((s >= 0xA0 && s <= 0xBF)) {
       if (p + 4 > size) return w;
+      if (s >= 0xB0 && b[p + 1] == 0x20) w.banks |= 1u << (b[p + 2] & 0xF), bankOf[s & 0xF] = b[p + 2] & 0xF;
       t += b[p + 3], p += 4;
     } else if (s >= 0xC0 && s <= 0xEF) {
       if (p + 3 > size) return w;
+      if (s < 0xD0) voiceOf[s & 0xF] = b[p + 1] & 0x7F;
       t += b[p + 2], p += 3;
     } else if (s == 0xFF) {
       p += 6, counted = false;
@@ -337,6 +348,32 @@ struct Bank {
   bool tone = false;
 };
 
+// Which part of a song's notes on bank `number` these instruments can play: the voice is there, and one of its layers
+// takes that note. (`b`: the tone bank.)
+double covered(const uint8_t* b, size_t size, int voices, const Played& played, int number) {
+  int all = 0, good = 0;
+  for (auto p = played.lower_bound(uint32_t(number) << 16); p != played.end() && int(p->first >> 16) == number; ++p) {
+    all += p->second;
+    const int voice = int(p->first >> 8 & 0xFF), note = int(p->first & 0xFF);
+    if (voice >= voices) continue;
+    const size_t at = u16(b + 8 + 2 * voice);
+    if (at + 4 > size) continue;
+    const size_t layers = b[at + 2] + 1u;
+    for (size_t k = 0; k < layers && at + 4 + 32 * (k + 1) <= size; ++k) {
+      const uint8_t* layer = b + at + 4 + 32 * k;
+      if (note < layer[0] || note > layer[1]) continue;
+      good += p->second;
+      break;
+    }
+  }
+  return all ? double(good) / all : 0;
+}
+size_t alikeNames(const std::string& a, const std::string& b) {
+  size_t n = 0;
+  while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
+  return n;
+}
+
 uint64_t hashOf(const uint8_t* b, size_t n) {
   uint64_t h = 1469598103934665603ull;
   for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
@@ -350,10 +387,16 @@ uint64_t hashOf(const uint8_t* b, size_t n) {
 std::string SaturnSong::path() const {
   char text[96];
   std::snprintf(text, sizeof text, "/@score~saturn~%d~%llx~%llx~%llx~", song, (unsigned long long)seqAt, (unsigned long long)tonAt, (unsigned long long)tonSize);
-  return seqFile + text + tonFile + ".satseq";
+  std::string all = seqFile + text + tonFile;
+  for (const Tone& t : more) {
+    std::snprintf(text, sizeof text, "*%x~%llx~%llx~", unsigned(t.number), (unsigned long long)t.at, (unsigned long long)t.size);
+    all += text + t.file;
+  }
+  return all + ".satseq";
 }
 
 bool saturnSongFrom(const std::string& path, SaturnSong& song) {
+  using Tone = SaturnSong::Tone;
   const size_t mark = path.rfind("/@score~saturn~");
   if (mark == std::string::npos || path.size() < 7 || path.compare(path.size() - 7, 7, ".satseq")) return false;
   const std::string rest = path.substr(mark + 15, path.size() - 7 - mark - 15);
@@ -363,6 +406,20 @@ bool saturnSongFrom(const std::string& path, SaturnSong& song) {
   song = SaturnSong();
   song.seqFile = path.substr(0, mark), song.song = number, song.seqAt = int64_t(seqAt);
   song.tonAt = int64_t(tonAt), song.tonSize = int64_t(tonSize), song.tonFile = rest.substr(size_t(used));
+  size_t star = song.tonFile.find('*');
+  const std::string others = star == std::string::npos ? std::string() : song.tonFile.substr(star);
+  song.tonFile.resize(std::min(star, song.tonFile.size()));
+  for (star = 0; star < others.size();) {
+    const size_t next = std::min(others.find('*', star + 1), others.size());
+    const std::string one = others.substr(star + 1, next - star - 1);
+    Tone t;
+    unsigned nr = 0;
+    used = 0;
+    if (std::sscanf(one.c_str(), "%x~%llx~%llx~%n", &nr, &tonAt, &tonSize, &used) != 3 || used <= 0 || size_t(used) >= one.size() || nr > 15) return false;
+    t.number = int(nr), t.at = int64_t(tonAt), t.size = int64_t(tonSize), t.file = one.substr(size_t(used));
+    song.more.push_back(std::move(t));
+    star = next;
+  }
   return true;
 }
 
@@ -436,19 +493,35 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
   }
   if (getenv("SATDEBUG")) {
     std::fprintf(stderr, "saturn driver %s\n", driverOf(container).c_str());
-    for (const Bank& k : banks) std::fprintf(stderr, "  %s %s @%zx..%zx: %d\n", k.tone ? "TON" : "SEQ", k.file.c_str(), k.at, k.reach, k.count);
+    for (const Bank& k : banks) {
+      std::fprintf(stderr, "  %s %s @%zx..%zx: %d", k.tone ? "TON" : "SEQ", k.file.c_str(), k.at, k.reach, k.count);
+      if (auto bytes = k.tone ? nullptr : fileBytes(container, k.file)) {
+        std::array<uint8_t, 16> all{};
+        for (int i = 0; i < k.count; ++i) {
+          const Walk w = walk(bytes->data() + k.at, bytes->size() - k.at, be32(bytes->data() + k.at + 2 + 4 * i));
+          for (size_t n = 0; n < 16; ++n) all[n] = std::max(all[n], w.voices[n]);
+        }
+        for (size_t n = 0; n < 16; ++n) if (all[n]) std::fprintf(stderr, " %zu:%d", n, all[n]);
+      }
+      std::fprintf(stderr, "\n");
+    }
   }
   // Each sequence bank with its tone bank: one of the same name, else the one before it in the same file (a sound
   // memory image keeps each bank's instruments just before its notes), else the one after, else the game's only one.
   std::vector<const Bank*> tones;
   for (const Bank& k : banks) if (k.tone) tones.push_back(&k);
+  // (Instruments that bear the name of other notes, SE.SEQ's SE.TON, are the last to be guessed at for these.)
+  auto named = [&](const Bank& sb) -> const Bank* {
+    const Bank* tone = nullptr;
+    if (sb.at == 0) for (const Bank* t : tones) if (t->at == 0 && stemOf(t->file) == stemOf(sb.file) && t->file != sb.file) tone = t;
+    return tone;
+  };
+  std::set<const Bank*> owned;
+  for (const Bank& sb : banks) if (const Bank* t = sb.tone ? nullptr : named(sb)) owned.insert(t);
   std::set<uint64_t> seen;
   for (const Bank& sb : banks) {
     if (sb.tone) continue;
-    const Bank* tone = nullptr;
-    if (sb.at == 0) {
-      for (const Bank* t : tones) if (t->at == 0 && stemOf(t->file) == stemOf(sb.file) && t->file != sb.file) tone = t;
-    }
+    const Bank* tone = named(sb);
     if (!tone) {
       for (const Bank* t : tones) if (t->file == sb.file && t->at < sb.at && (!tone || t->at > tone->at)) tone = t;
     }
@@ -456,20 +529,71 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
       for (const Bank* t : tones) if (t->file == sb.file && t->at > sb.at && (!tone || t->at < tone->at)) tone = t;
     }
     if (!tone && tones.size() == 1) tone = tones.front();
-    if (!tone) continue;
+    if (tones.empty()) continue;
     auto seq = fileBytes(container, sb.file);
     if (!seq) continue;
     const uint8_t* b = seq->data() + sb.at;
     const size_t size = sb.reach - sb.at;
+    // Every number the songs ask for with the instruments that can play its notes. By name or place first, as above; when
+    // those cannot, the bank that fits best: some games name them freely (Shining Force III).
+    std::map<int, const Bank*> chosen;
+    {
+      Played played;
+      for (int i = 0; i < sb.count; ++i) walk(b, size, be32(b + 2 + 4 * i), &played);
+      std::array<int, 16> notes{}, needs{};
+      for (const auto& [key, times] : played) notes[key >> 16] += times, needs[key >> 16] = std::max(needs[key >> 16], int(key >> 8 & 0xFF) + 1);
+      auto partOf = [&](const Bank* t, int number) {
+        auto bytes = fileBytes(container, t->file);
+        return bytes ? covered(bytes->data() + t->at, bytes->size() - t->at, t->count, played, number) : 0;
+      };
+      const int most = int(std::max_element(notes.begin(), notes.end()) - notes.begin());
+      for (int number = 0; number < 16; ++number) {
+        if (!notes[number] || (tone && partOf(tone, number) >= 0.9)) continue;
+        const Bank* best = nullptr;
+        double part = tone ? partOf(tone, number) : 0;
+        int extra = 0;
+        size_t same = 0;
+        bool sure = true;
+        // (First those with hardly more voices than needed, then any, then the ones that belong elsewhere.)
+        for (int round = 0; round < 3 && !best; ++round) for (const Bank* t : tones) {
+          const int more = t->count - needs[number];
+          if (more < 0 || (round != 1 && more > 6 + needs[number] / 2) || (round < 2 && t != tone && owned.count(t))) continue;
+          const double p = partOf(t, number);
+          const size_t alike = alikeNames(stemOf(t->file), stemOf(sb.file));
+          if (p < 0.9 || p < part + (best ? -0.02 : 0.1)) continue;
+          if (best && p <= part + 0.02) {
+            if (more > extra || (more == extra && alike < same)) continue;
+            if (more == extra && alike == same) {
+              sure = false;  // (nothing tells the two apart)
+              continue;
+            }
+          }
+          best = t, part = p, extra = more, same = alike, sure = true;
+        }
+        // (A song's main instruments are worth a guess; a solo voice nobody names is better left out.)
+        if (best && (sure || number == most)) chosen[number] = best;
+      }
+      if (!tone) {
+        const auto main = chosen.find(most);
+        if (main == chosen.end()) continue;
+        tone = main->second;
+      }
+      for (auto c = chosen.begin(); c != chosen.end();) c = c->second == tone ? chosen.erase(c) : std::next(c);
+    }
     // (The same notes with the same instruments turn up in many files.)
     if (!seen.insert(hashOf(b, size) * 31 + hashOf(reinterpret_cast<const uint8_t*>(tone->file.data()), tone->file.size()) + tone->at).second) continue;
     // A tone bank ends where its samples do, or where the next bank begins.
-    size_t tonEnd = tone->reach;
-    for (const Bank& other : banks) if (other.file == tone->file && other.at > tone->at && other.at < tonEnd) tonEnd = other.at;
+    auto endOf = [&](const Bank* t) {
+      size_t end = t->reach;
+      for (const Bank& other : banks) if (other.file == t->file && other.at > t->at && other.at < end) end = other.at;
+      return end;
+    };
+    const size_t tonEnd = endOf(tone);
     for (int i = 0; i < sb.count; ++i) {
       SaturnSong song;
       song.seqFile = sb.file, song.seqAt = int64_t(sb.at), song.song = i, song.songs = sb.count;
       song.tonFile = tone->file, song.tonAt = int64_t(tone->at), song.tonSize = int64_t(tonEnd - tone->at);
+      for (const auto& [number, t] : chosen) song.more.push_back({number, t->file, int64_t(t->at), int64_t(endOf(t) - t->at)});
       if (!saturnMeasure(container, song)) continue;
       song.title = stemOf(sb.file);
       if (sb.at) {
@@ -488,11 +612,10 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
 
 namespace {
 
-// Musashi is one CPU for the whole program: each machine brings its own state in and takes it out again.
-std::mutex gCpu;
+// Musashi is one CPU a thread (its state is thread-local here): each machine brings its own state in and takes it out again.
 struct Machine;
-Machine* gNow = nullptr;
-bool gCpuReady = false;
+thread_local Machine* gNow = nullptr;
+std::once_flag gCpuReady;
 
 struct Machine {
   void* chip = nullptr;
@@ -526,8 +649,8 @@ struct Machine {
   // The CPU starts from the vectors at 0 (stack, then where to begin).
   bool start() {
     if (!ram) return false;
-    std::lock_guard lock(gCpu);
-    if (!gCpuReady) m68k_init(), gCpuReady = true;
+    std::call_once(gCpuReady, m68k_init);  // (its tables, once for all threads)
+    m68k_init();                           // (and this thread's own calls)
     gNow = this;
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);
     m68k_pulse_reset();
@@ -539,7 +662,6 @@ struct Machine {
 
   // Runs the CPU and the chip for `frames` samples. Null `out`: only time goes by.
   void run(int16_t* out, int frames) {
-    std::lock_guard lock(gCpu);
     m68k_set_context(context.data());
     gNow = this;
     // One sample at a time: the chip's timers move on each sample, and the driver's timer stands still from the
@@ -651,17 +773,38 @@ SaturnPlayer::SaturnPlayer(Container& container, const SaturnSong& wanted, int l
   std::memcpy(&m[seqPlace], seq->data() + song.seqAt, seqSize);
   std::memcpy(&m[tonPlace], ton->data() + song.tonAt, tonSize);
   auto area = [&](size_t at, int kind, size_t place, size_t size) {
-    m[at] = uint8_t(kind << 4);
+    m[at] = uint8_t(kind);
     m[at + 1] = uint8_t(place >> 16), m[at + 2] = uint8_t(place >> 8), m[at + 3] = uint8_t(place);
     m[at + 4] = 0x80;
     m[at + 5] = uint8_t(size >> 16), m[at + 6] = uint8_t(size >> 8), m[at + 7] = uint8_t(size);
   };
-  area(0x500, 0, tonPlace, tonSize);
-  area(0x508, 1, seqPlace, seqSize);
-  m[0x510] = 0xFF;
+  // (A game that keeps its effects' instruments loaded has them as bank 0, and its songs ask for bank 1 and on: Mega Man 8.
+  // The song's own instruments stand under every number it asks for.)
+  const unsigned banks = 1u | walk(seq->data() + song.seqAt, seq->size() - size_t(song.seqAt), be32(seq->data() + song.seqAt + 2 + 4 * song.song)).banks;
+  std::map<int, std::pair<size_t, size_t>> placed;
+  size_t free = (tonPlace + tonSize + 0x1F) & ~size_t(0x1F);
+  for (const SaturnSong::Tone& t : song.more) {
+    if (!(banks >> t.number & 1)) continue;
+    auto bytes = fileBytes(container, t.file);
+    placed[t.number] = {0, 0};
+    if (!bytes || t.at < 0 || size_t(t.at) >= bytes->size()) continue;
+    const size_t bytesOf = std::min({size_t(t.size), bytes->size() - size_t(t.at)});
+    if (free + bytesOf > size_t(kMemory)) continue;
+    std::memcpy(&m[free], bytes->data() + t.at, bytesOf);
+    placed[t.number] = {free, bytesOf}, free = (free + bytesOf + 0x1F) & ~size_t(0x1F);
+  }
+  size_t map = 0x500;
+  for (int number = 0; number < 16; ++number) {
+    if (!(banks >> number & 1)) continue;
+    const auto own = placed.find(number);
+    if (own == placed.end()) area(map, number, tonPlace, tonSize), map += 8;
+    else if (own->second.second) area(map, number, own->second.first, own->second.second), map += 8;
+  }
+  area(map, 0x10, seqPlace, seqSize);
+  m[map + 8] = 0xFF;
   std::memset(&m[0x700], 0, 0x80);
-  const uint8_t mixer[] = {0x87, 0, 0, 0}, volume[] = {0x05, 0, 0, 0x7F}, start[] = {0x01, 0, 0, uint8_t(song.song)};
-  std::memcpy(&m[0x700], mixer, 4), std::memcpy(&m[0x720], volume, 4), std::memcpy(&m[0x740], start, 4);
+  const uint8_t mixer[] = {0x87, 0, 0, 0}, volume[] = {0x05, 0, 0, 0x7F}, start[] = {0x01, 0, 0, 0, uint8_t(song.song), 0};  // (control, bank, song, priority)
+  std::memcpy(&m[0x700], mixer, 4), std::memcpy(&m[0x720], volume, 4), std::memcpy(&m[0x740], start, sizeof start);
   if (song.loopEnd > song.loopStart && song.loopStart >= 0) {
     if (loops < 100000) {
       state_->fadeFrom = song.loopStart + int64_t(std::max(1, loops)) * (song.loopEnd - song.loopStart);

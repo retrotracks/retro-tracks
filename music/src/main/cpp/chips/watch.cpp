@@ -2689,7 +2689,9 @@ std::vector<uint8_t> chipSong(ChipMachine& m, const ChipRecipe& recipe, const Ch
   if (!search.begin(r, song.number, from)) return {};
   const std::vector<ChipWrite> standing = search.before;
   const uint64_t until = from + uint64_t(song.seconds * m.clocksASecond());
+  m.whole(true);
   search.play(r, until);
+  m.whole(false);
   return m.vgm(standing, m.writes(), from, until, song.loop >= 0 ? from + uint64_t(song.loop * m.clocksASecond()) : ~uint64_t(0));
 }
 

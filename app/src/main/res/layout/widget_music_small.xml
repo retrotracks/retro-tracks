@@ -9,7 +9,7 @@
         android:id="@+id/m_note"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:layout_marginBottom="44dp"
+        android:layout_marginBottom="34dp"
         android:importantForAccessibility="no"
         android:padding="16dp"
         android:scaleType="fitCenter"
@@ -20,17 +20,27 @@
         android:layout_height="match_parent"
         android:importantForAccessibility="no"
         android:scaleType="centerCrop" />
+    <!-- (The buttons take their share of the height, however large the widget is.) -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="60dp"
-        android:layout_gravity="bottom"
-        android:background="@drawable/widget_music_shade"
-        android:gravity="bottom"
-        android:orientation="horizontal"
-        android:paddingStart="6dp"
-        android:paddingEnd="6dp">
-        <ImageView android:id="@+id/m_previous" style="@style/MusicWidgetButton" android:layout_height="46dp" android:src="@drawable/ic_song_previous" />
-        <ImageView android:id="@+id/m_play" style="@style/MusicWidgetButton" android:layout_height="46dp" android:padding="5dp" android:src="@drawable/ic_song_play" />
-        <ImageView android:id="@+id/m_next" style="@style/MusicWidgetButton" android:layout_height="46dp" android:src="@drawable/ic_song_next" />
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="11" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="10"
+            android:background="@drawable/widget_music_shade"
+            android:orientation="horizontal"
+            android:paddingStart="6dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="6dp">
+            <ImageView android:id="@+id/m_previous" style="@style/MusicWidgetButton" android:src="@drawable/ic_song_previous" />
+            <ImageView android:id="@+id/m_play" style="@style/MusicWidgetButton" android:padding="2dp" android:src="@drawable/ic_song_play" />
+            <ImageView android:id="@+id/m_next" style="@style/MusicWidgetButton" android:src="@drawable/ic_song_next" />
+        </LinearLayout>
     </LinearLayout>
 </FrameLayout>

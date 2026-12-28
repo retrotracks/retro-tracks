@@ -67,6 +67,9 @@ sealed interface Screen {
     data object Folders : Screen
     data object KeyFiles : Screen
     data object About : Screen
+    data object Data : Screen
+    data class DataList(val kind: String) : Screen
+    data object Bin : Screen
     data class Licence(val name: String) : Screen
 }
 
@@ -95,7 +98,8 @@ fun consoleName(shell: Shell, system: String) = shell.system(system)?.name ?: sy
 
 /** The pages whose list takes the highlight as they open. */
 private fun isSettingsPage(s: Screen) = s == Screen.SoundtrackSettings || s == Screen.SoundtrackScan || s == Screen.SoundUpdates || s == Screen.Visualizers || s == Screen.Folders ||
-    s == Screen.KeyFiles || s == Screen.About || s == Screen.Scrape || s == Screen.Account
+    s == Screen.KeyFiles || s == Screen.About || s == Screen.Scrape || s == Screen.Account ||
+    s == Screen.Data
 
 /** The current page's own use of Select. */
 object PadSelect { var handler: (() -> Unit)? = null }
@@ -110,8 +114,10 @@ class MainActivity : ComponentActivity() {
         val library = Library.get(this)
         shell = Shell(this, library)
         started = Soundtracks.prefs(this).getBoolean("started", false)
-        // The folders' file names are read again at each start; the games' music only when a scan is asked for.
-        if (started) library.refresh(this)
+        // The games are those of the last time the folders were read: when a scan was asked for, or the folders were changed.
+        if (started) { library.afterUpdate(this); HomeFiles.begin(this) }
+        // (Where the app's folder is comes first: what is in it from before is taken in then.)
+        else SoundTracker.wait(this, true)
         opened(intent)
         setContent {
             RetroTracksTheme {
@@ -131,6 +137,8 @@ class MainActivity : ComponentActivity() {
                                 if (!started) StartPage(shell) {
                                     Soundtracks.prefs(this@MainActivity).edit().putBoolean("started", true).apply()
                                     started = true
+                                    SoundTracker.wait(this@MainActivity, false)
+                                    HomeFiles.begin(this@MainActivity)
                                 } else if (!may && !later) {
                                     AccessPage(shell) { later = true }
                                 } else {
@@ -140,6 +148,7 @@ class MainActivity : ComponentActivity() {
                                         (shell.menuProvider?.invoke() ?: emptyList()).distinctBy { it.label }
                                     }) { shell.menuOpen = false }
                                     ExportHost()
+                                    DataMoveHost()
                                 }
                             }
                             if (padInUse && started) HintBar(shell.screen, Modifier.onGloballyPositioned { hintTop = it.localToWindow(Offset.Zero).y }) { pressHint(it) }
@@ -169,6 +178,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         shell.resumeTick++
+        HomeFiles.look(this)
     }
 
     // ---- pages, and the way back ------------------------------------------------------------------------------------
@@ -244,6 +254,9 @@ class MainActivity : ComponentActivity() {
                         Screen.Folders -> FoldersScreen(shell)
                         Screen.KeyFiles -> KeyFilesScreen(shell)
                         Screen.About -> AboutScreen(shell)
+                        Screen.Data -> DataScreen(shell)
+                        is Screen.DataList -> DataListScreen(shell, s.kind)
+                        Screen.Bin -> BinScreen(shell)
                         is Screen.Licence -> LicenceScreen(shell, s.name)
                     }
                 }

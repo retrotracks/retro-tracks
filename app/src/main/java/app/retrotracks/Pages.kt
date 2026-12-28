@@ -93,7 +93,7 @@ fun AccessPage(shell: Shell, onLater: () -> Unit) {
     }
 }
 
-/** The first start: leave to read files, and where the games are. */
+/** The first start: leave to read files, where the games are, and where the app's own folder is to be. */
 @Composable
 fun StartPage(shell: Shell, onDone: () -> Unit) {
     val c = shell.activity
@@ -106,7 +106,45 @@ fun StartPage(shell: Shell, onDone: () -> Unit) {
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) Prefs.treeUriToPath(uri)?.let { add(File(it)) } ?: toast(c, tr("That folder can't be used. Pick one in the phone's storage or on a memory card."))
     }
-    val notes = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { shell.library.refresh(c); onDone() }
+    // The app's folder: one from before (another install, another phone's memory card) is suggested first.
+    var home by remember { mutableStateOf<File?>(null) }
+    var picked by remember { mutableStateOf<File?>(null) }
+    val homes by produceState<List<DataFolder.Found>?>(null, may, picked) {
+        value = if (may) withContext(Dispatchers.IO) { runCatching { (DataFolder.look(c) + listOfNotNull(picked?.let { DataFolder.about(c, it) })).distinctBy { it.dir.path } }.getOrDefault(emptyList()) } else null
+        if (value != null && home == null) home = value?.maxByOrNull { it.games }?.dir ?: DataFolder.get(c)
+    }
+    val scope = rememberCoroutineScope()
+    // The settings that lie there: its game folders are ticked, and the switches below stand as they stood.
+    var art by remember { mutableStateOf(BoxArt.on(c)) }
+    var share by remember { mutableStateOf(false) }
+    var ticked by remember { mutableStateOf(emptySet<String>()) }
+    val said by produceState<SettingsFile.Said?>(null, home, homes) {
+        val dir = home.takeIf { homes != null }
+        value = if (dir == null) null else withContext(Dispatchers.IO) { SettingsFile.read(c, dir) }
+        (value?.settings?.get("art_on") as? Boolean)?.let { art = it }
+        share = value?.share == true
+        // (What the last folder brought goes when another is chosen; what the user ticked stays.)
+        val new = value?.folders.orEmpty().map { it.path }.filter { p -> db.roots().none { it.path == p && p !in ticked } }.toSet()
+        if (new != ticked) { db.setRoots(db.roots().filter { it.path !in ticked } + new.map(::File)); ticked = new; roots = db.roots() }
+    }
+    val pickHome = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) scope.launch {
+            val dir = Prefs.treeUriToPath(uri)?.let { DataFolder.within(File(it)) }
+            if (dir != null && withContext(Dispatchers.IO) { DataFolder.writable(dir) }) { picked = dir; home = dir }
+            else toast(c, tr("That folder can't be used. Pick one in the phone's storage or on a memory card."))
+        }
+    }
+    fun finish() {
+        home?.let { dir ->
+            DataFolder.set(c, dir)
+            (said ?: SettingsFile.read(c, dir))?.let { s -> runCatching { SettingsFile.take(c, dir, s, setOf("art_on")) }.onFailure { e -> Jobs.note(c, "The settings of before: $e") } }
+        }
+        BoxArt.setOn(c, art)
+        // (Asked and answered here, one way or the other.)
+        if (said?.share == true) SoundShare.set(c, share)
+        shell.library.refresh(c); onDone()
+    }
+    val notes = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { finish() }
     Page {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.height(20.dp))
@@ -131,16 +169,24 @@ fun StartPage(shell: Shell, onDone: () -> Unit) {
                         FolderCard(dir.path.short(), consoles.joinToString(", ") { it.name }, on) { if (on) { db.setRoots(roots.filter { it.path != dir.path }); roots = db.roots() } else add(dir) }
                     }
                     for (r in roots) if (shown != null && shown.take(6).none { it.first.path == r.path }) FolderCard(r.path.short(), null, true) { db.setRoots(roots.filter { it.path != r.path }); roots = db.roots() }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton({ pick.launch(null) }, Modifier.startHere(roots.isEmpty()).focusRing(RoundedCornerShape(24.dp))) { Text(tr("Pick a folder")) }
-                        Button({
-                            if (Build.VERSION.SDK_INT >= 33) notes.launch(Manifest.permission.POST_NOTIFICATIONS) else { shell.library.refresh(c); onDone() }
-                        }, Modifier.startHere(roots.isNotEmpty()).focusRing(RoundedCornerShape(24.dp)), enabled = roots.isNotEmpty()) { Text(tr("Continue")) }
-                    }
+                    OutlinedButton({ pick.launch(null) }, Modifier.startHere(roots.isEmpty()).focusRing(RoundedCornerShape(24.dp))) { Text(tr("Pick a folder")) }
+                    Spacer(Modifier.height(8.dp))
+                    Text(tr("Retro Tracks folder"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(tr("Keeps your playlists, song names, scans, settings, box art and kept music. It stays when the app is deleted, and a new install finds it again."),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val before = homes.orEmpty()
+                    // One from before, the top of the phone's storage and of each card, and what was picked.
+                    val places = (before.map { it.dir } + DataFolder.storages(c).map { File(it, DataFolder.NAME) } + listOfNotNull(picked)).distinctBy { it.path }
+                    if (homes != null) for (dir in places) FolderCard(placeName(dir), before.firstOrNull { it.dir.path == dir.path }?.let { tr("From before: {1}", it.words()) }, home?.path == dir.path) { home = dir }
+                    OutlinedButton({ pickHome.launch(null) }, Modifier.focusRing(RoundedCornerShape(24.dp))) { Text(tr("Another place")) }
                     Spacer(Modifier.height(4.dp))
-                    var art by remember { mutableStateOf(BoxArt.on(c)) }
                     ChoiceRow(tr("Box art"), listOf("off" to tr("Off"), "on" to tr("On")), if (art) "on" else "off", default = "on", inset = false,
-                        note = tr("Asks the libretro collection for a picture by the game's title, on Wi-Fi. Nothing else goes online by itself.")) { art = it == "on"; BoxArt.setOn(c, art) }
+                        note = tr("Asks the libretro collection for a picture by the game's title, on Wi-Fi. Nothing else goes online by itself.")) { art = it == "on" }
+                    // (Sharing was on before: it only goes on when that can be seen, and switched off, here.)
+                    if (said?.share == true) ChoiceRow(tr("Share my scans"), listOf("off" to tr("Off"), "on" to tr("On")), if (share) "on" else "off", default = "off", inset = false,
+                        note = tr("As before. Sends what your scans found in games the database doesn't know yet, and song names you typed.")) { share = it == "on" }
+                    Button({ if (Build.VERSION.SDK_INT >= 33) notes.launch(Manifest.permission.POST_NOTIFICATIONS) else finish() },
+                        Modifier.fillMaxWidth().startHere(roots.isNotEmpty()).focusRing(RoundedCornerShape(24.dp)), enabled = roots.isNotEmpty() && home != null) { Text(tr("Continue")) }
                 }
             }
         }
@@ -236,7 +282,7 @@ fun KeyFilesScreen(shell: Shell) {
     val kinds = remember {
         listOf(
             Kind("Nintendo Switch", Keys.switch(c), tr("prod.keys from your own console"), { b -> b.decodeToString().let { "header_key" in it && "key_area_key_application_00" in it } }) { MusicNative.switchKeys(Keys.switch(c).path) },
-            Kind("Wii", Keys.wii(c), tr("A file with the Wii's common key"), { true }) { },
+            Kind("Wii", Keys.wii(c), tr("wii.bin: a file with the Wii's common key"), { true }) { },
             Kind("Famicom Disk System", Keys.famicomDisk(c), tr("disksys.rom from your own console"), { b -> b.size in 8192..8208 }) { MusicNative.fdsBios(Keys.famicomDisk(c).path) },
             Kind("ColecoVision", Keys.coleco(c), tr("colecovision.rom from your own console"), { b -> b.size == 8192 && b[0] == 0x31.toByte() && b[1] == 0xB9.toByte() }) { MusicNative.fdsBios(Keys.coleco(c).path) },
             Kind("Rock Band", Keys.harmonix(c), tr("harmonix.keys, for Rock Band's locked songs"), { b -> b.decodeToString().let { it.contains("hv_key_", true) && it.contains("hidden_key_11", true) } }) { MusicNative.harmonixKeys(Keys.harmonix(c).path) },
@@ -244,13 +290,21 @@ fun KeyFilesScreen(shell: Shell) {
     }
     var asked by remember { mutableStateOf<Kind?>(null) }
     var removing by remember { mutableStateOf<Kind?>(null) }
+    // What is there: imported here, or put into the folder by hand. True: it is what it should be, and is used from now on.
+    val there by produceState(emptyMap<String, Boolean>(), tick, shell.resumeTick) {
+        value = withContext(Dispatchers.IO) {
+            kinds.filter { it.file.isFile }.associate { k ->
+                k.title to runCatching { if (k.file.name == "wii.bin") MusicNative.wiiKeyFrom(k.file.path) else (k.file.length() in 1..(4L shl 20) && k.good(k.file.readBytes())).also { if (it) k.then() } }.getOrDefault(false)
+            }
+        }
+    }
     // (null: still looking)
     val dolphin by produceState<Boolean?>(null, tick, shell.resumeTick) { value = withContext(Dispatchers.IO) { if (Keys.hasDolphin(c) || Keys.wii(c).isFile) Keys.loadWii(c) else false } }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val k = asked; asked = null
         if (uri != null && k != null) scope.launch {
             val ok = withContext(Dispatchers.IO) {
-                if (k.file == Keys.wii(c)) Keys.take(c, uri, k.file, most = 64 shl 20, good = k.good) && (MusicNative.wiiKeyFrom(k.file.path).also { if (!it) k.file.delete() })
+                if (k.file.name == "wii.bin") Keys.take(c, uri, k.file, most = 64 shl 20, good = k.good) && (MusicNative.wiiKeyFrom(k.file.path).also { if (!it) k.file.delete() })
                 else Keys.take(c, uri, k.file, good = k.good).also { if (it) k.then() }
             }
             tick++
@@ -261,23 +315,33 @@ fun KeyFilesScreen(shell: Shell) {
         TopBar(tr("Keys"), shell::back)
         WrapColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
             item {
-                Text(tr("Games of these consoles are locked. The app comes without console keys: use the ones from your own console. They stay in the app."),
+                Text(tr("Games of these consoles are locked. The app comes without console keys: use the ones from your own console. They are kept in “keys” in your Retro Tracks folder. You can put them there yourself, too."),
                     Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(kinds, key = { it.title }) { k ->
-                val there = remember(tick) { k.file.isFile }
-                val wii = k.file == Keys.wii(c)
+                val good = there[k.title]; val here = good != null
+                val wii = k.file.name == "wii.bin"
                 SettingRow(k.title, when {
-                    wii && !there && dolphin == true -> tr("Ready: Dolphin is installed")
-                    there -> tr("Imported")
+                    wii && !here && dolphin == true -> tr("Ready: Dolphin is installed")
+                    good == true -> tr("Imported")
+                    good == false -> tr("{1} isn't the right file", k.file.name)
                     wii -> k.about + ". " + tr("Or install the Dolphin emulator.")
                     else -> k.about
-                }, value = if (there) tr("Remove") else tr("Import")) { if (there) removing = k else { asked = k; pick.launch(arrayOf("*/*")) } }
+                }, value = if (here) tr("Remove") else tr("Import")) {
+                    if (here) removing = k else if (!HomeFiles.ready(c)) toast(c, tr("The Retro Tracks folder isn't there right now")) else { asked = k; pick.launch(arrayOf("*/*")) }
+                }
             }
         }
     }
     removing?.let { k ->
-        ConfirmDialog(tr("Remove the {1} keys?", k.title), tr("Only the app's copy is deleted."), tr("Remove"), tr("Cancel"), onYes = { k.file.delete(); removing = null; tick++ }, onNo = { removing = null })
+        ConfirmDialog(tr("Remove the {1} keys?", k.title), tr("{1} goes to the recycle bin.", k.file.name), tr("Remove"), tr("Cancel"), onYes = {
+            removing = null
+            scope.launch {
+                val stuck = withContext(Dispatchers.IO) { RecycleBin.put(c, DataItem(DataKind.KEYS, "", k.title, listOf(k.file), 1, k.file.length(), k.file.lastModified())) }
+                if (stuck.isNotEmpty()) toast(c, tr("It could not be moved"))
+                tick++
+            }
+        }, onNo = { removing = null })
     }
 }
 

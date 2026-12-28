@@ -51,9 +51,10 @@ object SoundKeep {
     private val keysOf = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Set<String>>>()
 
     /** The songs kept of [a], by [key]: empty when none is. (Not for the screen's thread.) */
-    fun keptSongs(context: Context, a: Soundtrack): Set<String> = files(context, a).flatMapTo(HashSet()) { f ->
+    fun keptSongs(context: Context, a: Soundtrack): Set<String> = files(context, a).flatMapTo(HashSet()) { keptIn(it) }
+    private fun keptIn(f: File): Set<String> {
         val stamp = "${f.length()}-${f.lastModified()}"
-        keysOf[f.path]?.takeIf { it.first == stamp }?.second ?: runCatching {
+        return keysOf[f.path]?.takeIf { it.first == stamp }?.second ?: runCatching {
             val o = JSONObject(OpenAlbum.open(f.path)?.use { it.about() } ?: return@runCatching emptySet<String>())
             val part = o.optString("part")
             val list = o.getJSONArray("songs")
@@ -67,10 +68,18 @@ object SoundKeep {
         return kept.isNotEmpty() && Soundtracks.db(context).songs(a.id).filter { it.music || it.cut }.all { key(it) in kept }
     }
 
-    fun forget(context: Context, a: Soundtrack) {
-        files(context, a).forEach { it.delete() }
-        picture(context, a).delete()
-        SoundtrackArt.forget()
+    /** Every file with its kept music, its picture, and ones an update put aside. (Not for the screen's thread.) */
+    fun all(context: Context, a: Soundtrack): List<File> {
+        val f = files(context, a)
+        return f + f.flatMap { k -> k.parentFile?.listFiles { o -> o.name.startsWith(k.name + ".old") }.orEmpty().toList() } + listOf(picture(context, a)).filter { it.isFile }
+    }
+    /** What is kept in a console's folder, by game: the discs of one, its picture, and files an update put aside. */
+    fun sorted(dir: File): Map<String, List<File>> {
+        val l = dir.listFiles { f -> f.isFile && (f.name.endsWith(END) || f.name.contains("$END.old") || f.name.endsWith(".jpg")) }.orEmpty().sortedBy { it.name }
+        fun name(f: File) = if (f.name.endsWith(".jpg")) f.name.removeSuffix(".jpg") else f.name.substringBeforeLast(END)
+        // (A game of several discs has one picture, named without the disc.)
+        val games = l.filter { it.name.endsWith(".jpg") }.map(::name)
+        return l.groupBy { f -> name(f).let { n -> games.filter { n == it || n.startsWith("$it - ") }.maxByOrNull { it.length } ?: n } }.filter { (_, g) -> g.any { !it.name.endsWith(".jpg") } }
     }
 
     /** Games whose music can be kept: what they play lies in their own file, and that is there. */
@@ -103,6 +112,9 @@ object SoundKeep {
             // (Each track once, however many pieces it was cut into.)
             val whole = list.sortedBy { it.cut }.distinctBy { it.file to it.sub }
             val half = File(out.path + ".part")
+            // (Kept once, and not found in the game by this version of the app: the file with it stays, beside the new one.)
+            val now = whole.map { key(it) }.toSet()
+            val aside = if (out.isFile && keptIn(out).any { it !in now }) SongFiles.aside(out) else null
             Jobs.temp(half)
             try {
                 val n = Soundtracks.open(context, a, part)?.use { open ->
@@ -113,7 +125,7 @@ object SoundKeep {
                 if (n == -1) return null
                 if (n < 0) error(tr("The file could not be written"))
                 if (n < whole.size) { android.util.Log.w("SoundKeep", "${a.path}: $n of ${whole.size} songs sound the same without the game"); short = maxOf(short, whole.size - n) }
-            } finally { half.delete(); Jobs.tempDone(half) }
+            } finally { half.delete(); Jobs.tempDone(half); if (aside != null && !out.isFile) aside.renameTo(out) }
             bytes += out.length()
         }
         if (all && short > 0) error(trPlural(short, "{1} song can't play without the game", "{1} songs can't play without the game", short))

@@ -11,10 +11,11 @@
         android:layout_height="match_parent"
         android:importantForAccessibility="no"
         android:scaleType="centerCrop" />
+    <!-- Every part has a share of the widget's height, and the letters are made as large as their share allows: home screens
+         give widgets other heights than they say, so nothing here has a height of its own that could be too much. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:gravity="center_vertical"
         android:orientation="vertical"
         android:paddingStart="14dp"
         android:paddingTop="6dp"
@@ -22,42 +23,52 @@
         android:paddingBottom="6dp">
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
+            android:layout_height="0dp"
+            android:layout_weight="20"
             android:orientation="horizontal">
             <ImageView
                 android:layout_width="22dp"
-                android:layout_height="22dp"
+                android:layout_height="match_parent"
                 android:importantForAccessibility="no"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_song_note" />
             <LinearLayout
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="match_parent"
                 android:layout_marginStart="10dp"
                 android:layout_weight="1"
                 android:orientation="vertical">
                 <TextView
                     android:id="@+id/m_title"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
+                    android:layout_height="0dp"
+                    android:layout_weight="12"
+                    android:autoSizeMaxTextSize="24sp"
+                    android:autoSizeMinTextSize="10dp"
+                    android:autoSizeStepGranularity="0.5dp"
+                    android:autoSizeTextType="uniform"
                     android:ellipsize="end"
+                    android:gravity="start|bottom"
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:text="@string/w_music_song"
                     android:textColor="#FFFFFFFF"
-                    android:textSize="15sp"
                     android:textStyle="bold" />
                 <TextView
                     android:id="@+id/m_game"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="1dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="10"
+                    android:autoSizeMaxTextSize="19sp"
+                    android:autoSizeMinTextSize="9dp"
+                    android:autoSizeStepGranularity="0.5dp"
+                    android:autoSizeTextType="uniform"
                     android:ellipsize="end"
+                    android:gravity="start|top"
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:text="@string/w_music_game"
-                    android:textColor="#D9FFFFFF"
-                    android:textSize="13sp" />
+                    android:textColor="#D9FFFFFF" />
             </LinearLayout>
         </LinearLayout>
         <ProgressBar
@@ -65,7 +76,7 @@
             style="?android:attr/progressBarStyleHorizontal"
             android:layout_width="match_parent"
             android:layout_height="4dp"
-            android:layout_marginTop="7dp"
+            android:layout_marginTop="5dp"
             android:importantForAccessibility="no"
             android:indeterminate="false"
             android:max="1000"
@@ -74,11 +85,12 @@
         <LinearLayout
             android:id="@+id/m_buttons"
             android:layout_width="match_parent"
-            android:layout_height="44dp"
+            android:layout_height="0dp"
             android:layout_marginTop="2dp"
+            android:layout_weight="21"
             android:orientation="horizontal">
             <ImageView android:id="@+id/m_previous" style="@style/MusicWidgetButton" android:src="@drawable/ic_song_previous" />
-            <ImageView android:id="@+id/m_play" style="@style/MusicWidgetButton" android:padding="5dp" android:src="@drawable/ic_song_play" />
+            <ImageView android:id="@+id/m_play" style="@style/MusicWidgetButton" android:padding="2dp" android:src="@drawable/ic_song_play" />
             <ImageView android:id="@+id/m_next" style="@style/MusicWidgetButton" android:src="@drawable/ic_song_next" />
             <ImageView android:id="@+id/m_favorite" style="@style/MusicWidgetButton" android:src="@drawable/ic_song_favorite" />
             <ImageView android:id="@+id/m_shuffle" style="@style/MusicWidgetButton" android:src="@drawable/ic_song_shuffle" />

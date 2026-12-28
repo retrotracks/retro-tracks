@@ -58,10 +58,10 @@ uint pmmu_translate_addr(uint addr_in) { return addr_in; }
 /* ================================= DATA ================================= */
 /* ======================================================================== */
 
-int  m68ki_initial_cycles;
-int  m68ki_remaining_cycles = 0;                     /* Number of clocks remaining */
-uint m68ki_tracing = 0;
-uint m68ki_address_space;
+_Thread_local int  m68ki_initial_cycles;
+_Thread_local int  m68ki_remaining_cycles = 0;                     /* Number of clocks remaining */
+_Thread_local uint m68ki_tracing = 0;
+_Thread_local uint m68ki_address_space;
 
 #ifdef M68K_LOG_ENABLE
 const char *const m68ki_cpu_names[] =
@@ -81,7 +81,7 @@ const char *const m68ki_cpu_names[] =
 #endif /* M68K_LOG_ENABLE */
 
 /* The CPU core */
-m68ki_cpu_core m68ki_cpu = {0};
+_Thread_local m68ki_cpu_core m68ki_cpu = {0};
 
 #if M68K_EMULATE_ADDRESS_ERROR
 #ifdef _BSD_SETJMP_H
@@ -91,11 +91,11 @@ jmp_buf m68ki_aerr_trap;
 #endif
 #endif /* M68K_EMULATE_ADDRESS_ERROR */
 
-uint    m68ki_aerr_address;
-uint    m68ki_aerr_write_mode;
-uint    m68ki_aerr_fc;
+_Thread_local uint    m68ki_aerr_address;
+_Thread_local uint    m68ki_aerr_write_mode;
+_Thread_local uint    m68ki_aerr_fc;
 
-jmp_buf m68ki_bus_error_jmp_buf;
+_Thread_local jmp_buf m68ki_bus_error_jmp_buf;
 
 /* Used by shift & rotate instructions */
 const uint8 m68ki_shift_8_table[65] =
@@ -982,12 +982,11 @@ int m68k_execute(int num_cycles)
 		/* Return point if we had an address error */
 		m68ki_set_address_error_trap(); /* auto-disable (see m68kcpu.h) */
 
-		m68ki_check_bus_error_trap();
+		/* (Retro Tracks: no bus errors here, so neither the way back from one nor the registers before each instruction are kept.) */
 
 		/* Main loop.  Keep going until we run out of clock cycles */
 		do
 		{
-			int i;
 			/* Set tracing accodring to T1. (T0 is done inside instruction) */
 			m68ki_trace_t1(); /* auto-disable (see m68kcpu.h) */
 
@@ -999,11 +998,6 @@ int m68k_execute(int num_cycles)
 
 			/* Record previous program counter */
 			REG_PPC = REG_PC;
-
-			/* Record previous D/A register state (in case of bus error) */
-			for (i = 15; i >= 0; i--){
-				REG_DA_SAVE[i] = REG_DA[i];
-			}
 
 			/* Read an instruction and call its handler */
 			REG_IR = m68ki_read_imm_16();

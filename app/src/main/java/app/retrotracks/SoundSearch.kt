@@ -2,9 +2,11 @@ package app.retrotracks
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -24,6 +26,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -31,7 +34,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -52,6 +57,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -101,6 +107,21 @@ object SoundSearch {
     /** The last answer: there at once for a page that is come back to. */
     @Volatile internal var last: Found? = null
         private set
+
+    /** What is ticked on the page: it stays while another page is opened from there, and when something else is searched for. */
+    internal val ticks = Ticks()
+
+    /**
+     * The music of the ticked [games], then the ticked [songs] that are not among it: each song once. [jingles]: the games' jingles
+     * too (else only those of a game that has nothing else). Not for the screen's thread.
+     */
+    internal fun ticked(c: Context, games: List<Soundtrack>, songs: List<Long>, jingles: Boolean): List<Song> {
+        val db = Soundtracks.db(c)
+        val all = LinkedHashMap<Long, Song>()
+        for (a in games) for (s in db.musicOf(listOf(a.id), jingles || a.music == 0)) all.putIfAbsent(s.id, s)
+        for (s in db.songs(songs)) all.putIfAbsent(s.id, s)
+        return all.values.toList()
+    }
 
     // ---- comparing --------------------------------------------------------------------------------------------------
 
@@ -185,7 +206,7 @@ object SoundSearch {
     /** What people call the consoles beside their names. */
     private val CALLED = mapOf("nes" to "nes famicom fc", "fds" to "fds", "snes" to "snes sfc super famicom", "gb" to "gb", "gbc" to "gbc", "gba" to "gba", "vb" to "vb", "n64" to "n64",
         "n64dd" to "n64dd", "psx" to "psx ps1 psone ps one", "ps2" to "ps2", "ps3" to "ps3", "psp" to "psp", "psvita" to "vita", "sg1000" to "sg1000", "sms" to "sms mark iii", "gg" to "gg",
-        "genesis" to "md megadrive", "segacd" to "scd megacd", "saturn" to "ss", "dreamcast" to "dc", "neocd" to "neogeo", "neogeo" to "neogeo aes mvs", "pce" to "pce tg16 tg 16", "pcecd" to "pce tgcd",
+        "genesis" to "md megadrive", "segacd" to "scd megacd", "32x" to "32x sega", "saturn" to "ss", "dreamcast" to "dc", "neocd" to "neogeo", "neogeo" to "neogeo aes mvs", "pce" to "pce tg16 tg 16", "pcecd" to "pce tgcd",
         "ngp" to "ngp neogeo", "ngpc" to "ngpc neogeo", "ws" to "ws", "wsc" to "wsc", "nds" to "nds", "n3ds" to "3ds n3ds", "gc" to "gc ngc", "switch" to "ns", "switch2" to "ns2", "xbox360" to "x360",
         "arcade" to "mame fbneo", "coleco" to "coleco", "cd32" to "amiga", "cdtv" to "amiga")
 
@@ -199,7 +220,7 @@ object SoundSearch {
     private fun index(c: Context, stamp: String, hidden: Boolean): Index {
         index?.get()?.takeIf { it.stamp == stamp }?.let { return it }
         val db = Soundtracks.db(c)
-        val shown = db.games(null, hidden)
+        val shown = SoundLists.games(c, null, hidden)
         val byId = shown.associateBy { it.id }
         val games = shown.map { GameHit(it, it.title, false) } + db.copies(hidden).mapNotNull { (lead, title) -> byId[lead]?.takeIf { it.title != title }?.let { GameHit(it, title, true) } }.distinctBy { it.a.id to it.name }
         val titles = HashMap<Long, String>()
@@ -248,7 +269,8 @@ private const val LISTS = 4
 
 /**
  * Search: a line to type in, and under it what is found while typing: consoles, games, tracks, playlists, the first few of each with
- * the rest behind "Show all". Nothing typed: what was searched for before.
+ * the rest behind "Show all". Nothing typed: what was searched for before. A long press ticks games and tracks, to do something
+ * with all of them at once.
  */
 @Composable
 fun SoundtrackSearchScreen(shell: Shell) {
@@ -272,11 +294,119 @@ fun SoundtrackSearchScreen(shell: Shell) {
         delay(if (value?.text == asked) 400 else 90)
         value = withContext(Dispatchers.Default) { SoundSearch.find(shell, asked, v, hidden) }
     }
-    LaunchedEffect(Unit) { if (!opened) { opened = true; delay(80); runCatching { field.requestFocus() } } }
+    val ticks = SoundSearch.ticks
+    LaunchedEffect(Unit) { if (!opened) { opened = true; ticks.end(); delay(80); runCatching { field.requestFocus() } } }
     fun search(text: String) { typed = TextFieldValue(text, TextRange(text.length)); only = 0; at = null }
     fun used() { keys?.hide(); SoundSearch.keep(c, asked); recent = SoundSearch.recent(c) }
     fun go(key: String, to: Screen) { at = key; used(); shell.open(to) }
     BackHandler(enabled = only != 0) { only = 0 }
+
+    // ---- what is ticked: games and tracks together
+    BackHandler(enabled = ticks.on && only == 0) { ticks.end() }
+    DisposableEffect(ticks.on) { SoundtrackPages.selecting = ticks.on; onDispose { SoundtrackPages.selecting = false } }
+    var tickMenu by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf<Soundtrack?>(null) }
+    var moving by remember { mutableStateOf<List<Song>?>(null) }
+    // For a playlist: the games, and the songs beside them.
+    var listFor by remember { mutableStateOf<Pair<List<Long>, List<Long>>?>(null) }
+    var naming by remember { mutableStateOf<Pair<List<Long>, List<Long>>?>(null) }
+    fun albums(ids: Iterable<Long>) = Soundtracks.db(c).let { db -> ids.mapNotNull { db.album(it) } }
+    fun withTicked(then: suspend (List<Soundtrack>, List<Long>) -> Unit) {
+        val games = ticks.games; val songs = ticks.songs.value.orEmpty().toList()
+        if (games.isEmpty() && songs.isEmpty()) { toast(c, tr("Select some games or tracks first")); return }
+        ticks.end()
+        scope.launch { then(withContext(Dispatchers.IO) { albums(games) }, songs) }
+    }
+    fun export() = withTicked { games, songs ->
+        if (songs.isEmpty()) exportGames(c, games)
+        else Export.songs(withContext(Dispatchers.IO) { SoundSearch.ticked(c, canExport(games), songs, true) })
+    }
+    fun hide(games: List<Soundtrack>, songs: List<Long>) {
+        scope.launch {
+            val hide = withContext(Dispatchers.IO) {
+                val db = Soundtracks.db(c)
+                val ids = games.flatMap { db.group(it.id) }.map { it.id }.toSet()
+                // (A game takes its songs along: shown again one day, it comes back with all of them.)
+                val rest = db.songs(songs).filter { it.album !in ids }
+                val hide = games.any { !it.hidden } || rest.any { !it.hidden }
+                db.setAlbumsHidden(ids, hide); db.setHidden(rest, hide)
+                hide
+            }
+            Soundtracks.changed(); SoundtrackPlayer.reread()
+            toast(c, if (hide) tr("Hidden. Start → Show hidden tracks brings them back.") else tr("Shown again"))
+        }
+    }
+    fun addTo(what: Pair<List<Long>, List<Long>>, list: (SoundtrackDb) -> Pair<Long, String>) {
+        ticks.end()
+        scope.launch {
+            val r = withContext(Dispatchers.IO) {
+                val ids = SoundSearch.ticked(c, albums(what.first), what.second, false).map { it.id }
+                if (ids.isEmpty()) null else Soundtracks.db(c).let { db -> list(db).let { (id, name) -> db.addToList(id, ids) to name } }
+            }
+            Soundtracks.changed()
+            toast(c, if (r == null) tr("No music in these") else trPlural(r.first, "{1} song added to {2}", "{1} songs added to {2}", r.first, r.second))
+        }
+    }
+    // (Only while hidden ones are shown can all that is ticked be hidden already.)
+    val allHidden by produceState(false, ticks.games, ticks.songs.value, v, hidden) {
+        val games = ticks.games; val songs = ticks.songs.value.orEmpty()
+        value = hidden && games.size + songs.size > 0 && withContext(Dispatchers.IO) { albums(games).all { it.hidden } && Soundtracks.db(c).songs(songs.toList()).all { it.hidden } }
+    }
+    val actions = buildList<Pair<String, () -> Unit>> {
+        val songs = ticks.songs.value.orEmpty()
+        add(tr("Export") to { export() })
+        if (songs.isEmpty() && ticks.games.isNotEmpty()) add(tr("Rescan") to { withTicked { games, _ -> rescanGames(shell, games) } })
+        if (ticks.games.isEmpty() && songs.isNotEmpty()) add(tr("Move to…") to { withTicked { _, s -> moving = withContext(Dispatchers.IO) { Soundtracks.db(c).songs(s) } } })
+        add((if (allHidden) tr("Show again") else tr("Hide")) to { withTicked { games, s -> hide(games, s) } })
+        add(tr("Playlist") to { if (ticks.count == 0) toast(c, tr("Select some games or tracks first")) else listFor = ticks.games.toList() to songs.toList() })
+    }
+    // Everything of the results on the page now.
+    fun onPage(): Pair<Set<Long>, Set<Long>> = found?.let { f ->
+        (when (only) { 0 -> f.games.take(SoundSearch.first(f.games.size, SoundSearch.FEW)); GAMES -> f.games; else -> emptyList() }).map { it.a.id }.toSet() to
+            (when (only) { 0 -> f.first.map { it.id }; TRACKS -> f.tracks; else -> emptyList() }).toSet()
+    } ?: (emptySet<Long>() to emptySet())
+    val allTicked = ticks.on && ticks.count > 0 && onPage().let { (g, s) -> ticks.games.containsAll(g) && ticks.songs.value.orEmpty().containsAll(s) }
+    val all: Pair<String, () -> Unit> = (if (allTicked) tr("Unselect all") else tr("Select all")) to {
+        if (allTicked) { ticks.games = emptySet(); ticks.songs.value = emptySet() }
+        else onPage().let { (g, s) -> ticks.games += g; ticks.songs.value = ticks.songs.value.orEmpty() + s }
+    }
+    // Select with a controller: what to do with the ticked ones, or the game's menu. (A song's own the list of songs has.)
+    SideEffect {
+        ticks.onSelect = {
+            val row = at.orEmpty()
+            if (ticks.on) tickMenu = true
+            else if (row.startsWith("game:")) menu = found?.games?.firstOrNull { "game:" + it.a.id == row }?.a
+            ticks.on || !row.startsWith("song:")
+        }
+    }
+    if (tickMenu) ChoiceDialog(tr("{1} selected", ticks.count), actions + listOf(all, tr("Done") to { ticks.end() })) { tickMenu = false }
+    menu?.let { a ->
+        fun songs(then: (List<Song>) -> Unit) {
+            scope.launch { val l = withContext(Dispatchers.IO) { Soundtracks.db(c).musicOf(listOf(a.id), jingles = a.music == 0) }; if (l.isNotEmpty()) then(l) }
+        }
+        ChoiceDialog(a.title, buildList {
+            if (a.tunes > 0) {
+                add(tr("Play") to { songs { SoundtrackPlayer.play(c, it, 0, a.title, mix = false) } })
+                add(tr("Shuffle") to { songs { SoundtrackPlayer.play(c, it, 0, a.title, mix = true) } })
+            }
+            add(tr("Open") to { shell.open(Screen.Soundtrack(albumId = a.id)) })
+            if (a.tunes > 0) add(tr("Add to a playlist") to { listFor = listOf(a.id) to emptyList() })
+            add(tr("Export") to { exportGames(c, listOf(a)) })
+            add(tr("Rescan") to { rescanGames(shell, listOf(a)) })
+            add((if (a.hidden) tr("Show again") else tr("Hide")) to { hide(listOf(a), emptyList()) })
+            add(tr("Select") to { if (a.id !in ticks.games) ticks.game(a.id) })
+        }) { menu = null }
+    }
+    moving?.let { l -> MoveDialog(c, scope, l) { moving = null } }
+    listFor?.let { what ->
+        val lists = remember { Soundtracks.db(c).lists() }
+        ChoiceDialog(tr("Add to a playlist"), listOf<Pair<String, () -> Unit>>(tr("＋ New playlist") to { naming = what }) + lists.map { p ->
+            (p.name + "  ·  " + songsText(p.count)) to { addTo(what) { p.id to p.name } }
+        }) { listFor = null }
+    }
+    naming?.let { what ->
+        NameDialog(tr("New playlist"), newListName(), onDone = { n -> naming = null; if (n.isNotBlank()) addTo(what) { it.createList(n) to n.trim() } }, onCancel = { naming = null })
+    }
     ScreenMenu(shell, tr("Search")) {
         buildList {
             add(NavItem("Show hidden tracks", checked = hidden, action = { SoundtrackPages.showHidden = !hidden }))
@@ -299,12 +429,18 @@ fun SoundtrackSearchScreen(shell: Shell) {
     val holder = rememberSaveableStateHolder()
     SoundPage {
         Column(Modifier.fillMaxSize().imePadding().swallowX().onPreviewKeyEvent { e ->
+            // (While ticking X exports, on whatever row.)
+            if (e.nativeKeyEvent.keyCode == AKey.KEYCODE_BUTTON_X && ticks.on) { if (e.type == KeyEventType.KeyUp) export(); return@onPreviewKeyEvent true }
             if (e.nativeKeyEvent.keyCode != AKey.KEYCODE_BUTTON_Y) return@onPreviewKeyEvent false
             if (e.type == KeyEventType.KeyUp && SoundtrackPlayer.now != null) shell.open(Screen.NowPlaying)
             true
         }) {
             TopBar(tr("Search"), shell::back)
             SearchLine(typed, field, onDone = { used() }) { t -> if (t.text != typed.text) { only = 0; at = null }; typed = t }
+            if (ticks.on) TickBar(ticks.count, all, actions + (if (ticks.games.size == 1 && ticks.count == 1) listOf("⋯" to {
+                val id = ticks.games.first(); ticks.end()
+                scope.launch { menu = withContext(Dispatchers.IO) { albums(listOf(id)) }.firstOrNull() }; Unit
+            }) else emptyList()), back = only != 0) { ticks.end() }
             Box(Modifier.weight(1f).fillMaxWidth().nestedScroll(scrolling)) {
                 val f = found
                 if (asked.isEmpty()) Recent(recent, onUp = { field.requestFocus() }, onPick = { search(it); used() }) { SoundSearch.forget(c); recent = emptyList() }
@@ -334,7 +470,10 @@ fun SoundtrackSearchScreen(shell: Shell) {
                     fun LazyListScope.games(n: Int) {
                         if (f.games.isEmpty()) return
                         head(tr("Games"), f.games.size, "games")
-                        items(f.games.take(n), key = { "game:" + it.a.id }) { g -> GameLine(shell, g, at == "game:" + g.a.id, { at = "game:" + g.a.id }) { go("game:" + g.a.id, Screen.Soundtrack(albumId = g.a.id)) } }
+                        items(f.games.take(n), key = { "game:" + it.a.id }) { g ->
+                            GameLine(shell, g, at == "game:" + g.a.id, { at = "game:" + g.a.id }, if (ticks.on) g.a.id in ticks.games else null,
+                                onLong = { at = "game:" + g.a.id; keys?.hide(); ticks.game(g.a.id) }) { if (ticks.on) ticks.game(g.a.id) else go("game:" + g.a.id, Screen.Soundtrack(albumId = g.a.id)) }
+                        }
                         if (f.games.size > n) more(f.games.size, "games") { only = GAMES }
                     }
                     fun LazyListScope.lists(n: Int) {
@@ -364,7 +503,7 @@ fun SoundtrackSearchScreen(shell: Shell) {
                                 if (few && f.tracks.size > f.first.size) more(f.tracks.size, "tracks") { only = TRACKS }
                                 if (few || only == LISTS) lists(if (few) SoundSearch.first(f.lists.size, SoundSearch.FEW) else Int.MAX_VALUE)
                             },
-                            begin = at?.startsWith("song:") == true, onFocused = { at = "song:$it" }, onPlay = ::play)
+                            begin = at?.startsWith("song:") == true, onFocused = { at = "song:$it" }, onPlay = ::play, ticks = ticks)
                     }
                 }
             }
@@ -414,14 +553,21 @@ private fun LazyListScope.more(n: Int, key: String, open: () -> Unit) = item(key
         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 1)
 }
 
-/** A game that was found. */
+/** A game that was found. [ticked]: whether it is, while things are being ticked (null otherwise). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GameLine(shell: Shell, g: SoundSearch.GameHit, start: Boolean, onFocus: () -> Unit, onClick: () -> Unit) {
+private fun GameLine(shell: Shell, g: SoundSearch.GameHit, start: Boolean, onFocus: () -> Unit, ticked: Boolean?, onLong: () -> Unit, onClick: () -> Unit) {
     val shape = lookShape()
     val a = g.a
-    Row(Modifier.fillMaxWidth().startHere(start).focusRing(shape, zoom = false).onFocusChanged { if (it.isFocused) onFocus() }.clip(shape).clickable(onClick = onClick)
+    Row(Modifier.fillMaxWidth().startHere(start).focusRing(shape, zoom = false).onFocusChanged { if (it.isFocused) onFocus() }.clip(shape)
+        .then(if (ticked == true) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)) else Modifier).combinedClickable(onLongClick = onLong, onClick = onClick)
         .padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        SoundtrackCover(a, Modifier.size(46.dp), lookShape(6.dp))
+        Box {
+            SoundtrackCover(a, Modifier.size(46.dp), lookShape(6.dp))
+            if (ticked != null) Box(Modifier.align(Alignment.Center).size(26.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
+                if (ticked) Icon(Icons.Filled.CheckCircle, tr("Selected"), Modifier.size(26.dp), tint = MaterialTheme.colorScheme.primary)
+            }
+        }
         Column(Modifier.weight(1f).padding(start = 12.dp)) {
             Text(cased(g.name), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(cased(listOf(consoleName(shell, a.system), if (g.inside) tr("with {1}", a.title) else if (a.music > 0) songsText(a.music) else if (a.jingles > 0) jinglesText(a.jingles)

@@ -46,7 +46,7 @@ object Catalogue {
         "ps1" to "psx", "psone" to "psx", "playstation" to "psx", "playstation 1" to "psx", "ps2" to "ps2", "playstation 2" to "ps2", "playstation 3" to "ps3",
         "ds" to "nds", "nintendo ds" to "nds", "3ds" to "n3ds", "nintendo 3ds" to "n3ds", "mame" to "arcade", "fbneo" to "arcade", "vita" to "psvita",
         "ps vita" to "psvita", "playstation vita" to "psvita", "gamecube" to "gc", "ngc" to "gc", "wii u" to "wiiu", "pc engine" to "pce", "turbografx 16" to "pce",
-        "turbografx" to "pce", "sega cd" to "segacd", "mega cd" to "segacd", "master system" to "sms", "game gear" to "gg", "game boy" to "gb", "gameboy" to "gb",
+        "turbografx" to "pce", "sega cd" to "segacd", "sega 32x" to "32x", "genesis 32x" to "32x", "mega drive 32x" to "32x", "megadrive 32x" to "32x", "sega genesis 32x" to "32x", "mega cd" to "segacd", "master system" to "sms", "game gear" to "gg", "game boy" to "gb", "gameboy" to "gb",
         "game boy color" to "gbc", "gameboy color" to "gbc", "game boy advance" to "gba", "gameboy advance" to "gba", "super nintendo" to "snes",
         "super nes" to "snes", "super famicom" to "snes", "sfc" to "snes", "famicom" to "nes", "nintendo" to "nes", "nintendo 64" to "n64", "xbox 360" to "xbox360",
         "x360" to "xbox360", "nintendo switch" to "switch", "ns" to "switch", "neo geo" to "neogeo", "neo geo cd" to "neocd", "sega saturn" to "saturn",
@@ -111,11 +111,18 @@ class LibraryDb(private val context: Context) {
         prefs.edit().putString("folders", l.joinToString("\n")).putString("consoles", said.entries.joinToString("\n") { it.key + "\t" + it.value }).apply()
     }
 
-    private fun said(): Map<String, String> = prefs.getString("consoles", "").orEmpty().split('\n').filter { '\t' in it }.associate { it.substringBefore('\t') to it.substringAfter('\t') }
+    internal fun said(): Map<String, String> = prefs.getString("consoles", "").orEmpty().split('\n').filter { '\t' in it }.associate { it.substringBefore('\t') to it.substringAfter('\t') }
     /** Says which console [dir] is for ([console] null: found by its name again; "": left out). */
     fun setConsole(dir: File, console: String?) {
         val m = said().toMutableMap()
         if (console == null) m.remove(dir.path) else m[dir.path] = console
+        prefs.edit().putString("consoles", m.entries.joinToString("\n") { it.key + "\t" + it.value }).apply()
+    }
+
+    /** The same for several, after a new install: what is said here already stays. */
+    fun setConsoles(them: Map<String, String>) {
+        val l = roots().map { it.path }
+        val m = them.filterKeys { k -> l.any { k == it || k.startsWith("$it/") } } + said()
         prefs.edit().putString("consoles", m.entries.joinToString("\n") { it.key + "\t" + it.value }).apply()
     }
 
@@ -251,6 +258,21 @@ class Library private constructor(val db: LibraryDb) {
 
     private val again = java.util.concurrent.atomic.AtomicBoolean()
 
+    /**
+     * Reads the folders once after the app was updated: it may know more consoles then. Otherwise the list stays as it was
+     * until the user scans, or changes the folders.
+     */
+    fun afterUpdate(context: Context) { if (Soundtracks.prefs(context).getInt("folders_read_by", 0) != BuildConfig.VERSION_CODE) refresh(context) }
+
+    /** Reads the folders again and waits for it: what is scanned then are the games that are there now. Not for the screen's thread. */
+    fun now(context: Context): List<Game> {
+        val done = java.util.concurrent.CountDownLatch(1)
+        refresh(context) { done.countDown() }
+        // (Being read already: that will do.)
+        while (reading.value && !done.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)) Unit
+        return db.everything()
+    }
+
     /** Reads the folders again in the background (names only; music is looked for when the user starts a scan). */
     fun refresh(context: Context, then: (Int) -> Unit = {}) {
         // (Changed while they were being read: once more afterwards.)
@@ -262,6 +284,7 @@ class Library private constructor(val db: LibraryDb) {
                 n = runCatching { db.refresh() }.onFailure { Jobs.note(context, "The folders could not be read: $it") }.getOrDefault(0)
                 runCatching { Soundtracks.db(context).let { s -> s.present(db.everything().map { it.path }.toSet()) { a -> SoundKeep.bytes(context, a) > 0 } } }
             } while (again.get())
+            Soundtracks.prefs(context).edit().putInt("folders_read_by", BuildConfig.VERSION_CODE).apply()
             reading.value = false
             version.value++
             then(n)
@@ -270,10 +293,14 @@ class Library private constructor(val db: LibraryDb) {
     }
 
     /** The list as it was last time, read in the background. */
-    private fun load() = thread(name = "library-start") { db.load(); version.value++ }
+    private fun load(context: Context) = thread(name = "library-start") {
+        db.load(); version.value++
+        // (And the lists the first page shows.)
+        runCatching { SoundLists.games(context, null, false) }
+    }
 
     companion object {
         @Volatile private var opened: Library? = null
-        fun get(context: Context): Library = opened ?: synchronized(this) { opened ?: Library(LibraryDb(context.applicationContext)).also { opened = it; it.load() } }
+        fun get(context: Context): Library = opened ?: synchronized(this) { opened ?: Library(LibraryDb(context.applicationContext)).also { opened = it; it.load(context.applicationContext) } }
     }
 }

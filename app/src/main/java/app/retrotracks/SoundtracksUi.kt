@@ -307,6 +307,14 @@ fun stopRows(scan: Boolean): List<NavItem> = listOfNotNull(
     NavItem("Stop cutting tracks", action = { Splits.stop() }).takeIf { Splits.running },
     NavItem("Stop keeping music", action = { SoundKeep.stop() }).takeIf { SoundKeep.running })
 
+/** How long a game has been read, once that is long enough to wonder whether anything happens ("  ·  1:20"). */
+@Composable
+private fun lasting(since: Long): String {
+    var seconds by remember(since) { mutableIntStateOf(0) }
+    LaunchedEffect(since) { while (since > 0L) { seconds = ((Soundtracks.ms() - since) / 1000).toInt(); delay(1000) } }
+    return if (seconds < 15) "" else "  ·  " + songTime(seconds.toDouble())
+}
+
 /** Long jobs (looking through games, saving songs), with Stop. */
 @Composable
 fun SoundtrackJobs() {
@@ -327,7 +335,7 @@ fun SoundtrackJobs() {
                 .padding(horizontal = 10.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
         }
     }
-    look?.takeIf { !it.ended }?.let { bar(it.title, rest ?: (tr("{1} of {2}", minOf(it.done + 1, it.total), it.total) + "  ·  " + it.now), (it.done + it.part) / it.total) { Soundtracks.stop() } }
+    look?.takeIf { !it.ended }?.let { bar(it.title, rest ?: (tr("{1} of {2}", minOf(it.done + 1, it.total), it.total) + lasting(it.since) + "  ·  " + it.now), (it.done + it.part) / it.total) { Soundtracks.stop() } }
     scrape?.takeIf { !it.ended }?.let { bar(tr("Scraping"), tr("{1} of {2}", (it.done + 1).coerceAtMost(it.total), it.total) + "  ·  " + it.now, it.done / it.total.toFloat()) { Scraper.stop() } }
     split?.takeIf { !it.ended }?.let { bar(it.title, rest ?: (tr("{1} of {2}", minOf(it.done + 1, it.total), it.total) + "  ·  " + it.now), if (it.total > 0) (it.done + it.part) / it.total else -1f) { Splits.stop() } }
     keep?.let { s ->
@@ -341,18 +349,33 @@ fun SoundtrackJobs() {
 
 // ---- a list of songs ------------------------------------------------------------------------------------------------
 
+/** What is ticked on a page that shows more than songs (Search): the page has the bar above its list then, and knows what is done with it all. */
+class Ticks {
+    /** The songs; null: nothing is being ticked. */
+    val songs = mutableStateOf<Set<Long>?>(null)
+    /** The games, by their soundtrack. */
+    var games by mutableStateOf<Set<Long>>(emptySet())
+    val on get() = songs.value != null
+    val count get() = games.size + songs.value.orEmpty().size
+    fun game(id: Long) { games = if (id in games) games - id else games + id; if (!on) songs.value = emptySet() }
+    fun end() { songs.value = null; games = emptySet() }
+    /** Select, before the list of songs does something with it: true when that was all. */
+    var onSelect: () -> Boolean = { false }
+}
+
 /**
  * Songs in a list: A (a tap) plays from that song on ([name] is where they are from) or tries a sound, X is a favourite,
  * Select (⋮ by touch) has the rest; a long press ticks songs, to save several at once. [playlist]: its songs can be moved and taken out. [header] is the list's first row.
  * [sectionOf]: which disc or copy of the game a song is from; a small heading stands before each when there are several.
  * [before], [after]: other rows of the page's own; [begin]: the highlight may start on a song; [onPlay]: what a tap on a song does.
+ * [ticks]: the page's own, which then has the bar with what to do.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifier = Modifier, showGame: Boolean = false, playlist: Long? = null,
                  /** How often each was played stands in its line. */ showPlays: Boolean = false, empty: String? = null, sectionOf: ((Song) -> String)? = null,
                  before: (LazyListScope.() -> Unit)? = null, after: (LazyListScope.() -> Unit)? = null, begin: Boolean = true, onFocused: (Long) -> Unit = {}, onPlay: ((Song) -> Unit)? = null,
-                 header: (@Composable () -> Unit)? = null) {
+                 ticks: Ticks? = null, header: (@Composable () -> Unit)? = null) {
     val c = shell.activity
     val db = remember { Soundtracks.db(c) }
     val scope = rememberCoroutineScope()
@@ -382,10 +405,11 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
     }
     // Ticking: a long press ticks a song (with a controller: Select → Select). From then on a tap or A ticks and
     // unticks, and the ticked songs are saved together (X, or the bar above the list). B, or the bar's ✕, ends it.
-    var ticked by remember { mutableStateOf<Set<Long>?>(null) }
+    val ownTicks = remember { mutableStateOf<Set<Long>?>(null) }
+    var ticked by ticks?.songs ?: ownTicks
     var tickMenu by remember { mutableStateOf(false) }
-    DisposableEffect(ticked != null) { SoundtrackPages.selecting = ticked != null; onDispose { SoundtrackPages.selecting = false } }
-    BackHandler(enabled = ticked != null) { ticked = null }
+    if (ticks == null) DisposableEffect(ticked != null) { SoundtrackPages.selecting = ticked != null; onDispose { SoundtrackPages.selecting = false } }
+    BackHandler(enabled = ticks == null && ticked != null) { ticked = null }
     fun tick(s: Song) { ticked = (ticked ?: emptySet()).let { if (s.id in it) it - s.id else it + s.id } }
     fun withTicked(then: (List<Song>) -> Unit) {
         val chosen = songs.filter { it.id in (ticked ?: emptySet()) }
@@ -394,10 +418,6 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
     fun saveTicked() = withTicked { saveSongs(c, it) }
     // To another tab: Music, Jingles or Sounds.
     var moving by remember { mutableStateOf<List<Song>?>(null) }
-    fun move(l: List<Song>, kind: Int) {
-        act { db.setKinds(l, kind) }
-        toast(c, when (kind) { MUSIC -> tr("Moved to Music"); JINGLE -> tr("Moved to Jingles"); else -> tr("Moved to Sounds") })
-    }
     fun moveTicked() = withTicked { moving = it }
     fun hideTicked() = withTicked { l ->
         val hide = l.any { !it.hidden }
@@ -408,7 +428,7 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
     val moveLabel = tr("Move to…")
     val hideLabel = if (tickedSongs.isNotEmpty() && tickedSongs.all { it.hidden }) tr("Show again") else tr("Hide")
     // Select: the highlighted song's menu (while ticking: what to do with the ticked ones).
-    val onSelect by rememberUpdatedState { if (ticked != null) tickMenu = true else songs.firstOrNull { it.id == focused }?.let { menuFor = it }; Unit }
+    val onSelect by rememberUpdatedState { if (ticks?.onSelect?.invoke() == true) Unit else if (ticked != null) tickMenu = true else songs.firstOrNull { it.id == focused }?.let { menuFor = it }; Unit }
     DisposableEffect(Unit) {
         val h: () -> Unit = { onSelect() }
         PadSelect.handler = h
@@ -435,7 +455,7 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
         }
     }
     Column(modifier) {
-    ticked?.let { t -> TickBar(t.size, (if (t.size >= songs.size) tr("Unselect all") else tr("Select all")) to { ticked = if (t.size >= songs.size) emptySet() else songs.map { it.id }.toSet() },
+    if (ticks == null) ticked?.let { t -> TickBar(t.size, (if (t.size >= songs.size) tr("Unselect all") else tr("Select all")) to { ticked = if (t.size >= songs.size) emptySet() else songs.map { it.id }.toSet() },
         listOf(tr("Export") to { saveTicked() }, moveLabel to { moveTicked() }, hideLabel to { hideTicked() },
         tr("Playlist") to { if (t.isNotEmpty()) listFor = songs.filter { it.id in t }.map { it.id } }), onDone = { ticked = null }) }
     Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -503,12 +523,7 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
             if (showGame) add(tr("Open its soundtrack") to { shell.open(Screen.Soundtrack(albumId = s.album)) })
         }) { menuFor = null }
     }
-    moving?.let { l ->
-        // (Where all of them are already is left out.)
-        ChoiceDialog(if (l.size == 1) l.first().title else trPlural(l.size, "{1} song selected", "{1} songs selected", l.size),
-            listOf(MUSIC to tr("Move to Music"), JINGLE to tr("Move to Jingles"), SOUND to tr("Move to Sounds")).filter { (k, _) -> l.any { it.kind != k } }
-                .map { (k, label) -> label to { move(l, k) } }) { moving = null }
-    }
+    moving?.let { l -> MoveDialog(c, scope, l) { moving = null } }
     listFor?.let { ids ->
         val lists = remember { db.lists() }
         ChoiceDialog(tr("Add to a playlist"), listOf<Pair<String, () -> Unit>>(tr("＋ New playlist") to { naming = ids }) + lists.map { l ->
@@ -566,14 +581,48 @@ private fun SongRow(s: Song, place: Int, sub: String?, playing: Boolean, start: 
     }
 }
 
-/** Above a list while its songs or games are being ticked: how many, and what to do with them. */
+/** Where to move songs: to Music, Jingles or Sounds. */
 @Composable
-private fun TickBar(count: Int, all: Pair<String, () -> Unit>, actions: List<Pair<String, () -> Unit>>, onDone: () -> Unit) {
+internal fun MoveDialog(c: Context, scope: CoroutineScope, l: List<Song>, onClose: () -> Unit) {
+    fun move(kind: Int) {
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching { Soundtracks.db(c).setKinds(l, kind) } }
+                .onSuccess { toast(c, when (kind) { MUSIC -> tr("Moved to Music"); JINGLE -> tr("Moved to Jingles"); else -> tr("Moved to Sounds") }) }
+                .onFailure { android.util.Log.w("Soundtracks", "not written: $it"); toast(c, tr("That could not be saved. Is the storage full?")) }
+            Soundtracks.changed(); SoundtrackPlayer.reread()
+        }
+    }
+    // (Where all of them are already is left out.)
+    ChoiceDialog(if (l.size == 1) l.first().title else trPlural(l.size, "{1} song selected", "{1} songs selected", l.size),
+        listOf(MUSIC to tr("Move to Music"), JINGLE to tr("Move to Jingles"), SOUND to tr("Move to Sounds")).filter { (k, _) -> l.any { it.kind != k } }
+            .map { (k, label) -> label to { move(k) } }, onClose)
+}
+
+/** Exports the music of whole games: those that have some, and whose file is there (or whose music is kept). */
+internal fun exportGames(c: Context, l: List<Soundtrack>) {
+    val able = canExport(l)
+    if (able.isEmpty()) toast(c, tr("No music to export")) else Export.albums(able)
+}
+internal fun canExport(l: List<Soundtrack>) = l.filter { it.tunes > 0 && (!it.own || SoundKeep.alone(it) || File(it.path).exists()) }
+
+/** Looks for the games' own music again; not tied to a page. (A ready-made soundtrack stays as it is.) */
+internal fun rescanGames(shell: Shell, l: List<Soundtrack>) {
+    val c = shell.activity
+    kotlin.concurrent.thread(name = "scan-start") {
+        val games = l.flatMap { Soundtracks.db(c).group(it.id) }.mapNotNull { a -> a.game.takeIf { it.isNotEmpty() }?.let { shell.db.gameByPath(it) } }.filter { it.system in Soundtracks.OWN }
+        val n = if (games.isEmpty() || Soundtracks.running) 0 else Soundtracks.lookThrough(c, games, again = true, fresh = true)
+        if (n == 0) c.runOnUiThread { toast(c, if (Soundtracks.running) tr("Wait until the other work is done.") else tr("Nothing to scan")) }
+    }
+}
+
+/** Above a list while its songs or games are being ticked: how many, and what to do with them. [back]: B does something else first. */
+@Composable
+internal fun TickBar(count: Int, all: Pair<String, () -> Unit>, actions: List<Pair<String, () -> Unit>>, back: Boolean = false, onDone: () -> Unit) {
     val pad = LocalPadMode.current
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)).padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(tr("{1} selected", count), fontWeight = FontWeight.SemiBold, maxLines = 1)
-            if (pad) Text(tr("X: export  ·  Select: more  ·  B: done"), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+            if (pad) Text(if (back) tr("X: export  ·  Select: more  ·  B: back") else tr("X: export  ·  Select: more  ·  B: done"), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             else {
                 Spacer(Modifier.weight(1f))
@@ -660,12 +709,12 @@ fun SoundtracksScreen(shell: Shell) {
     LaunchedEffect(v) { SoundGroups.refresh(c) }
     // One tile a game: its own music, else a ready-made soundtrack.
     val withHidden = SoundtrackPages.showHidden
-    val albums by produceState<List<Soundtrack>?>(null, v, withHidden) { value = withContext(Dispatchers.IO) { soundtrackGames(db, hidden = withHidden) } }
+    val albums by produceState(SoundLists.last(null, withHidden), v, withHidden) { value = withContext(Dispatchers.IO) { SoundLists.games(c, null, withHidden) } }
     val showHidden = SoundtrackPages.showHidden
     // (Read once the Tracks are in view, also while they are being swiped in.)
     var inTracks by remember { mutableStateOf(tab == 2) }
-    val tracks by produceState<List<Song>?>(null, v, trackSort, inTracks, showHidden) {
-        if (inTracks) value = withContext(Dispatchers.IO) { db.tracks(trackSort, showHidden) }
+    val tracks by produceState(if (inTracks) SoundLists.tracks(trackSort, showHidden) else null, v, trackSort, inTracks, showHidden) {
+        if (inTracks) value = withContext(Dispatchers.IO) { SoundLists.tracks(c, trackSort, showHidden) }
     }
     val favourites by produceState(0, v) { value = withContext(Dispatchers.IO) { db.favorites().count { !it.hidden } } }
     val lists by produceState(emptyList<SongList>(), v) { value = withContext(Dispatchers.IO) { db.lists() } }
@@ -679,7 +728,7 @@ fun SoundtracksScreen(shell: Shell) {
     }
     fun lookThrough() {
         scope.launch {
-            val n = withContext(Dispatchers.IO) { Soundtracks.lookThrough(c, shell.db.everything()) }
+            val n = withContext(Dispatchers.IO) { Soundtracks.lookThrough(c, shell.library.now(c)) }
             if (n == 0 && !Soundtracks.running) toast(c, tr("Every game has been looked through already"))
         }
     }
@@ -690,8 +739,8 @@ fun SoundtracksScreen(shell: Shell) {
     // (How many games each console has in the library: a console with games and no music yet is listed last.)
     // (Null until they are counted: the list is shown whole or not at all. Shown without its last part, the place it had
     // been scrolled to was not there yet, and Back ended at the top of "Consoles without music".)
-    val counted by produceState<Map<String, Int>?>(null, v, libraryVersion) {
-        value = withContext(Dispatchers.IO) { runCatching { shell.db.everything().filter { !it.missing }.groupingBy { it.system }.eachCount() }.getOrDefault(emptyMap()) }
+    val counted by produceState(SoundLists.owned, v, libraryVersion) {
+        value = withContext(Dispatchers.IO) { runCatching { shell.db.everything().filter { !it.missing }.groupingBy { it.system }.eachCount() }.getOrDefault(emptyMap()) }.also { SoundLists.owned = it }
     }
     val owned = counted.orEmpty()
     val consoles = remember(albums, consoleSort, owned) {
@@ -818,10 +867,7 @@ fun SoundtracksScreen(shell: Shell) {
     }, onCancel = { naming = false })
 }
 
-/** The games that have a soundtrack, by name, each once: a game's own music (with what its other copies add), else a ready-made soundtrack of it. */
 fun jinglesText(n: Int) = trPlural(n, "{1} jingle", "{1} jingles", n)
-
-fun soundtrackGames(db: SoundtrackDb, system: String? = null, hidden: Boolean = false): List<Soundtrack> = db.games(system, hidden)
 
 /** What a sorting is called ([newest]: the words for [SORT_NEW], which differ from list to list). */
 fun sortName(sort: Int, newest: String) = when (sort) { SORT_NAME -> tr("Song name"); SORT_GAME -> tr("Game name"); SORT_PLAYED -> tr("Most played"); else -> newest }
@@ -943,10 +989,10 @@ fun SoundtrackConsoleScreen(shell: Shell, system: String) {
     val name = consoleName(shell, system)
     LaunchedEffect(v) { SoundGroups.refresh(c) }
     val withHidden = SoundtrackPages.showHidden
-    val albums by produceState<List<Soundtrack>?>(null, v, system, withHidden) { value = withContext(Dispatchers.IO) { soundtrackGames(db, system, withHidden) } }
+    val albums by produceState(SoundLists.last(system, withHidden), v, system, withHidden) { value = withContext(Dispatchers.IO) { SoundLists.games(c, system, withHidden) } }
     // The console's games that have no music, for whatever reason: listed below the others, to be searched for by hand.
-    val listed by produceState<List<Pair<Game, String>>?>(null, v, system, shell.resumeTick) {
-        value = withContext(Dispatchers.IO) { runCatching { Soundtracks.without(c, shell.db.everything(), system) }.getOrDefault(emptyList()) }
+    val listed by produceState(SoundLists.bare(system), v, system, shell.resumeTick) {
+        value = withContext(Dispatchers.IO) { runCatching { Soundtracks.without(c, shell.db.everything(), system) }.getOrDefault(emptyList()) }.also { SoundLists.bare(system, it) }
     }
     val without = listed.orEmpty()
     fun shuffle() = scope.launch {
@@ -955,7 +1001,7 @@ fun SoundtrackConsoleScreen(shell: Shell, system: String) {
     }
     // This console's games only: those not looked through yet, or ([again]) all of them once more.
     fun lookHere(again: Boolean) = scope.launch {
-        val n = withContext(Dispatchers.IO) { Soundtracks.lookThrough(c, shell.db.everything().filter { it.system == system }, again) }
+        val n = withContext(Dispatchers.IO) { Soundtracks.lookThrough(c, shell.library.now(c).filter { it.system == system }, again) }
         if (n == 0 && !Soundtracks.running) toast(c, tr("Every {1} game has been looked through already", name))
     }
     val padMode = LocalPadMode.current
@@ -1017,18 +1063,6 @@ private fun GamesTab(shell: Shell, albums: List<Soundtrack>?, none: Boolean, rea
     DisposableEffect(ticked != null) { SoundtrackPages.selecting = ticked != null; onDispose { SoundtrackPages.selecting = false } }
     BackHandler(enabled = ticked != null) { ticked = null }
     fun tick(a: Soundtrack) { ticked = (ticked ?: emptySet()).let { if (a.id in it) it - a.id else it + a.id } }
-    fun exportGames(l: List<Soundtrack>) {
-        val able = l.filter { it.tunes > 0 && (!it.own || SoundKeep.alone(it) || File(it.path).exists()) }
-        if (able.isEmpty()) toast(c, tr("No music to export")) else Export.albums(able)
-    }
-    // Not tied to this page. Only a game's own music is looked for again: a ready-made soundtrack stays as it is.
-    fun rescanGames(l: List<Soundtrack>) {
-        kotlin.concurrent.thread(name = "scan-start") {
-            val games = l.flatMap { Soundtracks.db(c).group(it.id) }.mapNotNull { a -> a.game.takeIf { it.isNotEmpty() }?.let { shell.db.gameByPath(it) } }.filter { it.system in Soundtracks.OWN }
-            val n = if (games.isEmpty() || Soundtracks.running) 0 else Soundtracks.lookThrough(c, games, again = true, fresh = true)
-            if (n == 0) c.runOnUiThread { toast(c, if (Soundtracks.running) tr("Wait until the other work is done.") else tr("Nothing to scan")) }
-        }
-    }
     fun hideGames(l: List<Soundtrack>) {
         val hide = l.any { !it.hidden }
         scope.launch { withContext(Dispatchers.IO) { val db = Soundtracks.db(c); db.setAlbumsHidden(l.flatMap { a -> db.group(a.id) }.map { it.id }, hide) }; Soundtracks.changed() }
@@ -1061,7 +1095,7 @@ private fun GamesTab(shell: Shell, albums: List<Soundtrack>?, none: Boolean, rea
     naming?.let { l ->
         NameDialog(tr("New playlist"), if (l.size == 1) l.first().title else newListName(), onDone = { n -> naming = null; if (n.isNotBlank()) addTo(l) { it.createList(n) to n.trim() } }, onCancel = { naming = null })
     }
-    val actions = listOf(tr("Export") to { withChosen { exportGames(it) } }, tr("Rescan") to { withChosen { rescanGames(it) } }, hideLabel to { withChosen { hideGames(it) } },
+    val actions = listOf(tr("Export") to { withChosen { exportGames(c, it) } }, tr("Rescan") to { withChosen { rescanGames(shell, it) } }, hideLabel to { withChosen { hideGames(it) } },
         tr("Playlist") to { withChosen { l -> listFor = l.filter { it.tunes > 0 }.ifEmpty { toast(c, tr("No music in these")); null } } })
     val all = (if (chosen.isNotEmpty() && chosen.size == albums?.size) tr("Unselect all") else tr("Select all")) to { ticked = if (chosen.size == albums?.size) emptySet() else albums.orEmpty().map { it.id }.toSet() }
     // Select on a game: its menu (by touch: ⋯ on the bar while it is the only one ticked).
@@ -1084,8 +1118,8 @@ private fun GamesTab(shell: Shell, albums: List<Soundtrack>?, none: Boolean, rea
             tr("Open") to { shell.open(Screen.Soundtrack(albumId = a.id)) },
         ).let { if (a.tunes > 0) it else it.takeLast(1) } + listOf(
             tr("Add to a playlist") to { listFor = listOf(a) },
-            tr("Export") to { exportGames(listOf(a)) },
-            tr("Rescan") to { rescanGames(listOf(a)) },
+            tr("Export") to { exportGames(c, listOf(a)) },
+            tr("Rescan") to { rescanGames(shell, listOf(a)) },
             (if (a.hidden) tr("Show again") else tr("Hide")) to { hideGames(listOf(a)) },
             tr("Select") to { ticked = setOf(a.id) },
         )) { menu = null }
@@ -1113,7 +1147,7 @@ private fun GamesTab(shell: Shell, albums: List<Soundtrack>?, none: Boolean, rea
             LazyVerticalGrid(gameCells(), Modifier.fillMaxSize().onPreviewKeyEvent { e ->
                 // X exports the ticked games (unticked, X shuffles: the page's own).
                 if (ticked == null || e.nativeKeyEvent.keyCode != AKey.KEYCODE_BUTTON_X) return@onPreviewKeyEvent false
-                if (e.type == KeyEventType.KeyUp) withChosen { exportGames(it) }
+                if (e.type == KeyEventType.KeyUp) withChosen { exportGames(c, it) }
                 true
             }, state = grid,
             contentPadding = PaddingValues(start = 12.dp, end = 16.dp, top = 10.dp, bottom = 16.dp),
@@ -1318,6 +1352,7 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
                 BarIcon(Icons.Outlined.Search, tr("Search")) { shell.open(Screen.SoundtrackSearch) }
             }
             SoundtrackJobs()
+            val lacks = remember(album?.system, shell.resumeTick) { album?.takeIf { it.own }?.let { Soundtracks.lacks(c, it.system) } }
             val header: @Composable () -> Unit = {
                 Column(Modifier.padding(bottom = 6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1348,6 +1383,8 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
                     } else if (album != null && album.state >= 2 && songs?.isEmpty() == true) {
                         Text(Soundtracks.whyText(album),
                             Modifier.padding(top = 10.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else if (lacks != null && songs?.isNotEmpty() == true) {
+                        Text(lacks, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                     } else if (album != null && album.own && (kept > 0 || !there))
                         Text(if (kept > 0) (if (!there) tr("The game isn't here any more. Its music was kept ({1}).", bytesText(kept))
                                 else if (partly) trPlural(keptSongs.size, "{1} song kept ({2}): plays without the " +
@@ -1403,26 +1440,26 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
         }, onNo = { unnaming = false })
     if (removing && album != null) ConfirmDialog(tr("Remove this soundtrack?"),
         tr("“{1}” goes from Soundtracks, with its favourites and its places in playlists.", if (album.own) album.title else album.credit.ifEmpty { File(album.path).name }) + " " +
-            (if (album.own) (if (kept > 0) tr("Its kept music is deleted.") else "") else if (File(album.path).startsWith(Soundtracks.folder(c))) tr("Its files in the Soundtracks folder are deleted.") else tr("Its music files stay where they are.")),
+            (if (album.own) (if (kept > 0) tr("Its kept music goes to the recycle bin.") else "") else if (File(album.path).startsWith(Soundtracks.folder(c))) tr("Its files go to the recycle bin.") else tr("Its music files stay where they are.")),
         tr("Remove"), tr("Cancel"), onYes = {
             removing = false
             scope.launch {
-                withContext(Dispatchers.IO) {
-                    if (album.own) SoundKeep.forget(c, album)
-                    db.remove(album.id)
-                    val f = File(album.path)
-                    if (!album.own && f.startsWith(Soundtracks.folder(c)) && f != Soundtracks.folder(c)) f.deleteRecursively()
-                }
+                val stuck = withContext(Dispatchers.IO) { recycleMusic(c, listOfNotNull(SoundData.of(c, album))).also { if (it.isEmpty()) db.remove(album.id) } }
+                if (stuck.isNotEmpty()) { toast(c, tr("Its files could not be moved to the recycle bin")); return@launch }
                 picked = null; Soundtracks.changed()
                 // (With its only soundtrack gone, a game that isn't in the library has no page any more.)
                 if (game == null) shell.back()
             }
         }, onNo = { removing = false })
     if (dropping && album != null) ConfirmDialog(tr("Remove the kept music?"),
-        tr("Frees {1}. The songs still play from the game.", bytesText(kept)),
+        tr("{1} go to the recycle bin. The songs still play from the game.", bytesText(kept)),
         tr("Remove"), tr("Cancel"), onYes = {
             dropping = false
-            scope.launch { withContext(Dispatchers.IO) { SoundKeep.forget(c, album) }; Soundtracks.changed() }
+            scope.launch {
+                val stuck = withContext(Dispatchers.IO) { recycleMusic(c, listOfNotNull(SoundData.of(c, album))) }
+                if (stuck.isNotEmpty()) toast(c, tr("Its files could not be moved to the recycle bin"))
+                SoundtrackArt.forget(); Soundtracks.changed()
+            }
         }, onNo = { dropping = false })
 }
 

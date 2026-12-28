@@ -27,7 +27,7 @@ fun trPlural(n: Number, one: String, other: String, vararg args: Any?): String =
 
 /** Where the app keeps what is the user's: the Soundtracks folder and the music kept without its games. */
 class Prefs(context: Context) {
-    val dataDir = File(Environment.getExternalStorageDirectory(), "Retro Tracks")
+    val dataDir = DataFolder.get(context)
 
     companion object {
         /** A folder picked in Android's own picker, as a plain path; null when it is no folder of this device. */
@@ -48,20 +48,23 @@ class Prefs(context: Context) {
 
 /**
  * Keys and system files some consoles' games need. The app comes with none: they are the user's own, imported on the
- * Keys page and kept in the app's private folder. They never leave the phone.
+ * Keys page or put into "keys" in the app's folder under these names. The app never sends them anywhere.
  */
 object Keys {
-    fun dir(context: Context) = File(context.filesDir, "keys").apply { mkdirs() }
+    fun dir(context: Context) = File(DataFolder.get(context), "keys")
+    /** Where they were up to 0.7 ([HomeFiles] takes them from there). */
+    fun before(context: Context) = File(context.filesDir, "keys")
+    private fun file(context: Context, name: String) = File(dir(context), name).let { f -> if (f.isFile) f else File(before(context), name).takeIf { it.isFile } ?: f }
     /** prod.keys, for Nintendo Switch games. */
-    fun switch(context: Context) = File(dir(context), "prod.keys")
+    fun switch(context: Context) = file(context, "prod.keys")
     /** disksys.rom, for Famicom Disk System games. */
-    fun famicomDisk(context: Context) = File(dir(context), "disksys.rom")
+    fun famicomDisk(context: Context) = file(context, "disksys.rom")
     /** colecovision.rom, for ColecoVision games. */
-    fun coleco(context: Context) = File(dir(context), "colecovision.rom")
+    fun coleco(context: Context) = file(context, "colecovision.rom")
     /** harmonix.keys, for Rock Band and other Harmonix games. */
-    fun harmonix(context: Context) = File(dir(context), "harmonix.keys")
+    fun harmonix(context: Context) = file(context, "harmonix.keys")
     /** Any file holding the Wii's common key (the reader looks for it by its checksum). */
-    fun wii(context: Context) = File(dir(context), "wii.bin")
+    fun wii(context: Context) = file(context, "wii.bin")
 
     private val DOLPHINS = listOf("org.dolphinemu.dolphinemu", "org.dolphinemu.dolphinemu.debug")
     /** Dolphin is installed on this device: a Wii emulator brings the Wii's common key with it. */
@@ -93,6 +96,7 @@ object Keys {
     fun take(context: Context, from: Uri, to: File, most: Int = 4 shl 20, good: (ByteArray) -> Boolean): Boolean = runCatching {
         val bytes = context.contentResolver.openInputStream(from)?.use { it.readNBytesUpTo(most + 1) } ?: return false
         if (bytes.isEmpty() || bytes.size > most || !good(bytes)) return false
+        if (to.isFile) SongFiles.aside(to)  // (put there a moment ago)
         to.writeBytesSafe(bytes)
         true
     }.getOrDefault(false)

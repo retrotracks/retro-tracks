@@ -254,15 +254,16 @@ std::string patternOf(const std::string& path) {
   return path.substr(0, from) + (dot == std::string::npos || dot < from ? path.substr(from) : "*" + lowerCase(path.substr(dot)));
 }
 
-std::string titled(std::string name) {
+} // namespace
+
+std::string titled(std::string name, bool side) {
   name = name.substr(name.find_last_of('/') + 1);
   const size_t dot = name.rfind('.');
   if (dot != std::string::npos && dot > 0) name.resize(dot);
+  if (side && name.size() > 1) name.pop_back();
   std::replace(name.begin(), name.end(), '_', ' ');
   return name;
 }
-
-} // namespace
 
 static std::atomic<bool> gDeeply{false};
 void searchDeeply(bool on) { gDeeply = on; }
@@ -519,7 +520,12 @@ bool followSolution(Container& container, const Solution& solution, std::vector<
         if (std::sscanf(place.c_str(), "%llx+%llx#%d", &at, &size, &number) < 2 || !size || at > uint64_t(entry->size) || size > uint64_t(entry->size) - at) return false;
         RawSound sound = shape;
         sound.offset = int64_t(at), sound.size = int64_t(size), sound.guessed = true;
-        tracks.push_back(rawTrack(file, sound, (file == kWholeDisc ? std::string("Disc") : titled(file)) + (number ? " " + std::to_string(number) : "")));
+        // (A film without a picture says itself how long it is: its samples may have 8 bits.)
+        if (sound.codec == 'f') {
+          const auto film = container.open(*entry);
+          if (!film || !filmSound(*film, sound)) return false;
+        }
+        tracks.push_back(rawTrack(file, sound, (file == kWholeDisc ? std::string("Disc") : titled(file, sound.codec == 'y' || sound.codec == 't')) + (number ? " " + std::to_string(number) : "")));
       }
     }
   }
@@ -609,7 +615,7 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
       if (sound.period) key += "k" + std::to_string(sound.period) + "+" + std::to_string(sound.skip);
       key += ":";
       const size_t space = t.title.rfind(' ');
-      const int number = space == std::string::npos || titled(file) == t.title ? 0 : std::atoi(t.title.c_str() + space + 1);
+      const int number = space == std::string::npos || titled(file) == t.title || titled(file, true) == t.title ? 0 : std::atoi(t.title.c_str() + space + 1);
       std::snprintf(text, sizeof text, number ? "%llx+%llx#%d" : "%llx+%llx", static_cast<unsigned long long>(sound.offset), static_cast<unsigned long long>(sound.size), number);
       way(key);
       std::string& list = places[key];

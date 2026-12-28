@@ -1503,7 +1503,8 @@ bool eadTable(const uint8_t* d, size_t size, size_t o, int revision, int& count)
   if (be32(d + o + 4) != ((4 + uint32_t(count) * 8 + 15) & ~15u)) return false;
   for (int i = 0; i < count; ++i) {
     const uint32_t at = be32(d + o + 4 + i * 8), length = be32(d + o + 8 + i * 8);
-    if (length > (4u << 20) || at > (16u << 20) || o + at + length > size) return false;
+    // (The samples of a hack with music of its own may be many: only the cartridge's end limits them.)
+    if ((revision != 2 && (length > (4u << 20) || at > (16u << 20))) || at > size || length > size || o + at + length > size) return false;
   }
   return true;
 }
@@ -2435,8 +2436,67 @@ void ead(N64Rom& rom) {
 // that say where each one is sit in the game's code, which is packed (Yaz0). So: the cartridge's own list of files,
 // then each large packed file unpacked until the tables are found in one.
 
+// LZO1X, which newer hacks pack their files with: "LZO0", the unpacked size, then the stream. An instruction copies
+// from what is already out and may bring up to three plain bytes along; how the lowest instructions (0-15) read depends
+// on how many the one before brought (`plain`; 4 after a run of plain bytes).
+std::vector<uint8_t> lzo(const uint8_t* d, size_t available) {
+  std::vector<uint8_t> out;
+  if (available < 12) return out;
+  const size_t size = be32(d + 4);
+  if (size > (32u << 20)) return out;
+  out.reserve(size);
+  size_t p = 8;
+  bool good = true;
+  auto byte = [&]() -> size_t { return p < available ? d[p++] : (good = false, 0); };
+  auto literals = [&](size_t n) {
+    if (n > available - p || n > size - out.size()) { good = false; return; }
+    out.insert(out.end(), d + p, d + p + n), p += n;
+  };
+  auto copy = [&](size_t distance, size_t n) {
+    if (distance > out.size() || n > size - out.size()) { good = false; return; }
+    for (size_t k = 0; k < n; ++k) out.push_back(out[out.size() - distance]);
+  };
+  // A length that doesn't fit its bits goes on in the next bytes: each 0 is 255 more.
+  auto longer = [&](size_t base) {
+    size_t b;
+    while ((b = byte()) == 0 && good) base += 255;
+    return base + b;
+  };
+  size_t plain = 0;
+  if (d[p] > 17) {
+    const size_t n = byte() - 17;
+    literals(n), plain = n < 4 ? n : 4;
+  }
+  while (good) {
+    const size_t t = byte();
+    size_t next;
+    if (t >= 64) {
+      const size_t high = byte();
+      copy((high << 3) + ((t >> 2) & 7) + 1, t >= 128 ? 5 + ((t >> 5) & 3) : 3 + ((t >> 5) & 1)), next = t & 3;
+    } else if (t >= 16) {
+      const bool nearby = t >= 32;  // ("far" is a word of Android's zlib)
+      const size_t bits = nearby ? t & 31 : t & 7, n = bits ? bits + 2 : longer(nearby ? 33 : 9);
+      const size_t low = byte(), high = byte(), back = (high << 6) | (low >> 2);
+      const size_t distance = nearby ? back + 1 : 16384 + ((t & 8) << 11) + back;
+      if (!nearby && distance == 16384) break;  // the end
+      copy(distance, n), next = low & 3;
+    } else if (plain == 0) {
+      literals(t ? t + 3 : longer(18)), plain = 4;
+      continue;
+    } else {
+      const size_t high = byte();
+      copy((high << 2) + (t >> 2) + (plain == 4 ? 2049 : 1), plain == 4 ? 3 : 2), next = t & 3;
+    }
+    if (good && next) literals(next);
+    plain = next;
+  }
+  if (!good || out.size() != size) out.clear();
+  return out;
+}
+
 std::vector<uint8_t> yaz0(const uint8_t* d, size_t available) {
   std::vector<uint8_t> out;
+  if (available >= 12 && std::memcmp(d, "LZO0", 4) == 0) return lzo(d, available);
   if (available < 16 || std::memcmp(d, "Yaz0", 4) != 0) return out;
   const size_t size = be32(d + 4);
   if (size > (32u << 20)) return out;
@@ -2564,8 +2624,20 @@ bool ootFind(const uint8_t* c, size_t size, OotTable& songs, OotTable& fonts, Oo
           sane = be32(e) < (16u << 20);
         }
         if (!sane || bankHighest < 0) continue;
-        for (const OotTable& b : found)
-          if (b.at != candidate.at && b.at != f2.at && b.count > bankHighest && (!sets || b.count < samples.count)) songs = candidate, fonts = f2, samples = b, sets = o;
+        // The samples' files start and end at a multiple of 16; other lists of numbers that pass for a table don't. (Only
+        // when there is none like that, any table.)
+        auto whole = [&](const OotTable& t) {
+          for (int i = 0; i < t.count; ++i) {
+            const uint8_t* e = c + t.at + 16 + size_t(i) * 16;
+            if (be32(e + 4) && ((be32(e) | be32(e + 4)) & 15)) return false;
+          }
+          return true;
+        };
+        for (const bool strict : {true, false}) {
+          for (const OotTable& b : found)
+            if (b.at != candidate.at && b.at != f2.at && b.count > bankHighest && (!sets || b.count < samples.count) && (!strict || whole(b))) songs = candidate, fonts = f2, samples = b, sets = o;
+          if (sets) break;
+        }
         if (sets) break;
       }
     }
@@ -2721,7 +2793,16 @@ void oot(N64Rom& rom) {
         }
         return SIZE_MAX;
       };
-      const size_t fontFile = fileFor(fonts), songFile = fileFor(songs), sampleFile = fileFor(samples);
+      size_t fontFile = fileFor(fonts), songFile = fileFor(songs), sampleFile = fileFor(samples);
+      // A hack that puts its own songs or samples behind the game reaches out of the file. The three lie one after the other.
+      if ((fontFile == SIZE_MAX) + (songFile == SIZE_MAX) + (sampleFile == SIZE_MAX) < 3) {
+        const size_t first = fontFile != SIZE_MAX ? fontFile : songFile != SIZE_MAX ? songFile - 1 : sampleFile - 2;
+        if (first >= 1 && first + 2 < files.size() && !files[first].packedEnd && !files[first + 1].packedEnd && !files[first + 2].packedEnd) {
+          if (fontFile == SIZE_MAX && files[first].at + size_t(fonts.reach) <= size) fontFile = first;
+          if (songFile == SIZE_MAX && files[first + 1].at + size_t(songs.reach) <= size) songFile = first + 1;
+          if (sampleFile == SIZE_MAX && files[first + 2].at + size_t(samples.reach) <= size) sampleFile = first + 2;
+        }
+      }
       if (std::getenv("EADDEBUG")) std::fprintf(stderr, "oot font file %zu song file %zu sample file %zu\n", fontFile, songFile, sampleFile);
       if (fontFile == SIZE_MAX || songFile == SIZE_MAX || sampleFile == SIZE_MAX) return;
       ootPlay(rom, code.data(), songs, fonts, samples, sets, files[fontFile].at, files[songFile].at, files[sampleFile].at, "oot");

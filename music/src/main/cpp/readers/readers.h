@@ -186,8 +186,12 @@ std::shared_ptr<Source> openBlocked(const std::shared_ptr<Source>& file, int64_t
 
 struct RawSound {
   int64_t offset = 0, size = 0;  // in the file, everything skipped included
-  char codec = 'p';              // p = PlayStation ADPCM, s = 16-bit samples, b = the same, high byte first, d = Nintendo DSP ADPCM,
-                                 // w = a backing and a voice woven in 16-bit samples, played mixed (see raw.cpp)
+  char codec = 'p';              // p = PlayStation ADPCM, s = 16-bit samples, b = the same, high byte first, e = 8-bit samples, d = Nintendo DSP ADPCM,
+                                 // w = a backing and a voice woven in 16-bit samples, played mixed (see raw.cpp),
+                                 // a = Dreamcast ADPCM (block 0 with two channels: a nibble each); y and t = as a and s, the
+                                 // right side in a file of its own beside this one (rightSide); f = the sound of Sega's
+                                 // FILM, a file of its own (filmSound); g = b, going on in the files beside this one
+                                 // that end in the next numbers (openParts)
   int rate = 44100, channels = 1;
   int block = 0;                 // bytes of one channel before the next one's turn
   int64_t period = 0, skip = 0;  // of every `period` bytes the first `skip` are something else
@@ -204,13 +208,25 @@ bool rawFrom(const std::string& name, RawSound& sound);  // the part after "/@"
 // GameCube games' own kinds of sound file that vgmstream does not know (Konami's strbgm.bin): their songs added. False:
 // not one of them.
 bool gameCubeStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+// A Dreamcast game's stream without a header, as the sound chip takes it (dreamcast.cpp). False: not one.
+bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+// The same for the Saturn; and the ending a file there should have, when its name does not say what it is ("aiff").
+bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+const char* saturnDisguise(Container& disc, const Entry& entry);
+// A song in several files, from the first of them on.
+std::shared_ptr<Source> openParts(Container& disc, const std::string& path, const RawSound& sound);
+// A film of Sega's with nothing but sound in it.
+bool filmSound(Source& file, RawSound& sound);
+std::string titled(std::string name, bool side = false);  // a file's name as a title (`side`: without the L of a left side)
+std::string rightSide(const std::string& path);  // "BGM01L.P16" -> "BGM01R.P16"; empty: not a left side
 // Pieces of one file played one after the other (a song kept as beginning, middle and end): PlayStation sound only, all
 // of them shaped like the first.
 std::string joinedName(const std::string& file, const std::vector<RawSound>& pieces);
 bool joinedFrom(const std::string& name, std::vector<RawSound>& pieces);
 std::shared_ptr<Source> openJoined(const std::shared_ptr<Source>& file, const std::vector<RawSound>& pieces);
 // The same sound with a header in front that vgmstream reads (GENH).
-std::shared_ptr<Source> openRaw(const std::shared_ptr<Source>& file, const RawSound& sound);
+// (`right`: the other side's file, for the codecs y and t.)
+std::shared_ptr<Source> openRaw(const std::shared_ptr<Source>& file, const RawSound& sound, const std::shared_ptr<Source>& right = nullptr);
 // A track of it, ready for the list.
 Track rawTrack(const std::string& file, const RawSound& sound, const std::string& title);
 Track joinedTrack(const std::string& file, const std::vector<RawSound>& pieces, const std::string& title);

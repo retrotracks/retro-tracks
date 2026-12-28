@@ -171,7 +171,7 @@ void packedSongs(Container& container, Source& disc, const Places& places, std::
   }
 }
 
-void akaoTracks(Container& container, Source& disc, const std::vector<Akao>& songs, const std::vector<Akao>& sets, std::vector<Track>& tracks) {
+void akaoTracks(Container& container, Source& disc, const std::vector<Akao>& songs, const std::vector<Akao>& sets, const std::vector<int64_t>& lists, std::vector<Track>& tracks) {
   const bool say = std::getenv("PSXSAY");
   std::set<uint64_t> seen;
   for (const Akao& song : songs) {
@@ -220,6 +220,19 @@ void akaoTracks(Container& container, Source& disc, const std::vector<Akao>& son
       place(*a);
       if (a->also >= 0) std::snprintf(two, sizeof two, "~%llx-%llx", static_cast<long long>(a->also), static_cast<long long>(a->more)), text += two;
     }
+    // The game's sound effects, when the song sets some of them off, and the sounds that lie nearest to them.
+    uint32_t orders = 0;
+    if (akaoStrikes(notes, orders) && !lists.empty()) {
+      const int64_t at = *std::min_element(lists.begin(), lists.end(), [&](int64_t a, int64_t b) { return std::llabs(a - song.at) < std::llabs(b - song.at); });
+      const Akao* bank = nullptr;
+      for (const Akao& a : sets) if (!a.old && a.first == 0 && (!bank || std::llabs(a.at - at) < std::llabs(bank->at - at))) bank = &a;
+      if (const int64_t size = akaoEffects(piece(disc, at, 0x810)); size && bank) {
+        Akao list;
+        list.at = at, list.size = std::min(size, disc.size() - at);
+        place(list), place(*bank);
+      }
+    }
+    if (say) std::fprintf(stderr, "wider orders of song %d: %08x\n", song.number, orders);
     const std::string path = std::string(kWholeDisc) + "/@score~notes~" + text + ".ps2score";
     const auto score = openScore(container, path);
     const size_t before = tracks.size();
@@ -455,6 +468,7 @@ void psxSongs(Container& container, std::vector<Track>& tracks) {
   std::vector<Song> songs;
   Waves waves;
   std::vector<Akao> akaoSongs, akaoSets;
+  std::vector<int64_t> akaoLists;  // (lists of sound effects)
   std::vector<Heart> heartSongs, heartBanks;
   std::vector<int64_t> hmpk;
   std::vector<int64_t> begins;  // where a sound may begin: sixteen empty bytes, then sound
@@ -553,6 +567,10 @@ void psxSongs(Container& container, std::vector<Track>& tracks) {
         const std::vector<uint8_t> head(part.begin() + std::ptrdiff_t(i), part.begin() + std::ptrdiff_t(i) + 96);
         const int kind = akaoKind(head);
         if (!kind) continue;
+        if (kind == 6) {
+          if (akaoLists.size() < 64) akaoLists.push_back(at + int64_t(i));
+          continue;
+        }
         Akao a;
         a.at = at + int64_t(i), a.size = akaoSize(head), a.number = akaoNumber(head);
         if (a.at + a.size > disc->size()) continue;
@@ -606,7 +624,7 @@ void psxSongs(Container& container, std::vector<Track>& tracks) {
   gearTracks(container, *disc, places, tracks);
   packedSongs(container, *disc, places, akaoSongs, akaoSets);
   if (say) std::fprintf(stderr, "akao: %zu songs, %zu collections\n", akaoSongs.size(), akaoSets.size());
-  if (!akaoSongs.empty() && !akaoSets.empty()) akaoTracks(container, *disc, akaoSongs, akaoSets, tracks);
+  if (!akaoSongs.empty() && !akaoSets.empty()) akaoTracks(container, *disc, akaoSongs, akaoSets, akaoLists, tracks);
   if (songs.empty() || banks.empty()) return;
 
   // Where each bank's sounds are: behind the head, in a file of the same name or length, or the nearest place they fit.

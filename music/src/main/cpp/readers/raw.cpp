@@ -34,7 +34,7 @@ public:
     put(0x0C, uint32_t(sound.rate));
     put(0x10, sound.loopStart >= 0 ? uint32_t(sound.loopStart) : 0xFFFFFFFFu);
     put(0x14, uint32_t(sound.loopStart >= 0 ? std::min(sound.loopEnd, samples) : samples));
-    put(0x18, sound.codec == 's' ? 4 : sound.codec == 'b' ? 3 : sound.codec == 'd' ? 12 : 0);
+    put(0x18, sound.codec == 's' ? 4 : sound.codec == 'e' ? 5 : sound.codec == 'b' ? 3 : sound.codec == 'd' ? 12 : sound.codec == 'a' ? 10 : 0);
     put(0x1C, uint32_t(kHead));
     put(0x20, uint32_t(kHead));
     if (sound.codec == 'd') {
@@ -259,11 +259,15 @@ int64_t RawSound::samples() const {
   int64_t data = size;
   if (period > skip && period > 0 && skip >= 0) data = size / period * (period - skip) + std::max<int64_t>(0, size % period - skip);
   if (channels < 1) return 0;
+  if (codec == 'y' || codec == 't') return codec == 'y' ? data * 2 : data / 2;  // (the size is one side's)
   // Whole rounds of the channels, and what each has of the last one.
   if (channels > 1 && block > 0) {
     const int64_t round = int64_t(block) * channels;
     data = data / round * block + std::max<int64_t>(0, std::min<int64_t>(block, data % round - int64_t(block) * (channels - 1)));
   }
+  if (codec == 'a') return channels > 1 && !block ? data : data * 2;
+  if (codec == 's' && channels > 1 && block <= 0) return data / 2 / channels;
+  if (codec == 'e') return channels > 1 && block <= 1 ? data / channels : data;
   return codec == 'p' ? data / 16 * 28 : codec == 'd' ? data / 8 * 14 : data / 2;
 }
 
@@ -288,7 +292,7 @@ Track rawTrack(const std::string& file, const RawSound& sound, const std::string
   track.loops = sound.loopStart >= 0 && sound.loopEnd > sound.loopStart;
   track.loopStart = std::max<int64_t>(0, sound.loopStart);
   track.loopEnd = sound.loopEnd;
-  track.codec = sound.codec == 'p' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' ? "Nintendo DSP 4-bit ADPCM" : "16-bit PCM";
+  track.codec = sound.codec == 'p' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' ? "Nintendo DSP 4-bit ADPCM" : sound.codec == 'a' || sound.codec == 'y' ? "Yamaha AICA 4-bit ADPCM" : sound.codec == 'e' ? "8-bit PCM" : "16-bit PCM";
   return track;
 }
 
@@ -314,7 +318,7 @@ bool rawFrom(const std::string& name, RawSound& s) {
 std::string joinedName(const std::string& file, const std::vector<RawSound>& pieces) {
   char text[160];
   const RawSound& p = pieces.front();
-  std::snprintf(text, sizeof text, "/@join~%dx%di%dk%lld+%lld", p.rate, p.channels, p.block, static_cast<long long>(p.period), static_cast<long long>(p.skip));
+  std::snprintf(text, sizeof text, "/@join~%dx%di%dk%lld+%lld", p.rate, p.channels, p.block, static_cast<long long>(p.period), static_cast<long long>(p.codec == 's' ? 2 : p.skip));
   std::string name = file + text;
   for (const RawSound& s : pieces) {
     std::snprintf(text, sizeof text, "~%lld-%lld-%lld", static_cast<long long>(s.offset), static_cast<long long>(s.size), static_cast<long long>(s.samples()));
@@ -330,6 +334,8 @@ bool joinedFrom(const std::string& name, std::vector<RawSound>& pieces) {
   if (std::sscanf(name.c_str(), "join~%dx%di%dk%lld+%lld%n", &shape.rate, &shape.channels, &shape.block, &period, &skip, &used) != 5) return false;
   if (shape.rate < 1000 || shape.rate > 192000 || shape.channels < 1 || shape.channels > 8 || shape.block < 0) return false;
   shape.period = period, shape.skip = skip;
+  // ("0+2": plain 16-bit samples, not PlayStation ADPCM.)
+  if (!period && skip == 2) shape.codec = 's', shape.skip = 0;
   for (const char* at = name.c_str() + used; *at == '~';) {
     long long offset = 0, size = 0, count = 0;
     if (std::sscanf(at, "~%lld-%lld-%lld%n", &offset, &size, &count, &used) != 3 || offset < 0 || size <= 0 || count <= 0) return false;
@@ -340,7 +346,48 @@ bool joinedFrom(const std::string& name, std::vector<RawSound>& pieces) {
   return !pieces.empty();
 }
 
-std::shared_ptr<Source> openJoined(const std::shared_ptr<Source>& file, const std::vector<RawSound>& pieces) { return std::make_shared<JoinedSource>(file, pieces); }
+namespace {
+
+// Pieces of plain samples, one after another.
+class LaidSource : public Source {
+public:
+  LaidSource(std::shared_ptr<Source> file, const std::vector<RawSound>& pieces) : file_(std::move(file)) {
+    for (const RawSound& p : pieces) {
+      const int64_t whole = p.samples() / 28 * 28 * 2 * p.channels;
+      if (whole > 0) pieces_.push_back({all_, p.offset}), all_ += whole;
+    }
+  }
+  int64_t size() const override { return all_; }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!liesIn(offset, length, all_)) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    while (length > 0) {
+      const auto it = std::prev(std::upper_bound(pieces_.begin(), pieces_.end(), offset, [](int64_t o, const auto& p) { return o < p.first; }));
+      const int64_t end = std::next(it) == pieces_.end() ? all_ : std::next(it)->first;
+      const size_t take = size_t(std::min<int64_t>(int64_t(length), end - offset));
+      if (!file_->read(it->second + offset - it->first, out, take)) return false;
+      out += take, offset += int64_t(take), length -= take;
+    }
+    return true;
+  }
+
+private:
+  std::shared_ptr<Source> file_;
+  std::vector<std::pair<int64_t, int64_t>> pieces_;  // where in the song, where in the file
+  int64_t all_ = 0;
+};
+
+} // namespace
+
+std::shared_ptr<Source> openJoined(const std::shared_ptr<Source>& file, const std::vector<RawSound>& pieces) {
+  if (!pieces.empty() && pieces.front().codec == 's') {
+    RawSound plain = pieces.front();
+    auto laid = std::make_shared<LaidSource>(file, pieces);
+    plain.offset = 0, plain.size = laid->size(), plain.count = 0;
+    return plain.size > 0 ? std::make_shared<RawSource>(std::move(laid), plain) : nullptr;
+  }
+  return std::make_shared<JoinedSource>(file, pieces);
+}
 
 Track joinedTrack(const std::string& file, const std::vector<RawSound>& pieces, const std::string& title) {
   Track track = rawTrack(file, pieces.front(), title);
@@ -350,8 +397,155 @@ Track joinedTrack(const std::string& file, const std::vector<RawSound>& pieces, 
   return track;
 }
 
-std::shared_ptr<Source> openRaw(const std::shared_ptr<Source>& file, const RawSound& sound) {
+namespace {
+
+// Two files, a side each, as one stream whose sides take turns.
+class SidesSource : public Source {
+public:
+  static constexpr int64_t kTurn = 0x400;
+  SidesSource(std::shared_ptr<Source> left, std::shared_ptr<Source> right, int64_t offset, int64_t size) : side_{std::move(left), std::move(right)}, offset_(offset), each_(size / kTurn * kTurn) {}
+  int64_t size() const override { return each_ * 2; }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!liesIn(offset, length, size())) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    while (length > 0) {
+      const int64_t turn = offset / kTurn, within = offset % kTurn;
+      const size_t take = size_t(std::min<int64_t>(int64_t(length), kTurn - within));
+      if (!side_[turn & 1]->read(offset_ + turn / 2 * kTurn + within, out, take)) return false;
+      out += take, offset += int64_t(take), length -= take;
+    }
+    return true;
+  }
+
+private:
+  std::shared_ptr<Source> side_[2];
+  int64_t offset_, each_;
+};
+
+// Dreamcast ADPCM with a sample of both channels in each byte, put into turns of a channel each: vgmstream's header for
+// headerless sound plays the first kind as silence.
+class NibbleSource : public Source {
+public:
+  static constexpr int64_t kTurn = 0x400;
+  NibbleSource(std::shared_ptr<Source> file, int64_t offset, int64_t size) : file_(std::move(file)), offset_(offset), size_(size / (2 * kTurn) * (2 * kTurn)) {}
+  int64_t size() const override { return size_; }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!liesIn(offset, length, size_)) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    uint8_t pairs[2 * kTurn];
+    while (length > 0) {
+      const int64_t turn = offset / kTurn, within = offset % kTurn;
+      const size_t take = size_t(std::min<int64_t>(int64_t(length), kTurn - within));
+      if (!file_->read(offset_ + turn / 2 * 2 * kTurn + within * 2, pairs, take * 2)) return false;
+      for (size_t i = 0; i < take; ++i) out[i] = turn & 1 ? uint8_t(pairs[2 * i] >> 4 | (pairs[2 * i + 1] & 0xF0)) : uint8_t((pairs[2 * i] & 0x0F) | pairs[2 * i + 1] << 4);
+      out += take, offset += int64_t(take), length -= take;
+    }
+    return true;
+  }
+
+private:
+  std::shared_ptr<Source> file_;
+  int64_t offset_, size_;
+};
+
+// A film of Sega's with nothing but sound in it (Myst's songs): pieces of 8- or 16-bit samples, each with all of the left
+// side before the right. Given out as plain 16-bit samples, the sides taking turns.
+class FilmSource : public Source {
+public:
+  FilmSource(std::shared_ptr<Source> file) : file_(std::move(file)) {
+    uint8_t h[0x40];
+    if (!file_->read(0, h, sizeof h)) return;
+    const int64_t start = be32(h + 4);
+    const uint32_t count = be32(h + 0x3C);
+    channels_ = h[0x25], wide_ = h[0x26] == 16 ? 2 : 1;
+    if (channels_ < 1 || channels_ > 2 || count > 200000 || 0x40 + int64_t(count) * 16 > start) return;
+    std::vector<uint8_t> table(size_t(count) * 16);
+    if (count && !file_->read(0x40, table.data(), table.size())) return;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t* e = &table[size_t(i) * 16];
+      const int64_t at = start + be32(e), size = be32(e + 4);
+      if (be32(e + 8) != 0xFFFFFFFFu || at + size > file_->size()) continue;
+      const int64_t frames = size / (channels_ * wide_);
+      if (frames > 0) pieces_.push_back({frames_, at, frames}), frames_ += frames;
+    }
+  }
+  int64_t size() const override { return frames_ * channels_ * 2; }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!liesIn(offset, length, size())) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    const int64_t each = channels_ * 2;
+    std::vector<uint8_t> side[2];
+    while (length > 0) {
+      const int64_t frame = offset / each;
+      auto it = std::upper_bound(pieces_.begin(), pieces_.end(), frame, [](int64_t f, const Piece& p) { return f < p.first; });
+      const Piece& p = *--it;
+      const int64_t from = frame - p.first, take = std::min(p.frames - from, (int64_t(length) + offset % each + each - 1) / each);
+      for (int c = 0; c < channels_; ++c) {
+        side[c].resize(size_t(take * wide_));
+        if (!file_->read(p.at + (p.frames * c + from) * wide_, side[c].data(), side[c].size())) return false;
+      }
+      for (int64_t b = offset % each; b < take * each && length > 0; ++b, ++offset, --length) {
+        const auto& s = side[b % each / 2];
+        const int64_t f = b / each;
+        // (Low byte first; an 8-bit sample is the high one.)
+        *out++ = wide_ == 2 ? s[size_t(f * 2 + (b & 1 ? 0 : 1))] : b & 1 ? s[size_t(f)] : 0;
+      }
+    }
+    return true;
+  }
+
+private:
+  struct Piece {
+    int64_t first, at, frames;
+  };
+  std::shared_ptr<Source> file_;
+  std::vector<Piece> pieces_;
+  int64_t frames_ = 0;
+  int channels_ = 1, wide_ = 1;
+};
+
+} // namespace
+
+bool filmSound(Source& file, RawSound& sound) {
+  uint8_t h[0x40];
+  if (!file.read(0, h, sizeof h) || std::memcmp(h, "FILM", 4) || std::memcmp(h + 0x10, "FDSC", 4) || std::memcmp(h + 0x30, "STAB", 4)) return false;
+  // (No picture, plain samples.)
+  if (be32(h + 0x18) || be32(h + 0x1C) || h[0x25] < 1 || h[0x25] > 2 || (h[0x26] != 8 && h[0x26] != 16) || h[0x27]) return false;
+  struct Seen : Source {
+    explicit Seen(Source& f) : f_(f) {}
+    int64_t size() const override { return f_.size(); }
+    bool read(int64_t o, void* d, size_t n) override { return f_.read(o, d, n); }
+    Source& f_;
+  };
+  FilmSource film(std::make_shared<Seen>(file));
+  sound = {};
+  sound.codec = 'f', sound.size = file.size(), sound.rate = h[0x28] << 8 | h[0x29], sound.channels = h[0x25], sound.block = sound.channels > 1 ? 2 : 0;
+  sound.count = film.size() / (2 * sound.channels);
+  return sound.count > 0 && sound.rate >= 4000;
+}
+
+std::shared_ptr<Source> openRaw(const std::shared_ptr<Source>& file, const RawSound& sound, const std::shared_ptr<Source>& right) {
+  if (sound.codec == 'a' && sound.channels == 2 && !sound.block) {
+    RawSound turns = sound;
+    auto nibbles = std::make_shared<NibbleSource>(file, sound.offset, sound.size);
+    turns.offset = 0, turns.block = int(NibbleSource::kTurn), turns.size = nibbles->size();
+    return turns.size > 0 ? std::make_shared<RawSource>(std::move(nibbles), turns) : nullptr;
+  }
+  if (sound.codec == 'y' || sound.codec == 't') {
+    if (!right || right->size() < sound.offset + sound.size) return nullptr;
+    RawSound both = sound;
+    both.codec = sound.codec == 'y' ? 'a' : 's', both.block = int(SidesSource::kTurn), both.channels = 2, both.offset = 0;
+    auto sides = std::make_shared<SidesSource>(file, right, sound.offset, sound.size);
+    both.size = sides->size();
+    return both.size > 0 ? std::make_shared<RawSource>(std::move(sides), both) : nullptr;
+  }
   if (sound.codec == 'w') return std::make_shared<WovenSource>(file, sound);
+  if (sound.codec == 'f') {
+    RawSound plain = sound;
+    auto film = std::make_shared<FilmSource>(file);
+    plain.codec = 's', plain.offset = 0, plain.size = film->size();
+    return plain.size > 0 ? std::make_shared<RawSource>(std::move(film), plain) : nullptr;
+  }
   return std::make_shared<RawSource>(file, sound);
 }
 

@@ -583,7 +583,7 @@ Hint hintOf(const std::string& path) {
       // (Short tunes are music too.)
       "jingle", "jingles", "jgl", "fanfare", "fanfares", "melody", "melodies", "tune", "tunes"};
   static const std::set<std::string> sound = {
-      "se", "sfx", "fx", "voice", "voices", "vo", "vox", "vce", "voi", "dialog", "dialogue", "dlg", "speech", "talk", "narration", "narrator", "commentary", "comment", "scream",
+      "se", "sfx", "fx", "voice", "voices", "vo", "vox", "vce", "voi", "dialog", "dialogue", "dlg", "speech", "talk", "narration", "narrator", "commentary", "comment", "announce", "announcer", "scream",
       "env", "amb", "ambient", "ambience", "ambiance", "ambi", "atmos", "atmo", "wind", "rain", "noise", "engine", "crowd", "dummy", "silent", "silence", "null",
       "bootsound", "movie", "movies", "fmv", "cutscene", "cutscenes", "video", "effects", "effect",
       // (What is kept once a language is talk.)
@@ -601,7 +601,8 @@ Hint hintOf(const std::string& path) {
   bool strong = false;  // ("noise" alone doesn't outweigh a music folder: Hitman: Blood Money's song "White Noise")
   const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
   for (const auto& w : words(name)) {
-    if (music.count(w)) return Hint::Music;
+    // ("BGMA0", "BGMAB": numbers that count on with letters.)
+    if (music.count(w) || (w.size() <= 5 && w.rfind("bgm", 0) == 0)) return Hint::Music;
     if (sound.count(w)) own = Hint::Sound, strong = strong || w != "noise";
   }
   if (own == Hint::Sound && !strong && folders == Hint::Music) return Hint::Music;
@@ -2217,6 +2218,18 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     // 26,000 sound files, and half of them were smaller than the 400th largest.)
     if (const auto flood = least.find(kind); flood != least.end() && entry.size < flood->second && hintOf(entry.path) != Hint::Music) continue;
     if (known && !solutionWants(*known, entry.path)) continue;
+    if (const char* as = album ? nullptr : saturnDisguise(container, entry); as && !(kind.size() == 1 && kind[0] >= '0' && kind[0] <= '9')) {
+      // (Sankyo Fever's .ZZZ are AIFF.)
+      char place[64];
+      std::snprintf(place, sizeof place, "/@%012d-%lld.%s", 0, static_cast<long long>(entry.size), as);
+      if (const Entry* other = container.find(entry.path + place)) {
+        const size_t from = tracks.size();
+        addStreams(container, *other, false, tracks);
+        for (size_t i = from; i < tracks.size(); ++i) tracks[i].title = plainName(entry.path);
+      }
+      continue;
+    }
+    if (!album && saturnStreams(container, entry, tracks)) continue;
     // (Its list comes first.)
     if (kind == "mus" && !album) {
       loose.push_back(&entry);
@@ -2242,7 +2255,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       }
     } else if (kind == "n64" && entry.path == "rom.n64") {
       addCartridge(container, entry, tracks);
-    } else if (!known && (entry.path == "rom.gb" || entry.path == "rom.nes" || entry.path == "rom.fds" || entry.path == "rom.sfc" || entry.path == "rom.sms" || entry.path == "rom.gg" || entry.path == "rom.pce" || entry.path == "rom.sgx" || entry.path == "rom.msx" || entry.path == "rom.col" || entry.path == "rom.sg" || entry.path == "rom.md" || entry.path == "rom.vb" || entry.path == "rom.ws" || entry.path == "rom.ngp" || boardFile(entry.path))) {
+    } else if (!known && (entry.path == "rom.gb" || entry.path == "rom.nes" || entry.path == "rom.fds" || entry.path == "rom.sfc" || entry.path == "rom.sms" || entry.path == "rom.gg" || entry.path == "rom.pce" || entry.path == "rom.sgx" || entry.path == "rom.msx" || entry.path == "rom.col" || entry.path == "rom.sg" || entry.path == "rom.md" || entry.path == "rom.32x" || entry.path == "rom.vb" || entry.path == "rom.ws" || entry.path == "rom.ngp" || boardFile(entry.path))) {
       chipTracks(container, entry, tracks);
     } else if (picoCart(entry.path)) {
       addPico(container, entry, tracks);
@@ -2251,6 +2264,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     } else if (!album && nxRulesFile(entry.path)) {
       addNxSongs(container, entry, tracks);
     } else if (!album && gameCubeStreams(container, entry, tracks)) {
+    } else if (!album && dreamcastStreams(container, entry, tracks)) {
     } else if (ps2 && (kind == "bin" || (kind.size() == 3 && kind[1] == 'n' && kind[2] == 's')) && koeiStreams(container, entry, tracks)) {
     } else if (!album && kind.size() == 1 && kind[0] >= '0' && kind[0] <= '9' && entry.size >= 0x800 && aiffInside(container, entry)) {
       // (Sexy Parodius on the Saturn: plain AIFF songs named BOSS_ST1.1, BOSS_ST1.2.)
@@ -2293,8 +2307,12 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
         const size_t from = tracks.size();
         addStreams(container, *found, false, tracks);
         ++number;
+        const std::string outer = name.substr(0, madeUp(name));
+        // (A Saturn file that is a stream under another ending has the name it got above, without a number: names are judged too.)
+        const Entry* file = name.find("/@000000000000-") != std::string::npos ? container.find(outer) : nullptr;
+        const bool whole = file && saturnDisguise(container, *file);
         for (size_t i = from; i < tracks.size(); ++i) {
-          if (tracks[i].title.empty() || tracks[i].title[0] == '@') tracks[i].title = plainName(name.substr(0, madeUp(name))) + " " + std::to_string(number);
+          if (whole || tracks[i].title.empty() || tracks[i].title[0] == '@') tracks[i].title = plainName(outer) + (whole ? "" : " " + std::to_string(number));
         }
       }
     }
@@ -2541,13 +2559,18 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       // (Hundreds of EA's pieces in a row with no list to say what belongs together.)
       if (t.play > 3600 && hasSuffix(t.file, ".eapieces")) t.music = false;
       if (tParts.count(t.file)) t.music = false;
+      // (More than half an hour of samples in one go: a commentator's lines. VR Soccer.)
+      if (t.play > 1800 && hint != Hint::Music && t.channels <= 2 && hasSuffix(t.file, "g.genh")) t.music = false;
       if (t.music) {
         const Heard heard = listen(container, t, 30);
         if (heard.silent) continue;
         t.gain = heard.gain, t.tone = float(heard.tone);
         if (heardBefore(t)) continue;
         // Talk: many gaps, the same in both ears, and it does not come round again.
-        if (hint != Hint::Music && !t.loops && heard.pauses > 0.2 && heard.sides < 0.05) t.music = false;
+        // (Suchie-Pai Adventure marks each of its lines as going round, from end to end.)
+        const bool round = t.loops && !(t.channels == 1 && t.loopStart * 20 <= t.sampleRate && (t.samples - t.loopEnd) * 20 <= t.sampleRate);
+        // ("Song" is what a nameless one is called here: no sign of music.)
+        if ((hint != Hint::Music || (t.title == "Song" && hintOf(t.file) != Hint::Music)) && !round && heard.pauses > (t.loops ? alike[folderOf(t.file) + "|" + extensionOf(t.file)] > 60 ? 0.05 : 0.1 : 0.2) && heard.sides < 0.05) t.music = false;
         // Wind, rain, an engine: long loops like music's, without a single note.
         if (t.tone > kNoise && (t.file.find("/@score~notes~") != std::string::npos || (hint != Hint::Music && !written))) t.music = false;
       } else if (lowerCase(t.title).find("dummy") != std::string::npos || lowerCase(t.title).find("silen") != std::string::npos) {
@@ -2602,7 +2625,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       // (Their songs are loops of 20 seconds and more: Madagascar 3's are 26 to 30.)
       const bool bareSong = bare && t.channels >= 2 && hasSuffix(t.file, ".str");
       const bool raw = (hasSuffix(t.file, "g.genh") || (madeUp(t.file, true) != std::string::npos && !hasSuffix(t.file, ".bik") && !filmTrack(t))) && hintOf(t.file) != Hint::Sound, among = (few || bareSong) && !raw && (t.channels >= 2 || small || t.play >= 90) && !filmTrack(t) && !talky(t.file) && ++heardSounds < 600;
-      if (t.play < (small && among ? 24 : bareSong ? 20 : 45) || !(raw || among)) {
+      if (t.play < (small && among ? 24 : bareSong ? 20 : 45) || (raw && t.play > 1800) || !(raw || among)) {
         ++i;
         continue;
       }

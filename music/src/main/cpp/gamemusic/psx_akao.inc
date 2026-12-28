@@ -4,6 +4,7 @@
 // for which keys) and a drum kit; the sounds lie in "AKAO" collections of their own, one that every song shares and one
 // the song names. What is known of the format owes much to VGMTrans. Included by ps2_music.cpp.
 
+constexpr size_t kEffects = 0x810;  // the head of a list of effects
 int akaoKind(const std::vector<uint8_t>& d) {
   if (d.size() < 0x40 || std::memcmp(d.data(), "AKAO", 4) != 0) return 0;
   const auto zero = [&](size_t from, size_t to) { return std::all_of(d.begin() + std::ptrdiff_t(from), d.begin() + std::ptrdiff_t(to), [](uint8_t v) { return v == 0; }); };
@@ -25,7 +26,25 @@ int akaoKind(const std::vector<uint8_t>& d) {
     if (u16(d, 0x14) >= n * 2 - 2 && u16(d, 0x14) < length && (n < 2 || (u16(d, 0x16) > 0 && u16(d, 0x16) < length)) && (n < 3 || (u16(d, 0x18) > 0 && u16(d, 0x18) < length))) return 3;
     if (u16(d, 0x20) >= n * 2 - 2 && u16(d, 0x20) < n * 2 + 6 && u16(d, 0x14) == u16(d, 0x14) && (n < 2 || (u16(d, 0x22) > 0 && u16(d, 0x22) < length + 0x20))) return 5;
   }
+  // The game's sound effects: no numbers in the head, then where the one or two voices of each begin, one after another.
+  if (zero(4, 16)) {
+    int there = 0, before = -2;
+    for (size_t p = 0x10; p < 0x40; p += 2) {
+      const int at = u16(d, p);
+      if (at == 0xFFFF) continue;
+      if (at < before + 2 || at > 4096 || (!there && at)) return 0;
+      before = at, ++there;
+    }
+    if (there >= 12) return 6;
+  }
   return 0;
+}
+// How long a list of effects is (0: it is none), by its whole head.
+int64_t akaoEffects(const std::vector<uint8_t>& d) {
+  if (d.size() < kEffects || akaoKind(d) != 6) return 0;
+  int last = 0;
+  for (size_t p = 0x10; p < 0x410; p += 2) if (const int at = u16(d, p); at != 0xFFFF) { if (at < last) return 0; last = at; }
+  return int64_t(kEffects) + last + 1024;
 }
 int akaoCount(const std::vector<uint8_t>& d) { return int(u32(d, 0x1C) > u32(d, 0x18) ? u32(d, 0x1C) - u32(d, 0x18) : 128 - u32(d, 0x18)); }  // (of the older kind)
 int64_t akaoSize(const std::vector<uint8_t>& d) {
@@ -104,6 +123,13 @@ struct AkaoTrack {
   double clock = 240;  // how often a second the driver counts (its timer: 17,640; in Final Fantasy VII 17,361)
   std::map<size_t, int>* kits = nullptr;  // older songs: a drum kit is told by its place; the number it gets here
   int why = 0;                            // what could not be read
+  uint32_t wider = 0;                     // which of the wider orders it has
+  // The game's sound effects a song sets off (Chrono Cross's "Life" has its bells so), as loud and where the track is then.
+  struct Strike { uint32_t tick = 0; int effect = 0; double volume = 127, pan = 64; };
+  std::vector<Strike>* strikes = nullptr;
+  struct Now { double from = 0, to = 0; uint32_t since = 0, over = 0; double at(uint32_t t) const { return t >= since + over ? to : from + (to - from) * (t - since) / over; } };
+  Now loud{127, 127}, side{64, 64};
+  void sets(Now& what, double to, uint32_t over = 0) { what = {what.at(tick), to, tick, over}; }
 
   void put(Event::Kind kind, double value, uint32_t over = 0, int a = 0, int b = 0) {
     if (!s) return;
@@ -119,8 +145,8 @@ struct AkaoTrack {
     }
     static constexpr int8_t kBytes[0x50] = {-1, 1, 1, 1, 2, 1, 0, 0, 1, 2, 1, 2, 1, 1, 1, 1, 2, 1, 1, 0, 3, 1, 0, 1, 3, 1, 0, 1, 2, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0,
                                             0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0, 1, 2, 2, 2, 1, 1, 1, -1, 2, 2, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-    static constexpr int8_t kMore[0x20] = {2, 3, 2, 3, 0, 0, 2, 3, 3, 3, 1, 2, 0, 0, 2, 0, 1, 0, 2, -1, 1, 2, 2, -1, -1, 2, -1, -1, 1, 0, 0, 0};
-    if (op == (version == 2 ? 0xFC : 0xFE)) return more < 0x20 && kMore[more] >= 0 ? kMore[more] + (version == 2 && more == 4 ? 3 : 1) : -1;
+    static constexpr int8_t kMore[0x20] = {2, 3, 2, 3, 0, 0, 2, 3, 3, 3, 1, 1, 0, 0, 2, 0, 1, 0, 2, 0, 1, 2, 2, -1, -1, 3, 0, 0, 1, 0, 0, 0};
+    if (op == (version == 2 ? 0xFC : 0xFE)) return more < 0x20 && kMore[more] >= 0 ? kMore[more] + (version == 2 && more == 4 ? 3 : version == 2 && more == 0x0B ? 2 : 1) : -1;
     return op >= 0xA0 && op < 0xF0 ? kBytes[op - 0xA0] : -1;
   }
   // Is the next thing to sound a tie? (What stands before it, a change of loudness say, does not end the note.)
@@ -192,6 +218,10 @@ struct AkaoTrack {
     const auto byte = [&]() -> int { return p < d.size() ? d[p++] : (bad = true, 0); };
     const auto jump = [&]() { const size_t here = p; const int by = int16_t(u16(d, p)); p += 2; return size_t(std::max<int64_t>(0, int64_t(here) + by + (version < 3 ? 2 : 0))); };
     const auto tuned = [&] { put(Event::Fine, tune); };
+    // (Beyond the right end is still the right end.)
+    const auto place = [&](int v) { return version == 3 ? std::min(v, 127) : v & 127; };
+    // (Up to twice as loud: no song asks for it, the effects do.)
+    const auto much = [&](int v) { return version == 3 ? v : v & 127; };
     for (int most = 400000; most > 0 && !bad && int64_t(tick) < stop; --most) {
       if (p >= d.size()) { bad = true; break; }
       passed.emplace(p, tick);
@@ -237,15 +267,15 @@ struct AkaoTrack {
         case 0xA0: return;
         case 0xA1: put(Event::Program, byte()), put(Event::Shape, -1, 0, 255); break;
         case 0xA2: once = byte(); break;
-        case 0xA3: put(Event::Volume, byte() & 127); break;
+        case 0xA3: { const int v = byte() & 127; sets(loud, v), put(Event::Volume, v); break; }
         case 0xA4: { int over = byte(); if (!over) over = 256; put(Event::Lean, int8_t(byte()), uint32_t(over)); break; }
         case 0xA5: octave = byte(); break;
         case 0xA6: ++octave; break;
         case 0xA7: --octave; break;
-        case 0xA8: put(Event::Expression, byte() & 127); break;
-        case 0xA9: { int over = byte(); if (!over) over = 256; put(Event::Expression, byte() & 127, uint32_t(over)); break; }
-        case 0xAA: put(Event::Pan, byte() & 127); break;
-        case 0xAB: { int over = byte(); if (!over) over = 256; put(Event::Pan, byte() & 127, uint32_t(over)); break; }
+        case 0xA8: put(Event::Expression, much(byte())); break;
+        case 0xA9: { int over = byte(); if (!over) over = 256; put(Event::Expression, much(byte()), uint32_t(over)); break; }
+        case 0xAA: { const int v = place(byte()); sets(side, v), put(Event::Pan, v); break; }
+        case 0xAB: { int over = byte(); if (!over) over = 256; const int v = place(byte()); sets(side, v, uint32_t(over)), put(Event::Pan, v, uint32_t(over)); break; }
         case 0xAC: byte(); break;
         case 0xAD: put(Event::Shape, byte(), 0, 0); break;
         case 0xAE: put(Event::Shape, byte(), 0, 1); break;
@@ -314,6 +344,7 @@ struct AkaoTrack {
         case 0xE4: case 0xE5: case 0xE6: byte(), byte(); break;
         case 0xFE: {
           const int more = byte();
+          if (more < 32) wider |= 1u << more;
           if (more <= 0x09) {
             wide(more, byte, jump, drums, layers, passed, calls);
             if (gone) return;
@@ -321,16 +352,17 @@ struct AkaoTrack {
           }
           switch (more) {
             case 0x0A: put(Event::Program, byte()); break;
-            case 0x0B: byte(), byte(); break;
+            case 0x0B: { const int effect = byte(); if (version == 2) { byte(); break; } if (strikes && strikes->size() < 20000) strikes->push_back({tick, effect, loud.at(tick), side.at(tick)}); break; }
             case 0x0C: case 0x0D: break;
             case 0x0E: { const size_t to = jump(); if (calls.size() < 8) calls.push_back(p), p = to; else bad = true; break; }
             case 0x0F: if (calls.empty()) bad = true; else p = calls.back(), calls.pop_back(); break;
             case 0x10: byte(); break;
             case 0x11: break;
-            case 0x12: { int over = byte(); if (!over) over = 256; put(Event::Volume, byte() & 127, uint32_t(over)); break; }
+            case 0x12: { int over = byte(); if (!over) over = 256; const int v = byte() & 127; sets(loud, v, uint32_t(over)), put(Event::Volume, v, uint32_t(over)); break; }
+            case 0x13: case 0x1A: case 0x1B: break;
             case 0x14: put(Event::Program, kSplit + (byte() & 15)), put(Event::Shape, -1, 0, 255); break;
             case 0x15: case 0x16: byte(), byte(); break;
-            case 0x19: byte(), byte(); break;
+            case 0x19: byte(), byte(); if (version == 3) byte(); break;
             case 0x1C: byte(); break;
             case 0x1D: case 0x1E: case 0x1F: break;
             default: bad = true, why = 0xFE00 | more; break;
@@ -343,7 +375,101 @@ struct AkaoTrack {
   }
 };
 
+constexpr int kStruck = 24;  // so many voices for the effects (the game has twelve; the rest are only fading away)
+
+// Puts the effects a song sets off into it. They run by a clock of their own, whatever the song's speed.
+void akaoStruck(Ps2Score& s, const std::vector<uint8_t>& list, const std::array<AkaoSound, 256>& table, std::vector<AkaoTrack::Strike> strikes, double clock, int64_t from, int64_t stop) {
+  const double speed = 0x66A8 / 65536.0 * clock;  // (its counts in a second)
+  const std::vector<uint8_t> body(list.begin() + std::ptrdiff_t(kEffects), list.end());
+  const size_t first = s.instruments.size();
+  s.instruments.resize(first + 256);
+  for (size_t i = 0; i < 256; ++i) {
+    if (!table[i].there) continue;
+    Tone t;
+    t.sound = table[i].sound, t.root = table[i].root, t.adsr1 = table[i].adsr1, t.adsr2 = table[i].adsr2, t.strengthLow = 0;
+    s.instruments[first + i].push_back(t);
+  }
+  // The song's own speed, to know which of its counts a moment falls on.
+  std::vector<std::pair<int64_t, double>> speeds{{0, 96.0}};
+  for (const Event& e : s.events) if (e.kind == Event::Tempo) speeds.push_back({e.tick, std::max(e.value, 1.0) * s.division / 60});
+  std::stable_sort(speeds.begin(), speeds.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  const auto later = [&](int64_t tick, double seconds) {
+    double at = double(tick);
+    size_t i = 0;
+    while (i + 1 < speeds.size() && speeds[i + 1].first <= tick) ++i;
+    for (; i + 1 < speeds.size(); ++i) {
+      const double length = (double(speeds[i + 1].first) - at) / speeds[i].second;
+      if (length >= seconds) break;
+      seconds -= std::max(length, 0.0), at = double(speeds[i + 1].first);
+    }
+    return int64_t(std::llround(at + seconds * speeds[i].second));
+  };
+  std::stable_sort(strikes.begin(), strikes.end(), [](const auto& a, const auto& b) { return a.tick < b.tick; });
+  const int channel = s.channels;
+  s.channels += kStruck;
+  std::vector<std::vector<std::pair<int64_t, int64_t>>> busy(kStruck);
+  for (const auto& strike : strikes) {
+    for (int voice = 0; voice < 2; ++voice) {
+      const int at = u16(list, 0x10 + size_t(strike.effect) * 4 + size_t(voice) * 2);
+      if (at == 0xFFFF || size_t(at) >= body.size()) continue;
+      Ps2Score own;
+      AkaoTrack t{body, &own, 0, size_t(at), 2000};
+      t.clock = clock;
+      t.run();
+      if (!t.notes) continue;
+      const int64_t end = later(strike.tick, (t.tick + 24) / speed), over = stop < INT64_MAX / 2 ? std::max<int64_t>(0, end - stop) : 0;
+      // A voice that is free from here on, and (when the song goes round before the effect has ended) at the beginning too.
+      int free = -1;
+      for (int k = 0; k < kStruck && free < 0; ++k) {
+        if (std::none_of(busy[size_t(k)].begin(), busy[size_t(k)].end(), [&](const auto& b) { return b.second > strike.tick || (over && b.first < from + over && b.second > from); })) free = k;
+      }
+      if (free < 0) continue;
+      busy[size_t(free)].push_back({strike.tick, std::min(end, stop)});
+      if (over) busy[size_t(free)].push_back({from, from + over});
+      const auto put = [&](Event e) {
+        e.channel = uint8_t(channel + free);
+        if (int64_t(e.tick) >= stop) {
+          if (e.kind == Event::Note || e.kind == Event::Tie) return;
+          e.tick = uint32_t(int64_t(e.tick) - stop + from);
+        }
+        s.events.push_back(e);
+      };
+      const auto set = [&](Event::Kind kind, double value, int b = 0) { Event e; e.tick = strike.tick, e.kind = kind, e.value = value, e.b = uint8_t(b); put(e); };
+      const auto side = [&](double v) { return std::clamp(v + strike.pan - 64, 0.0, 127.0); };
+      set(Event::Echo, 0), set(Event::Noise, 0), set(Event::Fine, 0), set(Event::SwayDepth, 0, 1), set(Event::Glide, 0), set(Event::Shape, -1, 255);
+      set(Event::Volume, 110 * strike.volume / 127), set(Event::Expression, 100), set(Event::Pan, side(64));
+      for (Event e : own.events) {
+        if (e.kind == Event::Tempo || e.kind == Event::Depth || (e.kind == Event::Program && e.value >= 256)) continue;
+        if (e.kind == Event::Program) e.value += double(first);
+        if (e.kind == Event::Volume) e.value *= strike.volume / 127;
+        if (e.kind == Event::Pan) e.value = side(e.value);
+        const int64_t begin = later(strike.tick, e.tick / speed);
+        if (e.over) e.over = uint32_t(std::max<int64_t>(1, later(strike.tick, (e.tick + e.over) / speed) - begin));
+        e.tick = uint32_t(begin);
+        put(e);
+      }
+    }
+  }
+}
+
 } // namespace
+
+// Does a song set off effects, and what else is in it (for finding out about others)?
+bool akaoStrikes(const std::vector<uint8_t>& d, uint32_t& wider) {
+  wider = 0;
+  if (akaoKind(d) != 1) return false;
+  std::vector<AkaoTrack::Strike> strikes;
+  for (int i = 0, n = 0; i < 32; ++i) {
+    if (!(u32(d, 0x20) >> i & 1)) continue;
+    const size_t at = 0x40 + size_t(n++) * 2;
+    if (at + 2 > d.size()) break;
+    AkaoTrack t{d, nullptr, i, at + u16(d, at), 480 * 60 * 30};
+    t.strikes = &strikes;
+    t.run();
+    wider |= t.wider;
+  }
+  return !strikes.empty();
+}
 
 std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::vector<std::vector<uint8_t>>& collections) {
   const int form = akaoKind(d), version = form == 3 ? 1 : form == 5 ? 2 : 3;
@@ -354,9 +480,17 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
   s.echoKind = std::clamp<int>(u16(d, 8), 0, 6), s.echoDepth = 40;
   std::array<AkaoSound, 256> table;
   double clock = 240;
+  const std::vector<uint8_t>* effects = nullptr;
+  std::array<AkaoSound, 256> ofEffects;
   for (size_t i = 0; i < collections.size(); ++i) {
     const auto& c = collections[i];
     const int kind = akaoKind(c);
+    // (The effects, and the sounds they are played with.)
+    if (kind == 6 && c.size() > kEffects) {
+      effects = &c;
+      if (i + 1 < collections.size() && akaoKind(collections[i + 1]) == 2) akaoTable(s, collections[++i], ofEffects);
+      continue;
+    }
     if (kind == 2) akaoTable(s, c, table);
     if (kind == 4) akaoOldTable(s, c, 0x40, int(u32(c, 0x18)), akaoCount(c), c, 0x40 + size_t(akaoCount(c)) * 64, u32(c, 0x10), table);
     // (Final Fantasy VII: the list and the sounds are files of their own, the sounds behind their place and size.)
@@ -429,9 +563,10 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
   // (Tracks that end while others go round have ended before it.)
   if (loop > 0) from = std::max(from, std::min(end, from + loop));
   const int64_t stop = loop > 0 ? from + loop : end;
+  std::vector<AkaoTrack::Strike> strikes;
   for (size_t i = 0; i < tracks.size(); ++i) {
     AkaoTrack t{d, &s, int(i), tracks[i], stop};
-    t.version = version, t.kits = &kits, t.clock = clock;
+    t.version = version, t.kits = &kits, t.clock = clock, t.strikes = &strikes;
     t.run();
   }
   // The older songs' drums: twelve to a kit, five bytes each (the sound, its key, how loud, where).
@@ -450,6 +585,7 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
       }
     }
   }
+  if (effects && !strikes.empty()) akaoStruck(s, *effects, ofEffects, strikes, clock, from, loop > 0 ? stop : INT64_MAX);
   s.end = stop;
   if (loop > 0) {
     std::erase_if(s.events, [&](const Event& e) { return int64_t(e.tick) >= stop; });
