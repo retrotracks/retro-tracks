@@ -25,32 +25,37 @@ Lines that begin with @ say more about a game already listed:
     @move <print> ...   a song that is music though it looks like an effect, or the other way round
 """
 import os
+import lzma
 import re
 import sys
-import zlib
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "music", "src", "main", "cpp", "readers", "solutions_data.cpp")
+# The list is raw LZMA2, as readBook in music/src/main/cpp/readers/solutions.cpp decodes it.
+FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}]
+SIZES = "const size_t kSolutionData_ = "
 
 
 def unpack():
     text = open(DATA, encoding="utf8").read()
     packed = bytearray()
-    for piece in re.findall(r'^  "(.*)"$', text, re.M):
+    body = text[text.index("const char kSolutionData[] =\n"):text.index(SIZES)]
+    for piece in re.findall(r'^  "(.*)"$', body, re.M):
         for octal, plain in re.findall(r"\\([0-7]{3})|(.)", piece):
             packed.append(int(octal, 8) if octal else ord(plain))
-    return zlib.decompress(bytes(packed))
+    return lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 27}]).decompress(bytes(packed))
 
 
 def pack(body):
-    small, pieces = zlib.compress(body, 9), []
+    small, pieces = lzma.compress(body, format=lzma.FORMAT_RAW, filters=FILTERS), []
     for at in range(0, len(small), 64):
         line = "".join(chr(b) if 32 <= b < 127 and chr(b) not in '"\\?' and not 48 <= b < 56 else "\\%03o" % b for b in small[at:at + 64])
         pieces.append('  "' + line + '"\n')
     old = open(DATA, encoding="utf8").read()
     head = old[:old.index("const char kSolutionData[] =\n")]
+    tail = old[old.index("\n", old.index(SIZES)) + 1:]  # kDatabase and the end of the namespace, as they were
     with open(DATA, "w", encoding="utf8", newline="\n") as out:
         out.write(head + "const char kSolutionData[] =\n" + ("".join(pieces) or '  ""\n') + ";\n")
-        out.write("const size_t kSolutionData_ = %d, kSolutionText_ = %d;\n\n} // namespace gamemusic\n" % (len(small), len(body)))
+        out.write(SIZES + "%d, kSolutionText_ = %d;\n" % (len(small), len(body)) + tail)
 
 
 if __name__ == "__main__":
