@@ -29,6 +29,9 @@ object SoundKeep {
     /** A file of kept music whose game this library never had (or has forgotten). */
     fun alone(a: Soundtrack) = a.path.endsWith(END)
 
+    /** Which file, and which disc of it, the kept music [a] was taken from. (Not for the screen's thread.) */
+    fun keptFrom(a: Soundtrack): Pair<String, String>? = runCatching { JSONObject(OpenAlbum.open(a.path)!!.use { it.about() }!!).let { it.optString("file") to it.optString("part") } }.getOrNull()
+
     private val ending = Regex("""\.[A-Za-z0-9]{2,5}$""")
     private fun bare(path: String) = SongFiles.fileName(File(path).name.replace(ending, ""))
     private fun base(context: Context, a: Soundtrack) = File(folder(context), SongFiles.fileName(a.system.ifEmpty { "other" })).path + "/" + bare(a.path)
@@ -189,6 +192,16 @@ object SoundKeep {
     }
 
     /**
+     * The game [a] itself is here and has its songs: the entry its kept music had until now goes. What was said of those songs
+     * stays in the tracker, which gives it to the game's own ([SoundTracker.give], to be called next, both within "together").
+     */
+    fun goesTo(context: Context, a: Soundtrack, parts: List<String>) {
+        if (alone(a)) return
+        val db = Soundtracks.db(context)
+        for (part in parts) db.albumAt(file(context, a, part).path)?.takeIf { alone(it) }?.let { db.remove(it.id) }
+    }
+
+    /**
      * Kept music that no soundtrack here knows (a new phone, or the library was made again) comes back with its songs'
      * names; entries of kept music whose game is here after all, or whose file is gone, go.
      */
@@ -201,13 +214,16 @@ object SoundKeep {
         val mine = (known.filter { !alone(it) }.map { base(context, it) } +
             games.map { File(folder(context), SongFiles.fileName(it.system)).path + "/" + bare(it.path) }).groupBy { it.substringBeforeLast('/') }
         val there = HashSet<String>()
+        // (Once: kept music that came back before its songs got their favourites, names and playlists again.)
+        val late = !Soundtracks.prefs(context).getBoolean("kept_given", false)
         for (dir in dirs) for (f in dir.listFiles().orEmpty()) {
             if (!f.name.endsWith(END)) continue
             if (mine[f.parent].orEmpty().any { f.path == it + END || f.path.startsWith("$it - ") }) continue
             there += f.path
-            if (known.any { it.path == f.path }) continue
-            runCatching {
-                val o = JSONObject(OpenAlbum.open(f.path)?.use { it.about() } ?: return@runCatching)
+            val had = known.firstOrNull { it.path == f.path }
+            if (had != null) { if (late && had.state == 1) runCatching { SoundTracker.give(context, had, "") }; continue }
+            runCatching { SoundTracker.together {
+                val o = JSONObject(OpenAlbum.open(f.path)?.use { it.about() } ?: return@together)
                 val list = o.getJSONArray("songs")
                 val songs = (0 until list.length()).map { list.getJSONArray(it) }.map { s ->
                     Song(0, 0, o.optString("part"), s.getString(0), s.getInt(1), s.getString(2), s.getInt(3) != SOUND, s.getDouble(4), s.getInt(5) == 1, s.getDouble(6).toFloat(), s.getInt(7), s.getString(8), false,
@@ -222,9 +238,21 @@ object SoundKeep {
                     db.split(w, l.map { Triple(it.getDouble(1), it.getDouble(2), it.getInt(4) != SOUND) })
                     for (piece in db.piecesOf(w)) l.firstOrNull { kotlin.math.abs(it.getDouble(1) - piece.from) < 0.05 }?.let { db.rename(piece.id, it.getString(3)) }
                 }
+                db.album(id)?.let { SoundTracker.give(context, it, "") }
                 Soundtracks.changed()
-            }.onFailure { android.util.Log.w("SoundKeep", "${f.path}: $it") }
+            } }.onFailure { android.util.Log.w("SoundKeep", "${f.path}: $it") }
         }
-        for (a in known) if (alone(a) && a.path !in there && !File(a.path).exists()) { db.remove(a.id); Soundtracks.changed() }
+        for (a in known) if (alone(a) && a.path !in there) {
+            if (!File(a.path).exists()) { db.remove(a.id); Soundtracks.changed(); continue }
+            // (Its game was looked through already: its songs take over. Until then the kept ones stay.)
+            val games = known.filter { !alone(it) && it.system == a.system && it.state == 1 && it.tunes > 0 && a.path.startsWith(base(context, it)) }
+            if (games.isEmpty()) continue
+            val part = keptFrom(a)?.second ?: continue
+            games.firstOrNull { file(context, it, part).path == a.path }?.let { g ->
+                SoundTracker.together { goesTo(context, g, listOf(part)); SoundTracker.give(context, g, db.printOf(g.id)) }
+                Soundtracks.changed()
+            }
+        }
+        if (late) Soundtracks.prefs(context).edit().putBoolean("kept_given", true).apply()
     }
 }

@@ -21,8 +21,8 @@ android {
         applicationId = "app.retrotracks"
         minSdk = 30
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.8"
+        versionCode = 15
+        versionName = "0.8.1"
         // (-Pabi=arm64-v8a: for phones only, half the size.)
         buildConfigField("String", "SCREENSCRAPER", "\"$ssMixed\"")
         ndk { abiFilters += ((findProperty("abi") as String?) ?: "arm64-v8a,x86_64").split(",") }

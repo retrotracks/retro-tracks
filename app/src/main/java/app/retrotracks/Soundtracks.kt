@@ -508,7 +508,11 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
                 if (m.to > 0) {
                     // A piece of a track: cut again where it was.
                     val whole = exact(m)?.takeIf { !it.gone } ?: continue
-                    if (db.rawQuery("SELECT 1 FROM songs WHERE album = ? AND part = ? AND file = ? AND sub = ? AND cut_to > 0 AND ABS(cut_from - ?) < 0.05", arrayOf("$album", m.part, m.file, "${m.sub}", "${m.from}")).use { it.moveToFirst() }) continue
+                    if (db.rawQuery("SELECT 1 FROM songs WHERE album = ? AND part = ? AND file = ? AND sub = ? AND cut_to > 0 AND ABS(cut_from - ?) < 0.05", arrayOf("$album", m.part, m.file, "${m.sub}", "${m.from}")).use { it.moveToFirst() }) {
+                        // (Cut already, as kept music is: it gets the rest, when nothing was done with it here.)
+                        db.update("songs", v, "album = ? AND part = ? AND file = ? AND sub = ? AND cut_to > 0 AND ABS(cut_from - CAST(? AS REAL)) < 0.05 AND fav = 0 AND hidden = 0 AND plays = 0", arrayOf("$album", m.part, m.file, "${m.sub}", "${m.from}"))
+                        continue
+                    }
                     db.execSQL("""INSERT OR IGNORE INTO songs(album, part, file, sub, title, music, seconds, loops, gain, number, artist, place, cut_from, cut_to)
                         SELECT album, part, file, sub, ?, music, ?, 0, gain, 0, artist, place, ?, ? FROM songs WHERE id = ?""", arrayOf<Any>(m.title, m.to - m.from, m.from, m.to, whole.id))
                     db.update("songs", v, "album = ? AND part = ? AND file = ? AND sub = ? AND cut_to > 0 AND ABS(cut_from - CAST(? AS REAL)) < 0.05", arrayOf("$album", m.part, m.file, "${m.sub}", "${m.from}"))
@@ -1283,9 +1287,12 @@ object Soundtracks {
         }
         val sorted = if (parts.size > 1) songs.values.sortedByDescending { it.music } else songs.values.toList()
         // (Nothing of it could be read: that is no "no music", and songs known from before stay.)
-        val new = write(if (sorted.isNotEmpty()) "" else if (why.isEmpty() && !read) "broken" else why, sorted)
+        SoundTracker.together {
+            if (album.own && sorted.isNotEmpty() && !run.left) runCatching { SoundKeep.goesTo(context, album, sorted.map { it.part }.distinct()) }.onFailure { android.util.Log.w("Soundtracks", "${album.path}: its kept music: $it") }
+            val new = write(if (sorted.isNotEmpty()) "" else if (why.isEmpty() && !read) "broken" else why, sorted)
+            if (new > 0 && !run.left) runCatching { SoundTracker.give(context, album, db.printOf(album.id)) }.onFailure { android.util.Log.w("Soundtracks", "${album.path}: its marks: $it") }
+        }
         if (album.own && !run.left && read) runCatching { db.setSigns(album.id, signs.joinToString(" ")) }
-        if (new > 0 && !run.left) runCatching { SoundTracker.give(context, album, db.printOf(album.id)) }.onFailure { android.util.Log.w("Soundtracks", "${album.path}: its marks: $it") }
         if (album.own && !run.left) runCatching { db.printOf(album.id).takeIf { it.isNotEmpty() }?.let { db.learn(album.id, MusicNative.knownNames(it)?.let { b -> String(b) }) } }
             .onFailure { android.util.Log.w("Soundtracks", "${album.path}: song names: $it") }
         return sorted.isNotEmpty()

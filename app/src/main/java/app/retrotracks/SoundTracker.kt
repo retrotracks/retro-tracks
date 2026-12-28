@@ -365,10 +365,20 @@ object SoundTracker {
         } finally { db.endTransaction() }
     }
 
+    /**
+     * Songs come into the library and get back what was said of them ([give]) in one go. [remember] must not look in between:
+     * it would find them there without their marks, and take those for taken away.
+     */
+    fun <T> together(write: () -> T): T = synchronized(this) { write() }
+
     /** After a game was scanned: its songs get back what was said of them before, also those that lie elsewhere in it now. */
     fun give(context: Context, album: Soundtrack, print: String): Unit = synchronized(this) {
         val db = db(context)
         val key = Soundtracks.keyOf(print, album.system, album.path)
+        val others = others(context, db, album).filter { it.first != key }
+        // (Where both say something of a song, the other one is the later: it was in use until now.)
+        for ((other, part) in others) for (t in listOf("marks", "listed")) db.execSQL("UPDATE OR REPLACE $t SET key = ? WHERE key = ? AND part = ?", arrayOf<Any>(key, other, part))
+        if (others.isNotEmpty()) prefs(context).edit().putBoolean("tracker_new", true).apply()
         val marks = db.rawQuery("SELECT $MARK FROM marks WHERE key = ?", arrayOf(key)).use { c -> buildList { while (c.moveToNext()) add(c.mark()) } }
         val lists = db.rawQuery("SELECT key, part, file, sub, cut_from, cut_to, title, seconds, list, place FROM listed WHERE key = ? ORDER BY list, place", arrayOf(key)).use { c ->
             buildList { while (c.moveToNext()) add(ListMark(c.getString(8), c.getInt(9), SongMark(key, c.getString(1), c.getString(2), c.getInt(3), c.getDouble(4), c.getDouble(5), c.getString(6), c.getDouble(7), null, null, false, 0, 0, 0))) }
@@ -377,6 +387,29 @@ object SoundTracker {
         val moved = Soundtracks.db(context).takeBack(album.id, marks, lists)
         // (Their old places are of no use any more: the new ones are written down with the next round.)
         for (m in moved) for (t in listOf("marks", "listed")) db.delete(t, "key = ? AND part = ? AND file = ? AND sub = ? AND cut_from = CAST(? AS REAL) AND cut_to = CAST(? AS REAL)", arrayOf(m.key, m.part, m.file, "${m.sub}", "${m.from}", "${m.to}"))
+    }
+
+    /**
+     * A game and its kept music go by different keys, and only one of them is in the library: under which other keys (and for
+     * which disc) something may have been said of the songs of [album].
+     */
+    private fun others(context: Context, db: SQLiteDatabase, album: Soundtrack): List<Pair<String, String>> {
+        if (!album.own) return emptyList()
+        if (!SoundKeep.alone(album)) {
+            val from = "=${album.system}/"; val to = "=${album.system}0"  // (the character after "/")
+            val kept = db.rawQuery("SELECT key FROM marks WHERE key > ? AND key < ? UNION SELECT key FROM listed WHERE key > ? AND key < ?", arrayOf(from, to, from, to))
+                .use { c -> buildSet { while (c.moveToNext()) add(c.getString(0)) } }
+            if (kept.isEmpty()) return emptyList()
+            return Soundtracks.db(context).songs(album.id).map { it.part }.distinct().map { Soundtracks.keyOf("", album.system, SoundKeep.file(context, album, it).path) to it }.filter { it.first in kept }
+        }
+        val (file, part) = SoundKeep.keptFrom(album) ?: return emptyList()
+        // (By the name of its file; a game of several discs by its title: the disc's name must be the same as well.)
+        val prints = db.rawQuery("SELECT print FROM games WHERE system = ? AND ${if (part.isEmpty()) "file" else "title"} = ? ORDER BY last DESC", arrayOf(album.system, if (part.isEmpty()) file else album.title))
+            .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+        if (prints.isEmpty()) return emptyList()
+        val here = Soundtracks.db(context).keys()
+        fun said(print: String) = listOf("marks", "listed").any { t -> db.rawQuery("SELECT 1 FROM $t WHERE key = ? AND part = ? LIMIT 1", arrayOf(print, part)).use { it.moveToFirst() } }
+        return prints.filter { it !in here && said(it) }.take(1).map { it to part }
     }
 
     /** Lets go of the marks of games that are not here. */
@@ -420,8 +453,8 @@ object SoundTracker {
                         failed = null
                         // (Games that are here already, when the folder was changed: their songs get now what was said of them there.)
                         val store = Soundtracks.db(context)
-                        val here = store.signed().filter { it.state == 1 }.map { it.id to it.print } + store.albums().filter { !it.own && it.state == 1 }.map { it.id to "" }
-                        for ((id, print) in here) store.album(id)?.let { if (Soundtracks.keyOf(print, it.system, it.path) in keys) give(context, it, print) }
+                        val here = store.signed().filter { it.state == 1 }.map { it.id to it.print } + store.albums().filter { it.state == 1 && (!it.own || SoundKeep.alone(it)) }.map { it.id to "" }
+                        for ((id, print) in here) store.album(id)?.let { if (SoundKeep.alone(it) || Soundtracks.keyOf(print, it.system, it.path) in keys) give(context, it, print) }
                         p.edit().putBoolean("tracker_back", true).commit()
                     } else throw java.io.IOException("not whole")
                 } finally { SQLiteDatabase.deleteDatabase(tmp) }
