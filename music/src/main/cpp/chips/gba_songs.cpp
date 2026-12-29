@@ -186,6 +186,31 @@ std::vector<GbaSong> everyNumber(Asker& asker, const GbaRecipe& recipe, std::vec
 
 void measure(Asker& asker, const GbaRecipe& recipe, GbaSong& song, const std::function<bool()>& more);
 
+// One recording played at rising pitches, no songs: every number is as much shorter than the last as a semitone is higher.
+// (songs: by their number, measured. Tak 2 had 61 of these, and no music.)
+bool pitched(const std::vector<GbaSong>& songs, int least) {
+  int fits = 0, others = 0;
+  for (size_t i = 1; i < songs.size(); ++i) {
+    const GbaSong &a = songs[i - 1], &b = songs[i];
+    const int up = int(b.number) - int(a.number);
+    if (up < 1 || up > 6 || a.loop >= 0 || b.loop >= 0 || a.seconds < 0.8 || b.seconds < 0.8 || a.seconds >= 179) { ++others; continue; }
+    // (A slice is 31 thousandths, and 0.3 seconds were put behind each.)
+    const double want = (a.seconds - 0.3) * std::pow(2.0, -up / 12.0), is = b.seconds - 0.3;
+    if (std::fabs(want - is) < 0.05 + want * 0.012) ++fits;
+    else ++others;
+  }
+  return fits >= least && fits > others;
+}
+// One song begun a line later with every number: all end together, each a little shorter than the last (Muppet Pinball Mayhem).
+bool laterEach(const std::vector<GbaSong>& songs) {
+  int fits = 0;
+  for (size_t i = 1; i < songs.size(); ++i) {
+    const double less = songs[i - 1].seconds - songs[i].seconds;
+    if (songs[i].seconds > 12 && less > -0.07 && less < std::min(1.0, songs[i].seconds * 0.02)) ++fits;
+  }
+  return fits >= 4 && fits + 1 >= int(songs.size()) && songs.front().seconds - songs.back().seconds > 0.15;
+}
+
 } // namespace
 
 bool GbaSong::same(const GbaSong& other) const {
@@ -503,6 +528,27 @@ GbaFinds gbaSearch(GbaMachine& m, const std::function<bool()>& more, const std::
             break;
           }
         }
+        if (own < 0x200) {
+          const double spent = asker.spent;
+          bool one = false;
+          std::set<uint32_t> from = {own < 0x60 ? std::max(own, 2u) - 2 : 36u, std::min(gave[0], 0x60u)};
+          for (const uint32_t begin : from) {
+            std::vector<GbaSong> steps;
+            for (uint32_t v = begin; v < begin + 8 && more() && !one; ++v) {
+              GbaSong g;
+              g.number = v;
+              measure(asker, r, g, more);
+              if (g.loop < 0 && g.seconds > 0.8 && g.seconds < 150) steps.push_back(std::move(g));
+              else if (steps.size() < 2 && v > begin + 3) break;
+            }
+            one = one || pitched(steps, 4) || laterEach(steps);
+          }
+          asker.spent = spent;
+          if (one) {
+            tell("  %s at %.2f: one recording at other pitches, or one song begun later", named(c, which, own).c_str(), double(c.time) / kSecond);
+            break;
+          }
+        }
         tell("  %s at %.2f (%d calls) after %d: %d tunes", named(c, which, own).c_str(), double(c.time) / kSecond, often[c.function], after, tunes);
         ways.push_back({r, tunes, c.function, own >= 0x200 ? values : std::vector<uint32_t>()}), best = std::max(best, tunes);
         return true;
@@ -609,6 +655,16 @@ GbaFinds gbaSearch(GbaMachine& m, const std::function<bool()>& more, const std::
     const int n = int(std::count_if(songs.begin(), songs.end(), [](const GbaSong& s) { return s.notes; }));
     tell("  all numbers of %08x r%d at %.2f: %d tunes, %d others", w.function, w.recipe.which, double(w.recipe.at) / kSecond, n, int(songs.size()) - n);
     if (n > 130) continue;  // (every number something else)
+    // No songs after all: one recording at other pitches, one song begun later each time, or the same whatever the number is.
+    std::vector<GbaSong> some;
+    for (const GbaSong& s : songs) if (s.notes && some.size() < 9 && more()) some.push_back(s), measure(asker, w.recipe, some.back(), more);
+    size_t alike = 0;
+    for (const GbaSong& a : some)
+      alike = std::max(alike, size_t(std::count_if(some.begin(), some.end(), [&](const GbaSong& b) { return a.seconds > 0 && a.seconds != 180 && std::fabs(a.seconds - b.seconds) < 0.05; })));
+    if (pitched(some, 4) || laterEach(some) || (some.size() >= 5 && alike * 2 > some.size())) {
+      tell("%s", "  … which are no songs");
+      continue;
+    }
     if (songs.empty() || (!finds.songs.empty() && songs.size() <= finds.songs[0].size() * 3 / 2)) continue;
     if (!finds.songs.empty()) finds.songs.clear(), finds.recipes.clear();
     finds.recipes.push_back(w.recipe), finds.songs.push_back(std::move(songs));

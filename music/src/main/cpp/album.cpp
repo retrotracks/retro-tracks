@@ -4,15 +4,19 @@
 #include "gamemusic/n64_music.h"
 #include "gamemusic/saturn_music.h"
 #include "gamemusic/loudness.h"
+#include "gamemusic/dc_dtpk.h"
+#include "gamemusic/dc_msb.h"
 #include "gamemusic/nds_sseq.h"
 #include "gamemusic/nw_seq.h"
 #include "gamemusic/jai_seq.h"
+#include "gamemusic/musyx.h"
 #include "packs/packs.h"
 #include "readers/answers.h"
 #include "readers/psadpcm.h"
 #include "readers/readers.h"
 #include "readers/nx_bgm.h"
 #include "readers/boards.h"
+#include "readers/dos.h"
 #include "readers/pico8.h"
 #include "readers/solutions.h"
 
@@ -761,7 +765,15 @@ private:
   std::vector<int> place_;
 };
 
+// While a scan only listens for a moment, a song may leave out what costs much and says little: the Dreamcast's echoes.
+thread_local int tListening = 0;
+struct Listening {
+  Listening() { ++tListening; }
+  ~Listening() { --tListening; }
+};
+
 void countNotes(Container& container, Track& track) {
+  const Listening here;
   Player player(container, track, false);
   if (!player.ok()) return;
   NoteMeter meter(player.sampleRate());
@@ -786,6 +798,7 @@ bool isTune(const Track& t, bool written, bool named) {
 
 Heard listen(Container& container, const Track& track, int seconds) {
   Heard heard;
+  const Listening here;
   Player player(container, track, false);
   if (!player.ok()) return heard;
   LoudnessMeter meter(player.sampleRate());
@@ -992,6 +1005,176 @@ void addJaiSequences(Container& container, const Entry& entry, std::vector<Track
   }
 }
 
+// Songs kept as notes in Factor 5's MusyX (GameCube). Its recordings always lie in a file of their own (.samp); the banks
+// and the songs are files too, or lie inside a pack: Nintendo's and Genius Sonority's archives, one great file of songs, a
+// game's program part. Songs in files of their own go under the disc's first sample file, those in a pack under the pack.
+const Entry* musyxSamples(Container& container) {
+  for (const Entry& e : container.files()) if (const std::string k = extensionOf(e.path); k == "samp" || k == "sam") return &e;
+  return nullptr;
+}
+std::vector<uint8_t> wholeEntry(Container& container, const Entry& e, int64_t most) {
+  std::vector<uint8_t> d;
+  if (e.size <= 0 || e.size > most) return d;
+  d.resize(size_t(e.size));
+  const auto s = container.open(e);
+  if (!s || !s->read(0, d.data(), d.size())) d.clear();
+  return d;
+}
+bool musyxPackKind(const std::string& kind) {
+  static const bool any = std::getenv("MUSYXALL") != nullptr;
+  if (any) return kind != "samp" && kind != "sam" && kind != "pool" && kind != "proj" && kind != "sdir" && kind != "song" && kind != "son" && kind != "sng";
+  return kind == "arc" || kind == "bin" || kind == "wad" || kind == "rel" || kind == "dat" || kind == "fsys" || kind == "slib" || kind == "info";
+}
+// Sets that belong to one scene each, with a sample file of the same name beside them (Skies of Arcadia Legends): hundreds,
+// and many hold the same songs.
+bool musyxScene(Container& container, const Entry& e) {
+  if (extensionOf(e.path) != "info") return false;
+  const std::string stem = e.path.substr(0, e.path.size() - 4);
+  return container.find(stem + "samp") != nullptr;
+}
+// (Such files are many: all but program parts show what they are at their beginning.)
+std::vector<uint8_t> musyxPack(Container& container, const Entry& e) {
+  const std::string kind = extensionOf(e.path);
+  if (e.size < 512 || e.size > (8 << 20) || (kind == "info" && !musyxScene(container, e))) return {};
+  if (kind != "rel" && kind != "mmf") {
+    std::vector<uint8_t> head(size_t(std::min<int64_t>(e.size, 8192)));
+    const auto s = container.open(e);
+    if (!s || !s->read(0, head.data(), head.size())) return {};
+    bool looks = std::memcmp(head.data(), "FSYS", 4) == 0;
+    for (size_t o = 0; !looks && o + 48 <= head.size(); o += 4) {
+      if (head[o] || head[o + 1]) continue;
+      looks = musyxProject(&head[o], size_t(e.size) - o) || (o + 0x118 <= head.size() && !head[o + 2] && (head[o + 3] == 0x18 || head[o + 3] == 0x58) && musyxNotes(&head[o], size_t(e.size) - o));
+    }
+    if (!looks) return {};
+  }
+  return wholeEntry(container, e, 8 << 20);
+}
+std::string stemOf(const std::string& path) {
+  const size_t from = path.rfind('/') + 1, dot = path.rfind('.');
+  return path.substr(from, dot == std::string::npos || dot < from ? std::string::npos : dot - from);
+}
+// The sample file a bank belongs to: the one as long as its directory says, of the same name if there are several.
+void musyxRecordings(Container& container, std::vector<MusyxBank>& banks) {
+  for (MusyxBank& b : banks) {
+    if (b.samples) continue;
+    const int64_t want = musyxExtent(b.directory);
+    const Entry* best = nullptr;
+    for (const Entry& e : container.files()) {
+      if (const std::string k = extensionOf(e.path); k != "samp" && k != "sam") continue;
+      if (e.size < want || e.size > want + 4096) continue;
+      const std::string own = b.name.substr(b.name.rfind('/') + 1);
+      if (!best || (stemOf(e.path) == own && stemOf(best->path) != own) || (stemOf(best->path) != own && e.size < best->size)) best = &e;
+    }
+    if (best) b.samples = container.open(*best);
+  }
+  banks.erase(std::remove_if(banks.begin(), banks.end(), [](const MusyxBank& b) { return !b.samples; }), banks.end());
+}
+std::shared_ptr<MusyxArchive> musyxArchive(Container& container, const Entry& entry) {
+  const std::string key = "musyx:" + entry.path;
+  {
+    std::lock_guard<std::mutex> lock(container.noteLock);
+    if (const auto it = container.notes.find(key); it != container.notes.end()) return std::static_pointer_cast<MusyxArchive>(it->second);
+  }
+  const Entry* first = musyxSamples(container);
+  const std::string own = extensionOf(entry.path);
+  std::shared_ptr<MusyxArchive> archive;
+  if (first && (first->path == entry.path || musyxPackKind(own))) {
+    MusyxParts parts;
+    if (first->path == entry.path) {
+      for (const Entry& e : container.files()) {
+        const std::string kind = extensionOf(e.path);
+        if (kind != "song" && kind != "sng" && kind != "son") continue;
+        MusyxNotes n;
+        n.data = wholeEntry(container, e, 4 << 20);
+        if (!musyxNotes(n.data.data(), n.data.size())) continue;
+        n.name = stemOf(e.path), n.folder = e.path.substr(0, e.path.rfind('/') + 1);
+        parts.songs.push_back(std::move(n));
+      }
+    } else {
+      const std::vector<uint8_t> pack = musyxPack(container, entry);
+      if (!pack.empty()) parts = musyxParts(pack, stemOf(entry.path));
+      musyxRecordings(container, parts.banks);
+    }
+    if (!parts.songs.empty() && parts.banks.empty()) {
+      for (const Entry& e : container.files()) {
+        const std::string kind = extensionOf(e.path);
+        if (kind == "proj" || kind == "pro") {
+          MusyxBank b;
+          b.project = wholeEntry(container, e, 4 << 20);
+          if (!musyxProject(b.project.data(), b.project.size())) continue;
+          const std::string stem = e.path.substr(0, e.path.size() - kind.size());
+          const bool brief = kind == "pro";
+          const Entry* pool = container.find(stem + (brief ? "poo" : "pool"));
+          const Entry* directory = container.find(stem + (brief ? "sdi" : "sdir"));
+          const Entry* samples = container.find(stem + (brief ? "sam" : "samp"));
+          if (!pool || !directory) continue;
+          b.name = stem.substr(0, stem.size() - 1), b.pool = wholeEntry(container, *pool, 16 << 20), b.directory = wholeEntry(container, *directory, 16 << 20);
+          if (samples) b.samples = container.open(*samples);
+          parts.banks.push_back(std::move(b));
+        } else if (kind == "mmf" || kind == "fsys" || kind == "arc") {
+          if (kind == "fsys" && lowerCase(stemOf(e.path)).find("common") == std::string::npos) continue;
+          // (One beside a sample file of its name: Resident Evil Zero.)
+          const std::string stem = e.path.substr(0, e.path.size() - kind.size());
+          if (kind == "arc" && !container.find(stem + "sam") && !container.find(stem + "samp")) continue;
+          for (MusyxBank& b : musyxParts(musyxPack(container, e), stemOf(e.path)).banks) parts.banks.push_back(std::move(b));
+        }
+      }
+      musyxRecordings(container, parts.banks);
+    }
+    if (!parts.banks.empty() && !parts.songs.empty()) archive = openMusyx(std::move(parts.banks), std::move(parts.songs));
+  }
+  if (own == "info") return archive;  // (Too many to keep.)
+  std::lock_guard<std::mutex> lock(container.noteLock);
+  return std::static_pointer_cast<MusyxArchive>(container.notes.emplace(key, std::move(archive)).first->second);
+}
+// Of the scenes' songs, which scene is the first with each.
+using MusyxScenes = std::map<uint64_t, std::string>;
+std::shared_ptr<MusyxScenes> musyxScenes(Container& container) {
+  static std::mutex one;
+  std::lock_guard<std::mutex> alone(one);
+  {
+    std::lock_guard<std::mutex> lock(container.noteLock);
+    if (const auto it = container.notes.find("musyx scenes"); it != container.notes.end()) return std::static_pointer_cast<MusyxScenes>(it->second);
+  }
+  auto first = std::make_shared<MusyxScenes>();
+  for (const Entry& e : container.files()) {
+    if (!musyxScene(container, e)) continue;
+    if (scanStopped()) return first;
+    for (const MusyxNotes& n : musyxParts(musyxPack(container, e), "").songs) first->emplace(musyxPrint(n.data), e.path);
+  }
+  std::lock_guard<std::mutex> lock(container.noteLock);
+  container.notes.emplace("musyx scenes", first);
+  return first;
+}
+bool addMusyxSongs(Container& container, const Entry& entry, std::vector<Track>& tracks) {
+  const std::string kind = extensionOf(entry.path);
+  if (kind != "samp" && kind != "sam" && !musyxPackKind(kind)) return false;
+  const auto archive = musyxArchive(container, entry);
+  if (!archive) return false;
+  const auto scenes = kind == "info" ? musyxScenes(container) : nullptr;
+  std::set<uint64_t> here;
+  for (const MusyxSong& q : musyxSongs(*archive)) {
+    if (scanStopped()) return true;
+    if (scenes) {
+      const auto it = scenes->find(q.print);
+      if ((it != scenes->end() && it->second != entry.path) || !here.insert(q.print).second) continue;
+    }
+    addSequence(MusyxPlayer(archive, q.index, 0, 0), entry, q.index + 1, tidy(q.name), MusyxPlayer::kRate, "MusyX sequence", tracks);
+  }
+  return true;
+}
+class MusyxPack : public PackPlayer {
+public:
+  explicit MusyxPack(std::unique_ptr<MusyxPlayer> p) : p_(std::move(p)) {}
+  int rate() const override { return MusyxPlayer::kRate; }
+  int render(int16_t* stereo, int frames) override { return p_->render(stereo, frames); }
+  void seek(int64_t sample) override { p_->seek(sample); }
+  int64_t position() const override { return p_->position(); }
+
+private:
+  std::unique_ptr<MusyxPlayer> p_;
+};
+
 // A JAudio song for the player, through the same doors as the music packs.
 class JaiPack : public PackPlayer {
 public:
@@ -1022,6 +1205,16 @@ void addCartridge(Container& container, const Entry& entry, std::vector<Track>& 
     if (scanStopped()) return;
     addSequence(N64Player(rom, song, 0, 0), entry, song.number, song.title, N64Player(rom, song, 0, 0).rate(), "N64 sequence", tracks);
   }
+  int number = 0, sounds = 0;
+  for (const N64Stream& s : n64Streams(*rom)) {
+    RawSound raw;
+    raw.offset = s.at, raw.size = s.size, raw.codec = 'v', raw.rate = s.rate, raw.count = s.samples, raw.coefAt = s.book;
+    if (s.loopStart >= 0) raw.loopStart = s.loopStart, raw.loopEnd = s.samples;
+    const bool music = double(s.samples - std::max<int64_t>(0, s.loopStart)) / s.rate >= 5;
+    tracks.push_back(rawTrack(entry.path, raw, (music ? "Song " : "Sound ") + std::to_string(music ? ++number : ++sounds)));
+    tracks.back().music = music;
+    tracks.back().about = music ? "music" : "sfx";  // (nothing else in the cartridge says so)
+  }
 }
 
 // A PICO-8 cart's songs, each by the pattern it begins with.
@@ -1043,6 +1236,90 @@ void addPico(Container& container, const Entry& entry, std::vector<Track>& track
     t.music = s.notes >= 4 && (s.loop >= 0 ? s.seconds - s.loop >= 3 || s.loop >= 20 : s.seconds >= 7.5);
     tracks.push_back(std::move(t));
   }
+}
+
+// The same melody again, arranged for another sound card? Three quarters and more of the shorter one's notes, each within a
+// tenth of a second; both lists are in order.
+bool sameMelody(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+  const auto& few = a.size() < b.size() ? a : b;
+  const auto& many = a.size() < b.size() ? b : a;
+  if (few.size() < 16) return false;
+  size_t same = 0, missed = 0;
+  for (const uint32_t n : few) {
+    bool found = std::binary_search(many.begin(), many.end(), n) || std::binary_search(many.begin(), many.end(), n + 128) || (n >= 128 && std::binary_search(many.begin(), many.end(), n - 128));
+    if (found) ++same;
+    else if (++missed * 5 > few.size()) return false;
+  }
+  return same * 5 >= few.size() * 4;
+}
+
+// Rage's DOS games have every song once for each sound card, told apart by two letters of the names, and Little Big
+// Adventure in two archives: the version for General MIDI, or else the richest there is. -1: not such a song.
+int cardOf(const Track& t, std::string& name) {
+  const std::string file = lowerCase(baseName(t.file)), ending = extensionOf(t.file);
+  if (ending == "hqr" && t.codec == "XMI sequence") return file.rfind("midi_mi", 0) == 0 ? 0 : file.rfind("midi_sb", 0) == 0 ? 5 : -1;
+  if (ending != "snd" || t.codec != "MIDI sequence") return -1;
+  static const char* const cards[] = {"gm", "sc", "aw", "gr", "gu", "sb", "la"};
+  const size_t at = file.rfind("pd", 0) == 0 ? 2 : 0;
+  for (int i = 0; i < 7; ++i) if (file.compare(at, 2, cards[i]) == 0) { name = file.substr(at + 2); return i; }
+  return -1;
+}
+
+// A DOS game's songs, in whatever files they lie: notes for the sound card's chip, tracker modules, recordings.
+void addDos(Container& container, std::vector<Track>& tracks, std::set<std::string>& read) {
+  size_t recordings = 0;
+  std::set<uint64_t> tunes;
+  struct Heard { std::vector<uint32_t> melody; double seconds; size_t track; bool roland; };
+  std::vector<Heard> heard;
+  // (Some keep their songs once for each sound card, in folders named after them: the ones for our card's chip then.)
+  std::set<std::string> forChip;
+  const auto twice = [](const std::string& path, std::initializer_list<const char*> cards) -> std::string {
+    const std::string low = lowerCase(path);
+    for (const char* card : cards) if (const size_t at = low.find("/" + std::string(card) + "/"); at != std::string::npos) return low.substr(0, at) + low.substr(at + 1 + std::strlen(card));
+    return {};
+  };
+  for (const Entry& entry : container.files()) if (auto name = twice(entry.path, {"sndblstr", "adlib", "sblaster", "opl", "fm"}); !name.empty()) forChip.insert(std::move(name));
+  for (const Entry& entry : container.files()) {
+    if (gCancel.load() || scanStopped()) return;
+    if (!forChip.empty() && forChip.count(twice(entry.path, {"gravis", "gus", "roland", "mt32", "gmidi", "speaker", "tandy"}))) continue;
+    allow(entry.size);
+    const auto songs = dosSongs(container, entry, [] { return gCancel.load() || scanStopped(); });
+    int number = 0;
+    for (const DosSong& s : songs) {
+      const bool recording = s.kind == "VOC" || s.kind == "WAV";
+      ++number;
+      if (recording && (s.seconds < 0.3 || ++recordings > 3000)) continue;
+      if (s.tune && !tunes.insert(s.tune).second) continue;
+      Track t;
+      t.file = s.file;
+      if (t.file == entry.path) read.insert(entry.path);
+      t.subsong = s.number + 1;
+      const std::string own = !s.name.empty() ? tidy(baseName(s.name)) + (s.parts > 1 ? " " + std::to_string(s.number + 1) : "") : tidy(baseName(entry.path)) + (songs.size() > 1 ? " " + std::to_string(number) : "");
+      t.title = s.title.size() >= 4 ? s.title : own;
+      t.sampleRate = s.rate, t.channels = recording ? s.channels : 2;
+      t.samples = std::llround(s.seconds * s.rate);
+      if (s.loop >= 0) t.loops = true, t.loopStart = std::llround(s.loop * s.rate), t.loopEnd = t.samples;
+      t.codec = s.kind + (recording ? " recording" : " sequence");
+      if (!recording) t.about = s.noise ? "sfx/noise" : s.notes >= 24 && s.seconds >= (s.loop >= 0 ? 12 : 20) ? "music" : "";
+      // (Many have each song once for every sound card: the version with the most notes stays, one for the
+      // MT-32 only when there is no other.)
+      std::string rest;
+      const bool alone = s.melody.size() < 16 || cardOf(t, rest) >= 0;
+      const auto again = alone ? heard.end() : std::find_if(heard.begin(), heard.end(), [&](const Heard& h) { return std::abs(h.seconds - s.seconds) < std::max(1.0, s.seconds * 0.03) && sameMelody(h.melody, s.melody); });
+      if (again != heard.end()) {
+        if (again->roland != s.roland ? again->roland : s.melody.size() * 10 > again->melody.size() * 11) tracks[again->track] = std::move(t), again->melody = s.melody, again->seconds = s.seconds, again->roland = s.roland;
+        continue;
+      }
+      if (!alone) heard.push_back({s.melody, s.seconds, tracks.size(), s.roland});
+      tracks.push_back(std::move(t));
+    }
+  }
+  int best = 99;
+  std::string name;
+  for (const Track& t : tracks) if (const int card = cardOf(t, name); card >= 0) best = std::min(best, card);
+  if (best == 99) return;
+  tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [&](const Track& t) { return cardOf(t, name) > best; }), tracks.end());
+  for (Track& t : tracks) if (name.clear(), cardOf(t, name) == best && !name.empty()) t.title = tidy(name.substr(0, name.rfind('.')));
 }
 
 void addPack(Container& container, const Entry& entry, std::vector<Track>& tracks) {
@@ -2018,6 +2295,35 @@ bool insideFile(Container& container, const std::string& path) {
   return false;
 }
 
+// The Dreamcast's songs kept as notes: sequence banks (dc_msb.cpp) and AM2's packs (dc_dtpk.cpp).
+bool addNotes(Container& container, const Entry& entry, const std::vector<MsbSong>& songs, std::vector<Track>& tracks) {
+  // (Shenmue has a tune again in the file of each place where it is heard. It is listed once.)
+  std::shared_ptr<std::map<uint64_t, std::string>> known;
+  {
+    std::lock_guard lock(container.noteLock);
+    auto& note = container.notes["tunes listed"];
+    if (!note) note = std::make_shared<std::map<uint64_t, std::string>>();
+    known = std::static_pointer_cast<std::map<uint64_t, std::string>>(note);
+  }
+  for (const MsbSong& song : songs) {
+    const std::string here = entry.path + "#" + std::to_string(song.number);
+    if (song.notes && known->emplace(song.notes, here).first->second != here) continue;
+    Track track;
+    track.file = entry.path;
+    track.subsong = song.number + 1;
+    track.title = tidy(baseName(entry.path)) + (song.place.empty() ? "" : " " + song.place);
+    track.sampleRate = MsbPlayer::kRate;
+    track.channels = 2;
+    track.samples = song.length;
+    track.loops = song.loopEnd > song.loopStart && song.loopStart >= 0;
+    track.loopStart = song.loopStart, track.loopEnd = song.loopEnd;
+    track.codec = "Dreamcast sequence";
+    track.about = song.music ? "music" : song.maybe ? "" : "sfx/sequence";
+    tracks.push_back(std::move(track));
+  }
+  return !songs.empty();
+}
+
 } // namespace
 
 // A Saturn disc with Sega's sound driver: its songs, played by the driver itself (saturn_music.cpp).
@@ -2203,11 +2509,16 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
   std::string engine;
   const bool named = !known && ps2 && ps2Named(container, tracks, &engine);
   if (ps2 && !named && !known) ps2Scores(container, tracks);
-  if (!album && !named && !known && container.image() && psxDisc(container)) psxSongs(container, tracks);
+  std::vector<std::pair<int64_t, int64_t>> instruments;
+  if (!album && !named && !known && container.image() && psxDisc(container)) psxSongs(container, tracks, &instruments);
   // A CD-i disc: its files hold sound sectors whatever they are called (see xaIndex).
   const bool cdi = std::strcmp(container.format(), "CD-i") == 0;
   // A Saturn disc's songs for Sega's sound driver (its CD music and streams are found below as for any disc).
   if (!album && !known && !named) addSaturn(container, tracks);
+  const bool musyx = !album && musyxSamples(container);
+  const bool dos = !album && isDos(container);
+  std::set<std::string> dosRead;
+  if (dos) addDos(container, tracks, dosRead);
   for (int at = 0; at < total && !named; ++at) {
     const Entry& entry = files[size_t(at)];
     // Finding is the first nine tenths of the work, listening the rest.
@@ -2218,6 +2529,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     // 26,000 sound files, and half of them were smaller than the 400th largest.)
     if (const auto flood = least.find(kind); flood != least.end() && entry.size < flood->second && hintOf(entry.path) != Hint::Music) continue;
     if (known && !solutionWants(*known, entry.path)) continue;
+    if (dos && (dosRead.count(entry.path) || (kind != "wav" && kind != "ogg" && kind != "mp3" && kind != "flac" && kind != "aif" && kind != "aiff"))) continue;
     if (const char* as = album ? nullptr : saturnDisguise(container, entry); as && !(kind.size() == 1 && kind[0] >= '0' && kind[0] <= '9')) {
       // (Sankyo Fever's .ZZZ are AIFF.)
       char place[64];
@@ -2245,6 +2557,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       addNwSequences(container, entry, tracks);
     } else if (jaiSetup(entry)) {
       addJaiSequences(container, entry, tracks);
+    } else if (musyx && addMusyxSongs(container, entry, tracks)) {
     } else if (kind == "gba") {
       addSongs(container, entry, tracks);
       // (Few or none: the game may mix its music itself. Then it has to play it.)
@@ -2264,6 +2577,8 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     } else if (!album && nxRulesFile(entry.path)) {
       addNxSongs(container, entry, tracks);
     } else if (!album && gameCubeStreams(container, entry, tracks)) {
+    } else if (!album && msbFile(entry.path) && addNotes(container, entry, msbSongs(container, entry), tracks)) {
+    } else if (!album && isDreamcast(container) && dtpkFile(container, entry) && addNotes(container, entry, dtpkSongs(container, entry), tracks) && kind != "afs") {
     } else if (!album && dreamcastStreams(container, entry, tracks)) {
     } else if (ps2 && (kind == "bin" || (kind.size() == 3 && kind[1] == 'n' && kind[2] == 's')) && koeiStreams(container, entry, tracks)) {
     } else if (!album && kind.size() == 1 && kind[0] >= '0' && kind[0] <= '9' && entry.size >= 0x800 && aiffInside(container, entry)) {
@@ -2418,6 +2733,13 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       notes.tracks(container, tracks);
       std::erase_if(unnamed, [&](const PsFound& f) { return notes.covers(f.file, f.at.start, f.at.end); });
     }
+    if (!instruments.empty()) {
+      std::erase_if(unnamed, [&](const PsFound& f) {
+        const Entry* e = container.find(f.file);
+        const int64_t at = e ? e->offset + f.at.start : 0, end = e ? e->offset + f.at.end : 0;
+        return std::any_of(instruments.begin(), instruments.end(), [&](const auto& i) { return std::min(end, i.second) - std::max(at, i.first) > (end - at) / 2; });
+      });
+    }
     if (ps2) koeiLying(container, unnamed, tracks);
     if (!unnamed.empty()) {
       // The longest of a great many: the rest is talk.
@@ -2562,7 +2884,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       // (More than half an hour of samples in one go: a commentator's lines. VR Soccer.)
       if (t.play > 1800 && hint != Hint::Music && t.channels <= 2 && hasSuffix(t.file, "g.genh")) t.music = false;
       if (t.music) {
-        const Heard heard = listen(container, t, 30);
+        const Heard heard = listen(container, t, t.codec == "Dreamcast sequence" ? 12 : 30);
         if (heard.silent) continue;
         t.gain = heard.gain, t.tone = float(heard.tone);
         if (heardBefore(t)) continue;
@@ -2572,12 +2894,15 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
         // ("Song" is what a nameless one is called here: no sign of music.)
         if ((hint != Hint::Music || (t.title == "Song" && hintOf(t.file) != Hint::Music)) && !round && heard.pauses > (t.loops ? alike[folderOf(t.file) + "|" + extensionOf(t.file)] > 60 ? 0.05 : 0.1 : 0.2) && heard.sides < 0.05) t.music = false;
         // Wind, rain, an engine: long loops like music's, without a single note.
+        // (The scenes of Skies of Arcadia Legends keep their wind, engines and footsteps as notes too; its songs are all below -1.2.)
+        if (t.tone > -1.2 && t.codec == "MusyX sequence" && hasSuffix(t.file, ".info")) t.music = false;
         if (t.tone > kNoise && (t.file.find("/@score~notes~") != std::string::npos || (hint != Hint::Music && !written))) t.music = false;
       } else if (lowerCase(t.title).find("dummy") != std::string::npos || lowerCase(t.title).find("silen") != std::string::npos) {
         continue;
       }
     }
-    if (!t.music && t.play >= 2 && t.play < 45 && !tParts.count(t.file) && !tLoose.count(t.file)) {
+    // (A Dreamcast's sequence of one key or three was told from its notes to be an effect.)
+    if (!t.music && t.play >= 2 && t.play < 45 && !tParts.count(t.file) && !tLoose.count(t.file) && t.about != "sfx/sequence") {
       const bool chip = album || chipSongPath(t.file), written = chip || t.codec.find("sequence") != std::string::npos;
       const Hint hint = chip ? Hint::None : hintOf(!t.about.empty() ? t.about : written ? t.title : t.file);
       bool tune = false;
@@ -2678,6 +3003,8 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     if (a.file.find("/@score~notes~") != std::string::npos && b.file.find("/@score~notes~") != std::string::npos && a.title != b.title) return before(a.title, b.title);
     if (chipSongPath(a.file) && chipSongPath(b.file)) return false;  // (as they were found)
     if (a.file != b.file) return before(a.file, b.file);
+    // (A place's version of a song comes right behind the whole song.)
+    if (a.codec == b.codec && a.codec == "N64 sequence" && a.subsong % kPlaceVersion != b.subsong % kPlaceVersion) return a.subsong % kPlaceVersion < b.subsong % kPlaceVersion;
     return a.subsong < b.subsong;
   };
   std::stable_sort(music.begin(), music.end(), order);
@@ -2782,6 +3109,20 @@ private:
   std::unique_ptr<SaturnPlayer> p_;
 };
 
+// The same for a Dreamcast song kept as notes.
+template <class Notes>
+class NotesPack : public PackPlayer {
+public:
+  explicit NotesPack(std::unique_ptr<Notes> p) : p_(std::move(p)) {}
+  int rate() const override { return Notes::kRate; }
+  int render(int16_t* stereo, int frames) override { return p_->render(stereo, frames); }
+  void seek(int64_t sample) override { p_->seek(sample); }
+  int64_t position() const override { return p_->position(); }
+
+private:
+  std::unique_ptr<Notes> p_;
+};
+
 void Player::playAhead() {
   State& s = *state_;
   if (s.forever) return;
@@ -2836,6 +3177,16 @@ Player::Player(Container& container, const Track& track, bool loopForever) : sta
     if (!state_->pieces->ok()) state_->pieces.reset();
     return;
   }
+  if (msbFile(track.file) && track.subsong > 0) {
+    auto p = std::make_unique<MsbPlayer>(container, *entry, track.subsong - 1, loopForever ? 100000 : 2, 8.0, !tListening);
+    if (p->ok()) state_->pack = std::make_unique<NotesPack<MsbPlayer>>(std::move(p));
+    if (state_->pack) return;
+  }
+  if (track.subsong > 0 && isDreamcast(container) && dtpkFile(container, *entry)) {
+    auto p = std::make_unique<DtpkPlayer>(container, *entry, track.subsong - 1, loopForever ? 100000 : 2, 8.0, !tListening);
+    if (p->ok()) state_->pack = std::make_unique<NotesPack<DtpkPlayer>>(std::move(p));
+    if (state_->pack) return;
+  }
   if (kind == "sdat") {
     state_->sequence = std::make_unique<SseqPlayer>(container.open(*entry), track.subsong - 1, loopForever ? 100000 : 2, 8.0);
     if (!state_->sequence->ok()) state_->sequence.reset();
@@ -2852,6 +3203,17 @@ Player::Player(Container& container, const Track& track, bool loopForever) : sta
       if (p->ok()) state_->pack = std::make_unique<JaiPack>(std::move(p));
     }
     return;
+  }
+  if (track.subsong > 0 && (kind == "samp" || kind == "sam" || musyxPackKind(kind)) && musyxSamples(container)) {
+    if (auto archive = musyxArchive(container, *entry)) {
+      auto p = std::make_unique<MusyxPlayer>(std::move(archive), track.subsong - 1, loopForever ? 100000 : 2, 8.0);
+      if (p->ok()) state_->pack = std::make_unique<MusyxPack>(std::move(p));
+      return;
+    }
+  }
+  if (track.subsong > 0 && isDos(container)) {
+    state_->pack = openDosSong(container, *entry, track.subsong - 1, loopForever, tListening);
+    if (state_->pack) return;
   }
   if (picoCart(track.file)) {
     state_->pack = openPicoSong(container.open(*entry), track.subsong - 1, loopForever);

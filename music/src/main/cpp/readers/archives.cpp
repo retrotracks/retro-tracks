@@ -679,7 +679,7 @@ public:
         auto file = open(*parent);
         std::shared_ptr<Source> right;
         if (sound.codec == 'y' || sound.codec == 't') if (const Entry* other = find(rightSide(parent->path))) right = open(*other);
-        if (sound.codec == 'g') return openParts(*this, parent->path, sound);
+        if (sound.codec == 'g' || sound.codec == 'j') return openParts(*this, parent->path, sound);
         return !file ? nullptr : pieces.empty() ? openRaw(file, sound, right) : openJoined(file, pieces);
       }
     }

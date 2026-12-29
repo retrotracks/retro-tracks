@@ -460,7 +460,66 @@ std::string psxTitle(Container& disc, const std::string& said, const std::string
   return number.empty() || number == "0" ? name : name + " " + number;
 }
 
-void psxSongs(Container& container, std::vector<Track>& tracks) {
+// The head of a sound sector in a film of Square's (raw.cpp), at 128 or 256 in the sector.
+struct FilmHead { int64_t sector; uint32_t picture, pitch, size; int64_t skip; };
+bool filmHead(const uint8_t* p, int64_t at, FilmHead& h) {
+  const int64_t in = at & 2047;
+  if ((in != 128 && in != 256) || le32(p + 24) != 0x11 || le32(p + 8) || le32(p + 12)) return false;
+  h = {at / 2048, le32(p + 4), le32(p + 28), le32(p + 32), in == 128 ? 208 : 368};
+  return (h.pitch == 4096 && h.size == 1680) || (h.pitch == 4458 && (h.size == 1824 || h.size == 1840));
+}
+
+// Three seconds at least, of fifteen pictures each.
+void squareFilm(Source& disc, const FilmHead& h, int64_t step, int64_t pictures, std::vector<Track>& tracks) {
+  if (step < 2 || step > 32 || pictures < 45) return;
+  RawSound s;
+  s.codec = 'q', s.channels = 2, s.rate = h.pitch == 4096 ? 44100 : 48000, s.block = h.pitch == 4096 ? 1680 : 0;
+  s.offset = h.sector * 2048, s.period = step * 2048, s.skip = h.skip;
+  s.size = std::min(disc.size() - s.offset, (pictures - 1) * s.period + 4096);
+  int number = 1;
+  for (const Track& t : tracks) number += t.title.rfind("Film ", 0) == 0;
+  tracks.push_back(rawTrack(kWholeDisc, s, "Film " + std::to_string(number)));
+}
+
+// Those in a file of films, which isn't walked: from picture to picture, the end of each by halving.
+void squareFilmsIn(Source& disc, int64_t from, int64_t to, std::vector<Track>& tracks) {
+  const auto at = [&](int64_t sector, FilmHead& h) {
+    uint8_t p[2][36];
+    FilmHead right;
+    for (const int in : {128, 256}) {
+      if ((sector + 2) * 2048 > to || !disc.read(sector * 2048 + in, p[0], 36) || !disc.read(sector * 2048 + 2048 + in, p[1], 36)) return false;
+      if (le32(p[0]) == 0x4F414B41 && le32(p[1]) == 0x4F414B41 && filmHead(p[0], sector * 2048 + in, h) && filmHead(p[1], sector * 2048 + 2048 + in, right)) return h.picture == right.picture && h.pitch == right.pitch;
+    }
+    return false;
+  };
+  FilmHead first, h;
+  for (int64_t sector = from / 2048; at(sector, first) && !first.picture;) {
+    int64_t step = 2;
+    while (step <= 32 && !(at(sector + step, h) && h.picture == 1)) ++step;
+    if (step > 32) return;
+    int64_t good = 1, bad = (to / 2048 - sector) / step + 1;  // (picture `good` is there, `bad` is not)
+    while (bad - good > 1) {
+      const int64_t middle = (good + bad) / 2;
+      (at(sector + middle * step, h) && h.picture == uint32_t(middle) && h.pitch == first.pitch ? good : bad) = middle;
+    }
+    squareFilm(disc, first, step, good + 1, tracks);
+    sector += (good + 1) * step;
+  }
+}
+
+void squareFilms(Source& disc, const std::vector<FilmHead>& heads, std::vector<Track>& tracks) {
+  for (size_t i = 0; i + 1 < heads.size();) {
+    const auto pair = [&](size_t k) { return k + 1 < heads.size() && heads[k + 1].sector == heads[k].sector + 1 && heads[k + 1].picture == heads[k].picture && heads[k + 1].pitch == heads[k].pitch; };
+    if (!pair(i) || heads[i].picture) { ++i; continue; }
+    size_t end = i + 2;
+    const int64_t step = pair(end) ? heads[end].sector - heads[i].sector : 0;
+    while (pair(end) && heads[end].picture == heads[end - 2].picture + 1 && heads[end].pitch == heads[i].pitch && heads[end].sector == heads[end - 2].sector + step) end += 2;
+    squareFilm(disc, heads[i], step, int64_t(end - i) / 2, tracks);
+    i = end;
+  }
+}
+
+void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std::pair<int64_t, int64_t>>* instruments) {
   const auto disc = container.image();
   if (!disc || disc->size() > (int64_t(900) << 20)) return;
   const Places places(container);
@@ -471,6 +530,7 @@ void psxSongs(Container& container, std::vector<Track>& tracks) {
   std::vector<int64_t> akaoLists;  // (lists of sound effects)
   std::vector<Heart> heartSongs, heartBanks;
   std::vector<int64_t> hmpk;
+  std::vector<FilmHead> films;
   std::vector<int64_t> begins;  // where a sound may begin: sixteen empty bytes, then sound
   // Where films and long streams lie nothing is looked for.
   std::vector<std::pair<int64_t, int64_t>> skip;
@@ -563,6 +623,8 @@ void psxSongs(Container& container, std::vector<Track>& tracks) {
         bool good = false;
         for (const auto& b : h.head.banks) if (b.tones) { good = heartTones(piece(*disc, h.at + b.at + b.sounds, b.tones)); if (!good) break; }
         if (good) heartBanks.push_back(h);
+      } else if (FilmHead f; v == 0x4F414B41 && filmHead(&part[i], at + int64_t(i), f)) {
+        if (films.size() < 400000) films.push_back(f);
       } else if (v == 0x4F414B41) {  // "AKAO"
         const std::vector<uint8_t> head(part.begin() + std::ptrdiff_t(i), part.begin() + std::ptrdiff_t(i) + 96);
         const int kind = akaoKind(head);
@@ -592,6 +654,10 @@ void psxSongs(Container& container, std::vector<Track>& tracks) {
     }
   }
   const bool say = std::getenv("PSXSAY");
+  for (const auto& [from, to] : skip) squareFilmsIn(*disc, from, std::min(to, disc->size()), tracks);
+  std::erase_if(films, [&](const FilmHead& h) { return std::any_of(skip.begin(), skip.end(), [&](const auto& s) { return h.sector * 2048 >= s.first && h.sector * 2048 < s.second; }); });
+  squareFilms(*disc, films, tracks);
+  if (instruments) for (const Akao& a : akaoSets) instruments->push_back({a.at, a.at + a.size});
   if (say) std::fprintf(stderr, "psx: %zu banks, %zu songs, %zu places sounds may begin\n", banks.size(), songs.size(), begins.size());
   if (say) std::fprintf(stderr, "heart: %zu songs, %zu with banks\n", heartSongs.size(), heartBanks.size());
   if (!heartSongs.empty() && !heartBanks.empty()) heartTracks(container, *disc, heartSongs, heartBanks, tracks);

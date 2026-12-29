@@ -24,6 +24,9 @@ public:
   // Retro Tracks: a player that takes a whole cartridge into memory marks in here which pages of it it used (keep.cpp
   // asks for that). Null: nobody wants to know. To be asked for before reading.
   virtual std::shared_ptr<std::vector<uint8_t>> pages() { return nullptr; }
+  // Retro Tracks: a number that tells this content from any other, where that is cheaper than reading in it (a big file in a
+  // zip). 0: not known.
+  virtual uint64_t likeness() { return 0; }
 };
 constexpr int64_t kUsedPage = 256;
 

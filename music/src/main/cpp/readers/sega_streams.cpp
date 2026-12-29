@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 
 #include "readers.h"
 
@@ -278,6 +279,8 @@ int64_t trimmed(Source& file, int64_t from, int64_t size) {
   return 0;
 }
 
+} // namespace
+
 bool isDreamcast(Container& container) {
   std::lock_guard lock(container.noteLock);
   auto& note = container.notes["is dreamcast"];
@@ -291,8 +294,6 @@ bool isDreamcast(Container& container) {
   }
   return *std::static_pointer_cast<bool>(note);
 }
-
-} // namespace
 
 std::string rightSide(const std::string& path) {
   const size_t dot = path.rfind('.');
@@ -349,10 +350,105 @@ bool rayman(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
 
 } // namespace
 
+// Disney's Dinosaur cuts its songs into files that follow on to the sample, 5LAC1AA.RAW, 5LAC1AB.RAW and so on: the whole
+// song's files, from the first. Empty: not one of them.
+std::vector<const Entry*> letteredParts(Container& disc, const std::string& path) {
+  std::vector<const Entry*> parts;
+  const size_t dot = path.rfind('.');
+  if (dot == std::string::npos || dot < 3 || (path[dot - 2] | 32) != 'a' || !std::isalpha(uint8_t(path[dot - 1]))) return parts;
+  std::string name = path;
+  auto part = [&](char letter) { name[dot - 1] = letter; return disc.find(name); };
+  const char first = std::isupper(uint8_t(path[dot - 1])) ? 'A' : 'a';
+  char from = path[dot - 1];
+  while (from > first && part(char(from - 1))) --from;
+  for (char c = from; c <= first + 25; ++c) {
+    const Entry* e = part(c);
+    if (!e) break;
+    parts.push_back(e);
+  }
+  return parts;
+}
+
+// Its recordings have no header; how fast they go is said by one of them, three seconds of silence.
+bool dinosaur(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  const size_t slash = entry.path.rfind('/');
+  if (slash == std::string::npos) return false;
+  const std::string folder = entry.path.substr(0, slash + 1);
+  const Entry* silence = disc.find(folder + "SILENCE3SEC.RAW");
+  if (!silence || silence->size != 3 * 22050 * 4) return false;
+  if (entry.path.compare(slash + 1, 7, "SILENCE") == 0 || entry.path.compare(slash + 1, 4, "TEST") == 0) return true;
+  RawSound sound;
+  sound.codec = 's', sound.rate = 22050, sound.channels = 2, sound.block = 2, sound.size = entry.size / 4 * 4;
+  std::string title = titled(entry.path);
+  if (const auto parts = letteredParts(disc, entry.path); parts.size() > 1) {
+    if (parts[0]->path != entry.path) return true;  // (listed with the first)
+    sound.codec = 'j', sound.count = 0;
+    for (const Entry* e : parts) sound.count += e->size / 4;
+    title = titled(entry.path.substr(0, entry.path.rfind('.') - 2));
+  }
+  Track track = rawTrack(entry.path, sound, title);
+  const bool song = folder.find("MUSIQUES") != std::string::npos;
+  track.about = song && sound.samples() >= 10 * 22050 ? "music" : song ? "" : "sfx/ambience";
+  tracks.push_back(std::move(track));
+  return true;
+}
+
+// Street Fighter Alpha 3 has its songs as plain samples, 4 KB of each side in turn: P0000.BIN to P0330.BIN. Of some there is
+// a copy a quarter the size beside it (.DVI), which is how the disc is told.
+bool alpha3(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  const std::string& p = entry.path;
+  if (p.size() != 9 || p[0] != 'P' || p.find_first_not_of("0123456789ABCDEF", 1) != 5 || entry.size % 0x2000) return false;
+  const Entry *first = disc.find("P0000.BIN"), *copy = disc.find("P0000.DVI");
+  if (!first || !copy || first->size != copy->size * 4) return false;
+  const auto file = disc.open(entry);
+  if (!file) return false;
+  RawSound sound;
+  sound.codec = 's', sound.rate = 22050, sound.channels = 2, sound.block = 0x1000;
+  sound.size = (trimmed(*file, 0, entry.size) + 0x1FFF) & ~int64_t(0x1FFF);
+  // (A stage's song goes on to the last sample: it starts again. One that ends has silence behind it.)
+  if (sound.size == entry.size && sound.samples() >= 20 * sound.rate) sound.loopStart = 0, sound.loopEnd = sound.samples();
+  Track track = rawTrack(p, sound, titled(p));
+  if (sound.samples() >= 10 * sound.rate) track.about = "music";
+  tracks.push_back(std::move(track));
+  return true;
+}
+
+// Ready 2 Rumble Boxing: Round 2 has everything in one archive: "RAT", how many, and for each its name, its kind (8 letters
+// each), size, two dates and place. Kinds beginning with SDFX are 16-bit samples at 22,050 (DWAV the same as ADPCM).
+bool rumble(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  const auto file = disc.open(entry);
+  uint8_t h[16];
+  if (!file || !file->read(0, h, sizeof h) || std::memcmp(h, "RAT", 4)) return false;
+  auto le = [](const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
+  const uint32_t count = le(h + 8);
+  std::vector<uint8_t> list(size_t(count < 0x10000 ? count : 0) * 32);
+  if (list.empty() || !file->read(0x20, list.data(), list.size())) return false;
+  std::set<uint32_t> sizes;  // (some lie there under two names)
+  for (size_t i = 0; i < list.size(); i += 32) {
+    const uint8_t* e = &list[i];
+    const uint32_t size = le(e + 16), at = le(e + 28);
+    if (std::memcmp(e + 8, "SDFX", 4) || size < 5 * 22050 * 2 || int64_t(at) + size > entry.size || !sizes.insert(size).second) continue;
+    RawSound sound;
+    sound.codec = 's', sound.rate = 22050, sound.channels = 1, sound.offset = at, sound.size = size & ~1u;
+    std::string name;
+    for (int k = 0; k < 8 && e[k]; ++k) name += e[k] == '_' ? ' ' : char(e[k]);
+    if (name.compare(0, 2, "D ") == 0) name.erase(0, 2);
+    Track track = rawTrack(entry.path, sound, name);
+    const bool scene = name.compare(0, 3, "SU ") == 0 && name.back() == 'M' && size >= 20 * 22050 * 2;
+    if (scene || name.find("MUS") != std::string::npos || name.find("TUNE") != std::string::npos || name.find("AEROB") != std::string::npos) track.about = "music";
+    else if (name.find("MBI") != std::string::npos || name.find("CRWD") != std::string::npos) track.about = "sfx/voice";
+    tracks.push_back(std::move(track));
+  }
+  return true;
+}
+
 bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
   if (entry.size < 0x6000 || madeUp(entry.path) != std::string::npos || !isDreamcast(disc)) return false;
   const std::string kind = extensionOf(entry.path);
   if (kind == "dcz") return rayman(disc, entry, tracks);
+  if (kind == "raw" && dinosaur(disc, entry, tracks)) return true;
+  if (kind == "bin" && alpha3(disc, entry, tracks)) return true;
+  if (kind == "rat") return rumble(disc, entry, tracks);
   for (const char* no : {"dvi", "sfd", "adx", "afs", "wav", "pvr", "exe", "dll", "ttf", "bmp", "jpg", "mpg", "avi", "cpk", "ahx", "track", "wmv", "mlt", "mlk", "msb", "mpb", "osb", "kat", "sml"}) if (kind == no) return false;
   const auto file = disc.open(entry);
   if (!file) return false;
@@ -762,10 +858,19 @@ std::shared_ptr<Source> openParts(Container& disc, const std::string& path, cons
     }
   };
   auto parts = std::make_shared<Parts>();
-  parts->all = konamiParts(disc, path);
+  if (sound.codec == 'j') {
+    for (const Entry* e : letteredParts(disc, path)) {
+      KonamiPart p;
+      p.file = disc.open(*e), p.sound.size = e->size / 4 * 4;
+      if (!p.file) return nullptr;
+      parts->all.push_back(std::move(p));
+    }
+  } else {
+    parts->all = konamiParts(disc, path);
+  }
   for (const KonamiPart& p : parts->all) parts->total += p.sound.size;
   RawSound plain = sound;
-  plain.codec = 'b', plain.offset = 0, plain.size = parts->total;
+  plain.codec = sound.codec == 'j' ? 's' : 'b', plain.offset = 0, plain.size = parts->total;
   return plain.count > 0 && plain.count * 2 * plain.channels == parts->total ? openRaw(parts, plain) : nullptr;
 }
 

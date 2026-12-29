@@ -38,7 +38,10 @@ namespace {
 
 constexpr int kCyclesPerSample = 256;
 constexpr int kMemory = 512 << 10;
-constexpr int64_t kLargest = int64_t(4) << 20;  // bigger files are films and streams, not banks
+constexpr int64_t kLargest = int64_t(16) << 20;  // bigger files are mostly films and streams, not banks
+// A bigger one that is an archive with banks in it (Discworld, Pandemonium) is read in pieces: "FILE.DAT:3" is its fourth
+// 2 MB, with half a megabyte on either side (a bank's instruments stand beside its notes).
+constexpr int64_t kPiece = int64_t(2) << 20, kBeside = int64_t(512) << 10;
 
 uint16_t u16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
 
@@ -117,6 +120,7 @@ std::shared_ptr<std::vector<uint8_t>> unprs(const std::vector<uint8_t>& in, size
 }
 
 // A file of the disc, unpacked when it is a PRS one. Kept while the container is open.
+int64_t pieceStart(int64_t piece);
 std::shared_ptr<std::vector<uint8_t>> fileBytes(Container& container, const std::string& path) {
   const std::string key = "saturn file " + path;
   {
@@ -124,10 +128,17 @@ std::shared_ptr<std::vector<uint8_t>> fileBytes(Container& container, const std:
     if (auto found = container.notes.find(key); found != container.notes.end()) return std::static_pointer_cast<std::vector<uint8_t>>(found->second);
   }
   const Entry* entry = container.find(path);
+  int64_t piece = -1;
+  if (const size_t colon = path.rfind(':'); !entry && colon != std::string::npos && path.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
+    entry = container.find(path.substr(0, colon)), piece = std::atoll(path.c_str() + colon + 1);
+  }
   auto source = entry ? container.open(*entry) : nullptr;
-  if (!source || source->size() <= 0 || source->size() > kLargest) return nullptr;
-  auto bytes = std::make_shared<std::vector<uint8_t>>(size_t(source->size()));
-  if (!source->read(0, bytes->data(), bytes->size())) return nullptr;
+  if (!source || source->size() <= 0 || (piece < 0 && source->size() > kLargest)) return nullptr;
+  const int64_t from = piece < 0 ? 0 : pieceStart(piece);
+  const int64_t to = piece < 0 ? source->size() : std::min(source->size(), (piece + 1) * kPiece + kBeside);
+  if (from >= to) return nullptr;
+  auto bytes = std::make_shared<std::vector<uint8_t>>(size_t(to - from));
+  if (!source->read(from, bytes->data(), bytes->size())) return nullptr;
   if (kindOf(path) == "PRS") {
     auto unpacked = unprs(*bytes);
     if (!unpacked) return nullptr;
@@ -136,6 +147,19 @@ std::shared_ptr<std::vector<uint8_t>> fileBytes(Container& container, const std:
   std::lock_guard lock(container.noteLock);
   container.notes[key] = bytes;
   return bytes;
+}
+// A place in a big file as the place in its piece, and back: a song's path says where it is in the whole file.
+int64_t pieceStart(int64_t piece) { return std::max<int64_t>(0, piece * kPiece - kBeside); }
+void toPiece(Container& container, std::string& file, int64_t& at) {
+  const Entry* e = container.find(file);
+  if (!e || e->size <= kLargest || at < 0) return;
+  const int64_t piece = at / kPiece;
+  file += ":" + std::to_string(piece), at -= pieceStart(piece);
+}
+void toWhole(std::string& file, int64_t& at) {
+  const size_t colon = file.rfind(':');
+  if (colon == std::string::npos) return;
+  at += pieceStart(std::atoll(file.c_str() + colon + 1)), file.resize(colon);
 }
 void forget(Container& container, const std::string& path) {
   std::lock_guard lock(container.noteLock);
@@ -278,12 +302,13 @@ int tonBank(const uint8_t* b, size_t size, size_t o, size_t* reach = nullptr) {
   if (voices > 128 || o + m > size) return 0;
   size_t next = u16(b + o + 8);
   if (next < l || (next - l) % 4) return 0;
-  size_t far = 0;
+  size_t far = 0, some = 0;
   for (unsigned i = 0; i < voices; ++i) {
     const size_t at = u16(b + o + 8 + 2 * i);
     if (at != next || o + at + 4 > size) return 0;
-    const unsigned layers = b[o + at + 2] + 1u;
+    const unsigned layers = (b[o + at + 2] + 1u) & 0xFF;  // (FF: an empty voice, Discworld)
     if (layers > 128) return 0;
+    some += layers;
     next = at + 4 + 32 * layers;
     if (o + next > size) return 0;
     for (unsigned k = 0; k < layers; ++k) {
@@ -293,7 +318,7 @@ int tonBank(const uint8_t* b, size_t size, size_t o, size_t* reach = nullptr) {
       far = std::max(far, start + (end + 1) * (flags & 0x10 ? 1 : 2));
     }
   }
-  if (far > 0x80000) return 0;
+  if (!some || far > 0x80000) return 0;
   if (reach) *reach = o + std::max(far, next);
   return int(voices);
 }
@@ -304,41 +329,79 @@ bool isDriver(const uint8_t* b, size_t size) {
   return size >= 0x1100 && !std::memcmp(b, vectors, 8) && !std::memcmp(b + 0x400, table, 16);
 }
 
-// The driver's file: by its name first, then any small file that looks like it.
-std::string driverOf(Container& container) {
+// Versions 2.00 to 2.04 set their channels to full volume only when they are told to change the memory map; all others do
+// it when they start. (Without it every song on them is silent, or nearly.)
+bool wantsMap(const uint8_t* d, size_t size) {
+  for (size_t i = 0x1000; i + 8 < std::min<size_t>(size, 0x1100); ++i) {
+    if (std::memcmp(d + i, "er2.0", 5) == 0) return d[i + 5] >= '0' && d[i + 5] <= '7';
+  }
+  return false;
+}
+
+bool film(const Entry& e);
+bool skipped(const Entry& e) {
+  return e.size < 0x20 || e.size > kLargest || film(e);
+}
+bool film(const Entry& e) {
+  if (e.path.rfind("CD-DA/", 0) == 0) return true;
+  const std::string kind = kindOf(e.path);
+  for (const char* k : {"CPK", "MPG", "AVI", "MOV", "STR", "ADX", "AIF", "AIFF", "WAV", "PCM", "TXT", "DUK"}) if (kind == k) return true;
+  return false;
+}
+
+// Where the driver is: a file of its own (by its name first, then any small file that looks like it), else inside a
+// bigger one: Alone in the Dark has it in its archive, others in the program.
+struct Driver {
+  std::string file;
+  int64_t at = 0;
+};
+Driver driverOf(Container& container) {
   {
     std::lock_guard lock(container.noteLock);
-    if (auto found = container.notes.find("saturn driver"); found != container.notes.end()) return *std::static_pointer_cast<std::string>(found->second);
+    if (auto found = container.notes.find("saturn driver"); found != container.notes.end()) return *std::static_pointer_cast<Driver>(found->second);
   }
-  std::string found;
+  Driver found;
   // (Looking through the small files only on a Saturn disc.)
   bool saturn = false;
   if (auto image = container.image()) {
     uint8_t head[32];
     if (image->size() >= 32 && image->read(0, head, sizeof head)) saturn = !std::memcmp(head, "SEGA SEGASATURN", 15) || !std::memcmp(head + 16, "SEGA SEGASATURN", 15);
   }
-  for (int pass = 0; pass < (saturn ? 2 : 1) && found.empty(); ++pass) {
+  for (int pass = 0; pass < (saturn ? 2 : 1) && found.file.empty(); ++pass) {
     for (const Entry& e : container.files()) {
       const bool named = upper(baseOf(e.path)).rfind("SDDRV", 0) == 0;
       if (pass == 0 ? !named : (named || e.size < 0x3000 || e.size > 0x10000)) continue;
       auto source = container.open(e);
       uint8_t head[0x410];
       if (source && source->size() >= 0x1100 && source->read(0, head, sizeof head) && isDriver(head, 0x1100)) {
-        found = e.path;
+        found.file = e.path;
+        break;
+      }
+    }
+  }
+  // (Up to 200 MB of files are looked through for it, and at last the beginnings of the archives.)
+  int64_t left = saturn ? int64_t(200) << 20 : 0;
+  for (int pass = 0; pass < 2; ++pass) for (const Entry& e : container.files()) {
+    if (!found.file.empty() || left <= 0) break;
+    if (pass ? e.size <= kLargest || film(e) : skipped(e) || e.size < 0x3000) continue;
+    const int64_t last = std::min(e.size, int64_t(24) << 20);
+    left -= last;
+    auto source = container.open(e);
+    constexpr size_t kStep = size_t(1) << 20;
+    std::vector<uint8_t> part(kStep + 0x1100);
+    for (int64_t at = 0; source && at < last && at + 0x1100 <= source->size() && found.file.empty(); at += int64_t(kStep)) {
+      const size_t n = size_t(std::min<int64_t>(int64_t(part.size()), source->size() - at));
+      if (!source->read(at, part.data(), n)) break;
+      for (size_t o = 0; o + 0x1100 <= n; o += 2) {
+        if (part[o + 2] != 0xA0 || part[o + 6] != 0x10 || !isDriver(&part[o], n - o)) continue;
+        found.file = e.path, found.at = at + int64_t(o);
         break;
       }
     }
   }
   std::lock_guard lock(container.noteLock);
-  container.notes["saturn driver"] = std::make_shared<std::string>(found);
+  container.notes["saturn driver"] = std::make_shared<Driver>(found);
   return found;
-}
-
-bool skipped(const Entry& e) {
-  if (e.size < 0x20 || e.size > kLargest || e.path.rfind("CD-DA/", 0) == 0) return true;
-  const std::string kind = kindOf(e.path);
-  for (const char* k : {"CPK", "MPG", "AVI", "MOV", "STR", "ADX", "AIF", "AIFF", "WAV", "PCM", "TXT", "DUK"}) if (kind == k) return true;
-  return false;
 }
 
 struct Bank {
@@ -358,7 +421,7 @@ double covered(const uint8_t* b, size_t size, int voices, const Played& played, 
     if (voice >= voices) continue;
     const size_t at = u16(b + 8 + 2 * voice);
     if (at + 4 > size) continue;
-    const size_t layers = b[at + 2] + 1u;
+    const size_t layers = (b[at + 2] + 1u) & 0xFF;
     for (size_t k = 0; k < layers && at + 4 + 32 * (k + 1) <= size; ++k) {
       const uint8_t* layer = b + at + 4 + 32 * k;
       if (note < layer[0] || note > layer[1]) continue;
@@ -388,7 +451,9 @@ std::string SaturnSong::path() const {
   char text[96];
   std::snprintf(text, sizeof text, "/@score~saturn~%d~%llx~%llx~%llx~", song, (unsigned long long)seqAt, (unsigned long long)tonAt, (unsigned long long)tonSize);
   std::string all = seqFile + text + tonFile;
-  for (const Tone& t : more) {
+  std::vector<Tone> banks = more;
+  if (!driverFile.empty()) banks.push_back({kDriver, driverFile, driverAt, 0});
+  for (const Tone& t : banks) {
     std::snprintf(text, sizeof text, "*%x~%llx~%llx~", unsigned(t.number), (unsigned long long)t.at, (unsigned long long)t.size);
     all += text + t.file;
   }
@@ -415,19 +480,23 @@ bool saturnSongFrom(const std::string& path, SaturnSong& song) {
     Tone t;
     unsigned nr = 0;
     used = 0;
-    if (std::sscanf(one.c_str(), "%x~%llx~%llx~%n", &nr, &tonAt, &tonSize, &used) != 3 || used <= 0 || size_t(used) >= one.size() || nr > 15) return false;
+    if (std::sscanf(one.c_str(), "%x~%llx~%llx~%n", &nr, &tonAt, &tonSize, &used) != 3 || used <= 0 || size_t(used) >= one.size() || nr > unsigned(SaturnSong::kDriver)) return false;
     t.number = int(nr), t.at = int64_t(tonAt), t.size = int64_t(tonSize), t.file = one.substr(size_t(used));
-    song.more.push_back(std::move(t));
+    if (t.number == SaturnSong::kDriver) song.driverFile = t.file, song.driverAt = t.at;
+    else song.more.push_back(std::move(t));
     star = next;
   }
   return true;
 }
 
 bool saturnMeasure(Container& container, SaturnSong& song) {
-  auto seq = fileBytes(container, song.seqFile);
-  if (!seq || song.seqAt < 0 || size_t(song.seqAt) + 6 > seq->size()) return false;
-  const uint8_t* b = seq->data() + song.seqAt;
-  const size_t size = seq->size() - size_t(song.seqAt);
+  std::string file = song.seqFile;
+  int64_t start = song.seqAt;
+  toPiece(container, file, start);
+  auto seq = fileBytes(container, file);
+  if (!seq || start < 0 || size_t(start) + 6 > seq->size()) return false;
+  const uint8_t* b = seq->data() + start;
+  const size_t size = seq->size() - size_t(start);
   if (song.song < 0 || unsigned(song.song) >= u16(b) || size_t(2 + 4 * song.song + 4) > size) return false;
   const size_t at = be32(b + 2 + 4 * song.song);
   // (The file may have changed since it was listed.)
@@ -457,13 +526,13 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
     container.notes["saturn songs"] = std::make_shared<std::vector<SaturnSong>>(songs);
     return songs;
   };
-  if (driverOf(container).empty()) return keep();
+  const Driver driver = driverOf(container);
+  if (driver.file.empty()) return keep();
   std::vector<Bank> banks;
-  for (const Entry& e : container.files()) {
-    if (stop && stop()) return {};
-    if (skipped(e)) continue;
-    auto bytes = fileBytes(container, e.path);
-    if (!bytes) continue;
+  // The banks of a file, or of a piece of one: its songs from `from` to `to` (the others belong to the pieces beside it).
+  auto look = [&](const std::string& path, size_t from, size_t to) {
+    auto bytes = fileBytes(container, path);
+    if (!bytes) return false;
     const uint8_t* b = bytes->data();
     const size_t size = bytes->size();
     bool any = false;
@@ -473,7 +542,7 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
       if (first >= 1 && first <= 1024 && be32(b + o + 2) == 2 + 4 * first) {
         size_t reach = 0;
         if (const int n = seqBank(b, size, o, &reach)) {
-          banks.push_back({e.path, o, reach, n, false}), any = true;
+          if (o >= from && o < to) banks.push_back({path, o, reach, n, false}), any = true;
           o = (reach - 1) & ~size_t(1);
           continue;
         }
@@ -481,7 +550,7 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
       if (first >= 10 && !(first & 1) && first <= 264) {
         size_t reach = 0;
         if (const int n = tonBank(b, size, o, &reach); n >= (o ? 2 : 1)) {
-          banks.push_back({e.path, o, std::min(reach, size), n, true}), any = true;
+          banks.push_back({path, o, std::min(reach, size), n, true}), any = true;
           // (Past its voices only: its samples are not looked through.)
           const size_t voices = o + u16(b + o + 8 + 2 * (n - 1));
           o = std::max(o, voices) & ~size_t(1);
@@ -489,10 +558,18 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
         }
       }
     }
-    if (!any) forget(container, e.path);
+    if (!any) forget(container, path);
+    return any;
+  };
+  for (const Entry& e : container.files()) {
+    if (stop && stop()) return {};
+    if (!skipped(e)) look(e.path, 0, SIZE_MAX);
   }
+  auto pair = [&] {
+  songs.clear();
+  int numbered = 0;
   if (getenv("SATDEBUG")) {
-    std::fprintf(stderr, "saturn driver %s\n", driverOf(container).c_str());
+    std::fprintf(stderr, "saturn driver %s @%llx\n", driver.file.c_str(), (unsigned long long)driver.at);
     for (const Bank& k : banks) {
       std::fprintf(stderr, "  %s %s @%zx..%zx: %d", k.tone ? "TON" : "SEQ", k.file.c_str(), k.at, k.reach, k.count);
       if (auto bytes = k.tone ? nullptr : fileBytes(container, k.file)) {
@@ -594,17 +671,45 @@ std::vector<SaturnSong> saturnSongs(Container& container, const std::function<bo
       song.seqFile = sb.file, song.seqAt = int64_t(sb.at), song.song = i, song.songs = sb.count;
       song.tonFile = tone->file, song.tonAt = int64_t(tone->at), song.tonSize = int64_t(tonEnd - tone->at);
       for (const auto& [number, t] : chosen) song.more.push_back({number, t->file, int64_t(t->at), int64_t(endOf(t) - t->at)});
+      if (driver.at) song.driverFile = driver.file, song.driverAt = driver.at;
+      toWhole(song.seqFile, song.seqAt), toWhole(song.tonFile, song.tonAt);
+      for (SaturnSong::Tone& t : song.more) toWhole(t.file, t.at);
       if (!saturnMeasure(container, song)) continue;
       song.title = stemOf(sb.file);
-      if (sb.at) {
+      // (An archive's songs are numbered: a place in hundreds of megabytes says nothing.)
+      if (sb.file != song.seqFile) {
+        song.title = "Song " + std::to_string(++numbered);
+        songs.push_back(std::move(song));
+        continue;
+      }
+      if (song.seqAt) {
         char text[24];
-        std::snprintf(text, sizeof text, " %llX", (unsigned long long)sb.at);
+        std::snprintf(text, sizeof text, " %llX", (unsigned long long)song.seqAt);
         song.title += text;
       }
       if (sb.count > 1) song.title += " " + std::to_string(i + 1);
       songs.push_back(std::move(song));
     }
   }
+  };
+  pair();
+  // (Enough of them, and not only effects.)
+  if (songs.size() > 60 || std::count_if(songs.begin(), songs.end(), [](const SaturnSong& s) { return s.songs <= 8 && s.length > 15 * SaturnPlayer::kRate; }) >= 5) return keep();
+  int kept = 0;
+  for (const Entry& e : container.files()) {
+    if (e.size <= kLargest || film(e)) continue;
+    for (int64_t piece = 0; piece * kPiece < e.size && kept < 48; ++piece) {
+      if (stop && stop()) return {};
+      const size_t from = piece ? size_t(kBeside) : 0;
+      const size_t before = banks.size();
+      const std::string path = e.path + ":" + std::to_string(piece);
+      if (!look(path, from, from + size_t(kPiece))) continue;
+      // (Instruments without songs beside them are most often no instruments at all.)
+      if (std::any_of(banks.begin() + int64_t(before), banks.end(), [](const Bank& k) { return !k.tone; })) ++kept;
+      else banks.resize(before), forget(container, path);
+    }
+  }
+  if (kept) pair();
   return keep();
 }
 
@@ -755,8 +860,19 @@ SaturnPlayer::SaturnPlayer(std::vector<uint8_t> memory) : state_(std::make_uniqu
 SaturnPlayer::SaturnPlayer(Container& container, const SaturnSong& wanted, int loops, double fadeSeconds) : state_(std::make_unique<State>()) {
   SaturnSong song = wanted;
   if (!saturnMeasure(container, song)) return;
-  const std::string driverFile = driverOf(container);
-  auto driver = driverFile.empty() ? nullptr : fileBytes(container, driverFile);
+  toPiece(container, song.seqFile, song.seqAt), toPiece(container, song.tonFile, song.tonAt);
+  for (SaturnSong::Tone& t : song.more) toPiece(container, t.file, t.at);
+  // (Where it stands in a bigger file, the song's path says so: it need not be looked for again.)
+  Driver place;
+  if (!song.driverFile.empty()) place = {song.driverFile, song.driverAt};
+  else place = driverOf(container);
+  std::shared_ptr<std::vector<uint8_t>> driver;
+  if (const Entry* e = place.file.empty() ? nullptr : container.find(place.file)) {
+    if (auto source = container.open(*e); source && place.at >= 0 && place.at + 0x1100 <= source->size()) {
+      driver = std::make_shared<std::vector<uint8_t>>(size_t(std::min<int64_t>(0xA000, source->size() - place.at)));
+      if (!source->read(place.at, driver->data(), driver->size())) driver.reset();
+    }
+  }
   auto seq = fileBytes(container, song.seqFile), ton = fileBytes(container, song.tonFile);
   if (!driver || !seq || !ton || !isDriver(driver->data(), driver->size())) return;
   size_t seqEnd = 0;
@@ -804,7 +920,12 @@ SaturnPlayer::SaturnPlayer(Container& container, const SaturnSong& wanted, int l
   m[map + 8] = 0xFF;
   std::memset(&m[0x700], 0, 0x80);
   const uint8_t mixer[] = {0x87, 0, 0, 0}, volume[] = {0x05, 0, 0, 0x7F}, start[] = {0x01, 0, 0, 0, uint8_t(song.song), 0};  // (control, bank, song, priority)
-  std::memcpy(&m[0x700], mixer, 4), std::memcpy(&m[0x720], volume, 4), std::memcpy(&m[0x740], start, sizeof start);
+  size_t at = 0x700;
+  if (wantsMap(driver->data(), driver->size())) {
+    std::memcpy(&m[0xA000], &m[0x500], 0x100);  // (map 0 of the game's maps: the driver takes it from there)
+    m[at] = 0x08, at += 0x10;
+  }
+  std::memcpy(&m[at], mixer, 4), std::memcpy(&m[at + 0x20], volume, 4), std::memcpy(&m[at + 0x40], start, sizeof start);
   if (song.loopEnd > song.loopStart && song.loopStart >= 0) {
     if (loops < 100000) {
       state_->fadeFrom = song.loopStart + int64_t(std::max(1, loops)) * (song.loopEnd - song.loopStart);

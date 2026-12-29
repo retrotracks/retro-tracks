@@ -1,3 +1,4 @@
+#include "dos.h"
 #include "solutions.h"
 #include "answers.h"
 
@@ -58,7 +59,7 @@ bool sound(const std::vector<std::string>& parts) {
   for (const std::string& way : split(parts[6], '|')) {
     const size_t space = way.find(' ');
     const std::string kind = way.substr(0, space);
-    if (way == "scores" || way == "saturn") continue;
+    if (way == "scores" || way == "saturn" || way == "dos") continue;
     if (kind == "n64" && way.size() < 4000 && way.find('/') != std::string::npos) continue;  // (told for people: the cartridge is read whole)
     if (space == std::string::npos || way.size() < space + 3) return false;
     const auto in = split(way.substr(space + 1), ':');
@@ -394,7 +395,7 @@ const Solution* solutionFor(Container& container) {
       solution->kin = true;
       // Places inside a file are this release's own; names hold for all of them.
       for (const std::string& way : split(split(line, '\t')[6], '|'))
-        if (way != "scores" && way != "saturn" && way.rfind("engine ", 0) != 0 && way.rfind("files ", 0) != 0 && way.rfind("n64 ", 0) != 0) line.clear();
+        if (way != "scores" && way != "saturn" && way != "dos" && way.rfind("engine ", 0) != 0 && way.rfind("files ", 0) != 0 && way.rfind("n64 ", 0) != 0) line.clear();
     }
   }
   if (const auto parts = split(line, '\t'); parts.size() >= 7) {
@@ -519,13 +520,14 @@ bool followSolution(Container& container, const Solution& solution, std::vector<
         int number = 0;
         if (std::sscanf(place.c_str(), "%llx+%llx#%d", &at, &size, &number) < 2 || !size || at > uint64_t(entry->size) || size > uint64_t(entry->size) - at) return false;
         RawSound sound = shape;
-        sound.offset = int64_t(at), sound.size = int64_t(size), sound.guessed = true;
+        sound.offset = int64_t(at), sound.size = int64_t(size), sound.guessed = sound.codec != 'q';
+        if (sound.codec == 'q' && (sound.channels != 2 || sound.period < 4096 || sound.period % 2048 || sound.skip + std::max(sound.block, 1840 * !sound.block) > 2048 || sound.block % 16)) return false;
         // (A film without a picture says itself how long it is: its samples may have 8 bits.)
         if (sound.codec == 'f') {
           const auto film = container.open(*entry);
           if (!film || !filmSound(*film, sound)) return false;
         }
-        tracks.push_back(rawTrack(file, sound, (file == kWholeDisc ? std::string("Disc") : titled(file, sound.codec == 'y' || sound.codec == 't')) + (number ? " " + std::to_string(number) : "")));
+        tracks.push_back(rawTrack(file, sound, (sound.codec == 'q' ? std::string("Film") : file == kWholeDisc ? std::string("Disc") : titled(file, sound.codec == 'y' || sound.codec == 't')) + (number ? " " + std::to_string(number) : "")));
       }
     }
   }
@@ -560,9 +562,15 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
   for (const Track& t : tracks) {
     music += t.music && !t.jingle;  // (the short tunes are not counted: the numbers stay what they were)
     if (!engine.empty()) continue;
+    if (t.subsong > 0 && isDos(container)) {
+      way("dos");
+      continue;
+    }
     std::string path = t.file;
     if (hasSuffix(path, ".eapieces")) path.resize(madeUp(path));
-    const size_t mark = madeUp(path);
+    size_t mark = madeUp(path);
+    // (A song kept as a recording in a Nintendo 64 cartridge: the cartridge is read whole for it.)
+    if (mark != std::string::npos && mark >= 4 && path.compare(mark - 4, 4, ".n64") == 0) path.resize(mark), mark = std::string::npos;
     if (mark == std::string::npos && hasSuffix(path, ".n64")) {
       if (!order.empty()) continue;
       const Entry* entry = container.find(path);

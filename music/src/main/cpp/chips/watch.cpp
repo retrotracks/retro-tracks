@@ -145,6 +145,14 @@ void Watch::outside(uint16_t address, uint8_t value) {
   Place& p = places[address];
   if (p.value != value && !p.times++) p.first = now;
   p.value = value;
+  if (few && last_.any && last_.place != address && now >= last_.at && now - last_.at <= few) {
+    auto add = [&](uint16_t to, uint16_t at, uint8_t v) {
+      auto& list = places[to].beside;
+      if (v && list.size() < 3 && std::none_of(list.begin(), list.end(), [&](const Place::Beside& b) { return b.at == at && b.value == v; })) list.push_back({at, v});
+    };
+    add(last_.place, address, value), add(address, last_.place, last_.value);
+  }
+  last_.at = now, last_.place = address, last_.value = value, last_.any = true;
   if (goAt_ != now || goBase_ != (address & ~3)) goAt_ = now, goBase_ = address & ~3, go_ = 0;
   go_ |= uint8_t(1 << (address & 3)), goes_[address & 3] = value;
   if (go_ & (go_ - 1)) {
@@ -612,6 +620,7 @@ struct Search {
     if (r.poke) {
       const uint8_t was = m.peek(uint16_t(r.where));
       for (int i = 0; i < 4; ++i) if ((r.mapper >> i) & 1) m.poke(uint16_t((r.where & ~3u) + uint32_t(i)), r.registers[i]);
+      if (r.mapper & ChipRecipe::kBeside) m.poke(uint16_t(r.mapper >> 8), uint8_t(r.mapper >> 24));
       m.poke(uint16_t(r.where), uint8_t(number));
       if (r.once) {
         const double wait = r.every > 0 ? r.every * 0.9 : frame * 1.05;
@@ -622,7 +631,9 @@ struct Search {
     }
     uint8_t registers[kRegisters];
     std::memcpy(registers, r.registers, sizeof registers);
-    if (r.in < 8) registers[r.in] = uint8_t(number);
+    // (The NES has three registers: "7" is a place the number has to stand in, named by the next two. Rare's later games.)
+    if (r.in == 7 && m.registers() == 3) m.poke(uint16_t(registers[3] | registers[4] << 8), uint8_t(number));
+    else if (r.in < 8) registers[r.in] = uint8_t(number);
     else m.place(registers, r.in, number);
     uint64_t most = uint64_t(patience * second);
     if (const auto l = lasted.find(r.where); l != lasted.end()) most = std::max(most, std::min(uint64_t(6 * second), l->second + l->second / 3 + uint64_t(0.3 * second)));
@@ -1063,6 +1074,8 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
   }
   // Who else writes there? And every note of the game as it is.
   watch.look = told ? Watch::Look::Told : Watch::Look::Callers, watch.fresh(), watch.calls.clear();
+  // (A Famicom's two or three steps. Elsewhere the ways there are do without.)
+  if (m.registers() == 3) watch.few = uint64_t(16 * second / 1789773.0) + 1;
   m.power();
   std::vector<uint64_t> heard;
   std::array<std::vector<uint16_t>, 8> game;
@@ -1145,6 +1158,17 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
       }
     }
   }
+  if (m.registers() == 3) for (const auto& [function, c] : watch.callers) {
+    // (A Famicom: the number may wait in a place the function reads first. Rare's later games ask so.)
+    if (c.holds || c.frames.empty() || c.times > 60) continue;
+    for (const int place : m.asksAt(function)) {
+      ChipRecipe r = base;
+      r.where = function, r.in = 7, r.mapper = c.frames[0].mapper;
+      std::memcpy(r.registers, c.frames[0].registers, kRegisters);
+      r.registers[3] = uint8_t(place), r.registers[4] = uint8_t(place >> 8);
+      tries.push_back({r, std::max(int(m.handed(uint32_t(place), -1).size()), 3), c.times});
+    }
+  }
   if (m.wideTables()) for (const auto& [function, c] : watch.callers) {
     // Written in C: the number lies on the stack, as a long word or as a short one.
     if (c.holds || c.frames.empty() || c.times > 4000 || (told && (c.times > 400 || c.handed > uint32_t(c.times) * 64))) continue;
@@ -1175,6 +1199,11 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     tries.push_back({r, named, p.times, {p.value}});
     r.once = true;
     tries.push_back({r, named, p.times, {p.value}});
+    for (const Watch::Place::Beside& b : p.beside) {
+      r.once = false, r.mapper = ChipRecipe::kBeside | uint64_t(b.at) << 8 | uint64_t(b.value) << 24;
+      std::memset(r.registers, 0, sizeof r.registers);
+      tries.push_back({r, named, p.times, {p.value}});
+    }
   }
   std::stable_sort(tries.begin(), tries.end(), [](const Try& a, const Try& b) { return std::min(a.named, 40) != std::min(b.named, 40) ? a.named > b.named : a.times < b.times; });
   const std::vector<Try>& all_ = tries;
@@ -1399,7 +1428,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     };
     auto count = [&](Good& g) {
       g.music = g.named = g.native = 0, g.full.clear();
-      std::vector<int> named = search.handed(g.recipe);
+      std::vector<int> named = g.recipe.in == 7 && m.registers() == 3 ? m.handed(uint32_t(g.recipe.registers[3] | g.recipe.registers[4] << 8), -1) : search.handed(g.recipe);
       const std::set<int> names(named.begin(), named.end());
       // (A place where the player itself counts gives the same few tunes, each from many points: those count once.)
       std::vector<Heard> tunes;
@@ -1484,7 +1513,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
       for (const int v : t.seen) probe(v + 1, 8), probe(v - 1, 8);
       if (top > 128) for (const int v : {129, 130, 132, 137, 145}) probe(v, 32);
       for (const int v : {1, 2, 3, 5, 8, 17, 32, 64}) probe(v, 32);
-      const std::vector<int> named = search.handed(r);
+      const std::vector<int> named = r.in == 7 && m.registers() == 3 ? m.handed(uint32_t(r.registers[3] | r.registers[4] << 8), -1) : search.handed(r);
       for (size_t i = 0; i < named.size() && i < 8; ++i) probe(named[i * named.size() / std::min<size_t>(8, named.size())], 32);
       for (const int v : probes) {
         if (enough()) break;

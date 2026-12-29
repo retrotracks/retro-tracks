@@ -329,7 +329,9 @@ class MusicEngine(private val context: Context, private val name: String, privat
                 }
                 if (queued >= most) {
                     // Enough for a while. Out of sight: until most of it is used up, or the next song begins to be heard.
-                    var ms = if (fade < 1f || !play) 12L else if (far) (queued - (rate * LOW).toLong()) * 1000 / rate else BLOCK * 3000L / rate
+                    var ms = if (fade < 1f || !play) 12L else if (far) (queued - (rate * LOW).toLong()) * 1000 / rate
+                        // (At a low rate three blocks are longer than all that is ready: never past half of it, or the sound breaks off.)
+                        else minOf(BLOCK * 3000L, queued * 500) / rate
                     if (marks.size > 1) ms = minOf(ms, (marks[1].frame - head()) * 1000 / rate + 4)
                     if (far && making > 0) thrifty = made.toDouble() / rate / (making / 1e9) > (if (thrifty) 3.0 else 12.0)
                     made = 0; making = 0

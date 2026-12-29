@@ -96,7 +96,7 @@ bool zipEntries(Source& image, std::vector<ZipEntry>& entries);
 std::shared_ptr<Source> openZipEntry(const std::shared_ptr<Source>& image, const ZipEntry& entry, const std::string& id);
 // The first `want` bytes of something deflated that lies at `at`; fewer when it ends before.
 std::vector<uint8_t> inflated(Source& packed, int64_t at, int64_t size, size_t want);
-std::unique_ptr<Container> openZipFiles(const std::shared_ptr<Source>& image, const std::string& id);
+std::unique_ptr<Container> openZipFiles(const std::shared_ptr<Source>& image, const std::string& id, const char* format = "Zip");
 
 // The same files, and those inside the archives among them (AFS, CPK, CVM, Wwise packages).
 // Sound files lying unlisted inside a bigger file, found by how they begin: their names, for Container::find. Null `more`
@@ -131,7 +131,8 @@ std::shared_ptr<Ps2Score> foundScore(Container& disc, const std::string& file, c
 // PlayStation 1 songs kept as notes, anywhere on the disc (psx.cpp), and what such a song is called.
 bool psxDisc(Container& disc);
 std::vector<uint8_t> squareUnpacked(const std::vector<uint8_t>& packed);
-void psxSongs(Container& disc, std::vector<Track>& tracks);
+// (`instruments`: where on the disc Square's sets of instruments lie, which are no sounds of their own.)
+void psxSongs(Container& disc, std::vector<Track>& tracks, std::vector<std::pair<int64_t, int64_t>>* instruments = nullptr);
 std::string psxTitle(Container& disc, const std::string& said, const std::string& number);
 
 std::unique_ptr<Container> withArchives(std::unique_ptr<Container> base);
@@ -191,7 +192,9 @@ struct RawSound {
                                  // a = Dreamcast ADPCM (block 0 with two channels: a nibble each); y and t = as a and s, the
                                  // right side in a file of its own beside this one (rightSide); f = the sound of Sega's
                                  // FILM, a file of its own (filmSound); g = b, going on in the files beside this one
-                                 // that end in the next numbers (openParts)
+                                 // that end in the next numbers (openParts); j = s, going on in those that end in the next
+                                 // letters; v = the Nintendo 64's packed samples (coefAt: where their code book is);
+                                 // q = the sound of Square's films on the PlayStation (block 0: at 48,000 Hz)
   int rate = 44100, channels = 1;
   int block = 0;                 // bytes of one channel before the next one's turn
   int64_t period = 0, skip = 0;  // of every `period` bytes the first `skip` are something else
@@ -210,6 +213,7 @@ bool rawFrom(const std::string& name, RawSound& sound);  // the part after "/@"
 bool gameCubeStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
 // A Dreamcast game's stream without a header, as the sound chip takes it (dreamcast.cpp). False: not one.
 bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool isDreamcast(Container& container);
 // The same for the Saturn; and the ending a file there should have, when its name does not say what it is ("aiff").
 bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
 const char* saturnDisguise(Container& disc, const Entry& entry);

@@ -169,6 +169,11 @@ void fromSector(const std::vector<uint8_t>& b, GameIdentity& id) {
 
 std::string gamePrint(Container& container) {
   Hash hash;
+  if (const auto dos = container.notes.find("dos"); dos != container.notes.end() && dos->second) {
+    const std::string& signs = *static_cast<const std::string*>(dos->second.get());
+    hash.add(signs.data(), signs.size());
+    return hash.text();
+  }
   const auto own = ownFiles(container);
   if (own.empty()) return {};
   for (const Entry* e : own) {
@@ -197,6 +202,10 @@ std::string gamePrint(Container& container) {
 GameIdentity gameIdentity(Container& container) {
   GameIdentity id;
   id.print = gamePrint(container);
+  if (container.notes.count("dos")) {
+    id.console = "dos";
+    return id;
+  }
   if (const std::string boot = textOf(container, "SYSTEM.CNF", 512); !boot.empty()) {
     id.console = boot.find("BOOT2") != std::string::npos ? "ps2" : "psx";
     const size_t from = boot.find("cdrom");

@@ -254,7 +254,7 @@ fun FoldersScreen(shell: Shell) {
                     f.console == null -> tr("No console by this name")
                     !f.readable -> f.console.name + "  ·  " + tr("its music can't be read yet")
                     else -> f.console.name + "  ·  " + trPlural(n, "{1} game", "{1} games", n)
-                }, value = tr("Change")) { asking = f }
+                }, value = tr("Select system")) { asking = f }
             }
         }
     }

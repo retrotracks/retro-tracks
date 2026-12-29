@@ -21,8 +21,10 @@ android {
         applicationId = "app.retrotracks"
         minSdk = 30
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.8.1"
+        versionCode = 16
+        versionName = "0.8.2"
+        manifestPlaceholders["label"] = "@string/app_name"
+        manifestPlaceholders["cleartext"] = false
         // (-Pabi=arm64-v8a: for phones only, half the size.)
         buildConfigField("String", "SCREENSCRAPER", "\"$ssMixed\"")
         ndk { abiFilters += ((findProperty("abi") as String?) ?: "arm64-v8a,x86_64").split(",") }
@@ -38,6 +40,7 @@ android {
             signingConfig = if (hasProperty("debugkey")) signingConfigs.getByName("debug") else null
             // (It is installed beside the released one, not in its place.)
             if (hasProperty("debugkey")) applicationIdSuffix = ".test"
+            manifestPlaceholders["label"] = if (hasProperty("debugkey")) "Retro Tracks Test" else "@string/app_name"
             // (-Ptrial: may be looked into, and may ask a server on this computer. Never for others.)
             isDebuggable = hasProperty("trial")
             manifestPlaceholders["cleartext"] = hasProperty("trial")

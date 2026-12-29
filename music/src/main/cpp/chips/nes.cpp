@@ -180,6 +180,33 @@ public:
     all.erase(std::unique(all.begin(), all.end()), all.end());
     return all;
   }
+  std::vector<int> asksAt(uint32_t function) const override {
+    std::vector<int> all;
+    if ((function & 0xFFFF) < 0x8000) return all;
+    const uint32_t bank = function & 0xFF0000;
+    uint32_t pc = function & 0xFFFF;
+    std::set<int> set;  // (what the function itself has put somewhere is no question)
+    for (int n = 0; n < 12 && pc < 0xFFF0; ++n) {
+      const uint8_t op = cartridge(bank | pc), a = cartridge(bank | (pc + 1)), b = cartridge(bank | (pc + 2));
+      switch (op) {
+        case 0x4C: pc = uint32_t(a | b << 8); if (pc < 0x8000) return all; continue;
+        case 0xA9: case 0xA2: case 0xA0: case 0x29: case 0xC9: case 0x09: case 0xE9: case 0x69: case 0xC0: case 0xE0: pc += 2; continue;
+        case 0x85: case 0x86: case 0x84: set.insert(a), pc += 2; continue;
+        case 0x8D: case 0x8E: case 0x8C: set.insert(a | b << 8), pc += 3; continue;
+        case 0xA5: case 0xA6: case 0xA4: if (!set.count(a)) all.push_back(a); set.insert(a); if (all.size() > 1) return all; pc += 2; continue;
+        case 0xAD: case 0xAE: case 0xAC:
+          if (b < 8 && !set.count(a | b << 8)) all.push_back(a | b << 8);
+          set.insert(a | b << 8);
+          if (all.size() > 1) return all;
+          pc += 3;
+          continue;
+        case 0xAA: case 0xA8: case 0x8A: case 0x98: case 0x0A: case 0x4A: case 0x18: case 0x38: case 0x78: case 0x48: case 0x08: case 0xEA: ++pc; continue;
+        case 0xF0: case 0xD0: case 0x30: case 0x10: pc += 2; continue;  // (asked whether there is something to do)
+        default: return all;
+      }
+    }
+    return all;
+  }
   uint32_t twin(uint32_t function) const override {
     const size_t at = function & 0x1FFF, bank = function >> 16, size = std::min<size_t>(32, 0x2000 - at);
     if ((function & 0xFFFF) < 0x8000 || bank >= banks_) return function;

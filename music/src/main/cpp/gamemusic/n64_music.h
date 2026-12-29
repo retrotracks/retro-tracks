@@ -21,8 +21,18 @@ struct N64Song {
   int tempo = 0;              // beats a minute, 0 for what the notes say
 };
 
+// A song's version for one place has the song's own number plus this, once for the first, twice for the second...
+constexpr int kPlaceVersion = 10000;
+
 // Null when the cartridge keeps its music in a way that is not known. The last one read is kept for the next call.
 std::shared_ptr<N64Rom> n64Rom(Source& image);
+// Songs kept as recordings, packed like the instruments' samples (F-Zero X, whose thirty racers left no time for notes).
+struct N64Stream {
+  int64_t at = 0, size = 0, book = 0;  // in the cartridge
+  int64_t loopStart = -1, samples = 0;
+  int rate = 22050;
+};
+const std::vector<N64Stream>& n64Streams(const N64Rom& rom);
 const std::vector<N64Song>& n64Songs(const N64Rom& rom);
 // Where its music lies and how it is kept: "<way>:songs=<how many>@<first>-<last>,bank=<its place>+<its number>/<rate>/<samples>…"
 const std::string& n64Found(const N64Rom& rom);

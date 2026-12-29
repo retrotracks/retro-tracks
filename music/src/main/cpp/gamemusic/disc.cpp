@@ -4,6 +4,7 @@
 #include <cctype>
 #include <tuple>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -105,10 +106,32 @@ private:
   int64_t cachedNumber_ = -1;
 };
 
+// A file named .xa or .str that is nothing but plain data (EA's FIFA 2001 to 2005 keep their songs so): no sector of sound,
+// no picture, in eight places looked at.
+bool plainData(Source& image, int64_t start, int64_t sectors) {
+  std::vector<uint8_t> block(size_t(kRawSector) * 32);
+  bool any = false;
+  for (int place = 0; place < 8; ++place) {
+    const int64_t from = start + std::min(sectors * place / 8, std::max<int64_t>(0, sectors - 32)) * kRawSector;
+    if (from + int64_t(block.size()) > image.size() || !image.read(from, block.data(), block.size())) continue;
+    const int here = int(std::min<int64_t>(32, sectors));
+    for (int i = 0; i < here; ++i) {
+      const uint8_t* s = block.data() + size_t(i) * size_t(kRawSector);
+      if (s[15] == 2 && (s[18] & 0x26)) return false;
+      if (le32(s + 24) == 0x80010160 || le32(s + 24) == 0x00010160) return false;
+      any = any || s[15] == 2;
+    }
+    if (sectors <= 32) break;
+  }
+  return any;
+}
+
 // A named callable keeps Clang from embedding the lambda's absolute source path in its debug type.
 struct RawIsoOpener {
+  struct Known { std::mutex lock; std::map<int64_t, bool> plain; };
   std::shared_ptr<Source> image;
   std::shared_ptr<Source> cooked;
+  std::shared_ptr<Known> known = std::make_shared<Known>();
 
   std::shared_ptr<Source> operator()(const Entry& entry) const {
     std::string lower = entry.path;
@@ -118,6 +141,12 @@ struct RawIsoOpener {
     if (!xa) return slice(cooked, entry.offset, entry.size);
     const int64_t sectors = (entry.size + kSector - 1) / kSector;
     const int64_t start = entry.offset / kSector * kRawSector;
+    {
+      std::lock_guard<std::mutex> guard(known->lock);
+      auto it = known->plain.find(entry.offset);
+      if (it == known->plain.end()) it = known->plain.emplace(entry.offset, plainData(*image, start, sectors)).first;
+      if (it->second) return slice(cooked, entry.offset, entry.size);
+    }
     return slice(image, start, std::min(sectors * kRawSector, image->size() - start));
   }
 };

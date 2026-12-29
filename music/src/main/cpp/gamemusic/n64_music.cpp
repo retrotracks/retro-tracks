@@ -1,4 +1,7 @@
 #include "n64_music.h"
+#include "diet.h"
+#include "musyx.h"
+#include "xm.h"
 
 #include <zlib.h>
 
@@ -86,6 +89,7 @@ struct Tap {
   float back, forward, gain, pass;
 };
 struct EchoShape {
+  bool own = false;  // the game's settings, not one of Nintendo's ready-made rooms
   int length = 0;
   std::vector<Tap> taps;
 };
@@ -304,19 +308,30 @@ bool readMidi(const uint8_t* d, size_t size, Sequence& out) {
 
 } // namespace
 
+struct H2oArchive;
+std::shared_ptr<H2oArchive> openH2o(const std::vector<uint8_t>& image);
+const std::vector<int>& h2oNumbers(const H2oArchive& archive);
+std::vector<std::pair<size_t, size_t>> h2oParts(const H2oArchive& archive);
+
 struct N64Rom {
   uint64_t print = 0;
   std::vector<uint8_t> image;  // the cartridge, its bytes in the console's own order
   std::vector<Bank> banks;
   std::vector<Sequence> sequences;
   std::vector<N64Song> songs;
+  std::vector<N64Stream> streams;
   EchoShape echo;
   std::string way, found;  // how its music is kept, and where (n64Found)
   bool hal = false;  // HAL's player: controls 22 and 25 are the echo and a second volume, and an instrument leaves its channel's volume alone
   bool trackChannels = false;  // each track has its own volume, instrument and so on (Banjo-Tooie's 32)
   bool konami = false;  // Konami's songs: an instrument's volume and place are in its sounds
+  bool steep = false;  // the older standard library: a level moves by the same share every moment, not by the same amount (steepFades)
   bool libmus = false;  // the developer kit's music library: a new instrument leaves volume and place alone, control 25 is a second volume
   std::mutex decoding;
+  std::shared_ptr<MusyxArchive> musyx;  // Factor 5's songs (musyx.h), instead of all of the above
+  std::shared_ptr<H2oArchive> h2o;  // H2O's songs (n64_h2o.inc), likewise
+  std::vector<std::shared_ptr<XmSong>> xms;  // FastTracker 2's songs, each packed whole (Top Gear Rally), likewise
+  std::vector<std::pair<size_t, size_t>> musyxParts;  // the parts of the cartridge these three need
   // For keeping (readers/keep.cpp): the parts of the cartridge the songs need, [from, to); worked out when first asked.
   std::vector<std::pair<size_t, size_t>> parts;
   bool partsKnown = false;
@@ -378,17 +393,50 @@ namespace {
 
 // --- Reading the standard instrument bank ---
 
-// (apart: the bank's file lies packed in the cartridge; this is what comes out of it.)
-bool readBank(const N64Rom& rom, size_t file, size_t bankAt, Bank& bank, const std::vector<uint8_t>* apart = nullptr) {
+// A bank file whose places were already turned into addresses in the console's memory (Acclaim's games): which address its
+// start has, or 0. Where the bank's own record lies is found by its rate and by its instruments, all inside the file.
+uint32_t linkedAt(const uint8_t* b, size_t size) {
+  if (size < 0x60 || b[0] != 'B' || b[1] != '1' || b[2] || b[3] != 1) return 0;
+  const uint32_t bank = be32(b + 4);
+  size = std::min<size_t>(size, 4u << 20);
+  if (bank < 0x1000 || (bank & 3)) return 0;
+  for (size_t at = 8; at + 16 <= size && at <= bank; at += 4) {
+    const uint32_t rate = be32(b + at + 4);
+    const int count = u16(b + at);
+    if (rate < 8000 || rate > 48000 || count < 1 || count > 1024 || b[at + 3] || at + 12 + size_t(count) * 4 > size) continue;
+    const uint32_t base = bank - uint32_t(at);
+    if (base < 0x100) continue;
+    int fit = 0;
+    bool wrong = false;
+    for (int i = -1; i < count && !wrong; ++i) {
+      const uint32_t o = be32(b + at + 12 + size_t(i) * 4);
+      if (!o) continue;
+      if (o < base || o - base + 20 > size) { wrong = true; break; }
+      const uint8_t* in = b + (o - base);
+      const int sounds = u16(in + 14);
+      if (!sounds) continue;
+      if (sounds > 512 || o - base + 16 + size_t(sounds) * 4 > size) { wrong = true; break; }
+      const uint32_t first = be32(in + 16);
+      if (first < base || first - base + 16 > size) { wrong = true; break; }
+      ++fit;
+    }
+    if (!wrong && fit) return base;
+  }
+  return 0;
+}
+
+// (apart: the bank's file lies packed in the cartridge; this is what comes out of it. base: see linkedAt.)
+bool readBank(const N64Rom& rom, size_t file, size_t bankAt, Bank& bank, const std::vector<uint8_t>* apart = nullptr, uint32_t base = 0) {
   const size_t size = apart ? apart->size() : rom.size();
   auto room = [&](uint32_t offset, size_t need) { return offset && offset % 2 == 0 && file + offset + need <= size && offset < (16u << 20); };
   const uint8_t* b = apart ? apart->data() + file : rom.at(file);
+  auto place = [&](const uint8_t* p) { const uint32_t v = be32(p); return v > base ? v - base : 0; };
   if (!room(uint32_t(bankAt), 12)) return false;
   const int count = s16(b + bankAt);
   bank.where = file;
   bank.rate = int(be32(b + bankAt + 4));
   if (count < 1 || count > 1024 || bank.rate < 4000 || bank.rate > 48000) return false;
-  const uint32_t drums = be32(b + bankAt + 8);
+  const uint32_t drums = place(b + bankAt + 8);
   std::map<uint32_t, int> sounds, waves;
 
   auto waveOf = [&](uint32_t o) {
@@ -400,7 +448,7 @@ bool readBank(const N64Rom& rom, size_t file, size_t bankAt, Bank& bank, const s
     w.length = be32(p + 4);
     w.plain = p[8] == 1;
     if (w.length == 0 || w.length > (16u << 20) || w.at > rom.size() || p[8] > 1) return waves[o] = -1;
-    const uint32_t loop = be32(p + 12), book = be32(p + 16);
+    const uint32_t loop = place(p + 12), book = place(p + 16);
     if (loop && !room(loop, 12)) return waves[o] = -1;
     if (loop) {
       w.loopStart = be32(b + loop), w.loopEnd = be32(b + loop + 4);
@@ -418,7 +466,7 @@ bool readBank(const N64Rom& rom, size_t file, size_t bankAt, Bank& bank, const s
   auto soundOf = [&](uint32_t o) {
     if (auto known = sounds.find(o); known != sounds.end()) return known->second;
     if (!room(o, 15)) return -1;
-    const uint32_t envelope = be32(b + o), keys = be32(b + o + 4), wave = be32(b + o + 8);
+    const uint32_t envelope = place(b + o), keys = place(b + o + 4), wave = place(b + o + 8);
     if (!room(envelope, 14) || !room(keys, 6)) return sounds[o] = -1;
     Sound s;
     s.pan = b[o + 12], s.volume = b[o + 13];
@@ -439,12 +487,12 @@ bool readBank(const N64Rom& rom, size_t file, size_t bankAt, Bank& bank, const s
     const int n = s16(p + 14);
     if (n < 0 || n > 512 || !room(o, 16 + size_t(n) * 4)) return in;
     for (int i = 0; i < n; ++i)
-      if (const int s = soundOf(be32(p + 16 + i * 4)); s >= 0) in.sounds.push_back(s);
+      if (const int s = soundOf(place(p + 16 + i * 4)); s >= 0) in.sounds.push_back(s);
     return in;
   };
 
   if (!room(uint32_t(bankAt), 12 + size_t(count) * 4)) return false;
-  for (int i = 0; i < count; ++i) bank.instruments.push_back(instrumentOf(be32(b + bankAt + 12 + i * 4)));
+  for (int i = 0; i < count; ++i) bank.instruments.push_back(instrumentOf(place(b + bankAt + 12 + i * 4)));
   if (drums) bank.percussion = int(bank.instruments.size()), bank.instruments.push_back(instrumentOf(drums));
   return !bank.sounds.empty();
 }
@@ -534,22 +582,19 @@ int playable(const Bank& bank, const Sequence& q) {
 
 // The echo a game sets up itself, if its settings lie open in the cartridge; else Nintendo's "big room", the usual choice.
 // {taps, length, then for each tap: input, output, feedback, feedforward, gain, two for a chorus, low pass}
-EchoShape echoOf(const N64Rom& rom) {
-  const EchoShape usual{4000, {{0, 2640, 0.3f, -0.3f, 0, 0}, {880, 2160, 0.1f, -0.1f, 0.5f, 0}, {2640, 3640, 0.1f, -0.1f, 0.5f, 0}, {0, 3760, 0.244f, 0, 0, 0.625f}}};
-  const uint8_t* d = rom.at(0);
-  const size_t end = std::min<size_t>(rom.size(), 8u << 20);
-  for (size_t o = 0x1000; o + 8 + 12 * 32 < end; o += 4) {
-    if (d[o] | d[o + 1] | d[o + 2] | d[o + 4] | d[o + 5] || d[o + 3] < 2 || d[o + 3] > 12) continue;
+bool echoIn(const uint8_t* d, size_t from, size_t end, EchoShape& found) {
+  for (size_t o = from; o + 8 + 2 * 32 <= end; o += 4) {
+    if (d[o] | d[o + 1] | d[o + 2] | d[o + 4] | d[o + 5] || d[o + 3] < 2 || d[o + 3] > 16) continue;
     const int taps = d[o + 3], length = int(be32(d + o + 4));
-    if (length < 400 || length > 0x8000 || length % 8) continue;
+    if (length < 400 || length > 0x8000 || length % 8 || o + 8 + size_t(taps) * 32 > end) continue;
     EchoShape shape;
-    shape.length = length;
+    shape.length = length, shape.own = true;
     bool fits = true, sounds = false;
     for (int i = 0; i < taps && fits; ++i) {
       const uint8_t* p = d + o + 8 + i * 32;
       int v[8];
       for (int k = 0; k < 8; ++k) v[k] = int(be32(p + k * 4));
-      fits = v[0] >= 0 && v[1] > v[0] && v[1] <= length && v[0] % 8 == 0 && v[1] % 8 == 0 && v[5] >= 0 && v[5] <= 0x2000 && v[6] >= 0 && v[7] >= 0 && v[7] < 0x7000;
+      fits = v[0] >= 0 && v[1] > v[0] && v[1] <= length && v[0] % 8 == 0 && v[1] % 8 == 0 && v[5] >= 0 && v[5] <= 0x2000 && v[6] >= 0 && v[7] >= 0 && v[7] < 0x8000;
       for (int k = 2; k < 5; ++k) fits = fits && v[k] >= -32768 && v[k] <= 32767;
       sounds |= v[4] > 1000;
       shape.taps.push_back({v[0], v[1], float(v[2]) / 32768, float(v[3]) / 32768, float(v[4]) / 32768, float(v[7]) / 32768});
@@ -557,9 +602,19 @@ EchoShape echoOf(const N64Rom& rom) {
     if (!fits || !sounds) continue;
     // Nintendo's two ready-made rooms are in every game, used or not.
     if (length == 4000 && (shape.taps[0].output == 2160 || shape.taps[0].output == 2640) && shape.taps[1].back < 0.2f) continue;
-    return shape;
+    found = std::move(shape);
+    return true;
   }
-  return usual;
+  return false;
+}
+
+// The library's own room, for games that set none.
+const EchoShape kUsualEcho{false, 4000, {{0, 2640, 0.3f, -0.3f, 0, 0}, {880, 2160, 0.1f, -0.1f, 0.5f, 0}, {2640, 3640, 0.1f, -0.1f, 0.5f, 0}, {0, 3760, 0.244f, 0, 0, 0.625f}}};
+
+EchoShape echoOf(const N64Rom& rom) {
+  EchoShape shape;
+  if (echoIn(rom.at(0), 0x1000, std::min<size_t>(rom.size(), 8u << 20), shape)) return shape;
+  return kUsualEcho;
 }
 
 // A raw deflate stream: up to `most` bytes of what it holds (fewer when it ends sooner); empty if it is broken.
@@ -1017,6 +1072,8 @@ std::vector<uint8_t> packedBank(const uint8_t* d, size_t size, size_t at, size_t
   return {};
 }
 
+#include "n64_rare.inc"
+
 void standard(N64Rom& rom) {
   // Stop is asked for once a megabyte.
   const auto stopped = [](size_t o) { return !(o & 0xFFFFE) && scanStopped(); };
@@ -1068,7 +1125,12 @@ void standard(N64Rom& rom) {
       for (int i = 0; i < count; ++i) {
         Bank bank;
         const uint32_t at = be32(d + o + 4 + i * 4);
-        if (at >= 4 + uint32_t(count) * 4 && at < (16u << 20) && readBank(rom, o, at, bank)) bank.place = i, banks.push_back(std::move(bank));
+        if (at >= 4 + uint32_t(count) * 4 && at < (16u << 20) && readBank(rom, o, at, bank)) { bank.place = i, banks.push_back(std::move(bank)); continue; }
+        if (count != 1) continue;
+        if (const uint32_t base = linkedAt(d + o, size - o); base) {
+          Bank linked;
+          if (readBank(rom, o, at - base, linked, nullptr, base)) banks.push_back(std::move(linked));
+        }
       }
     } else if (d[o] == 'S' && count >= 1 && count <= 2048 && o + 4 + size_t(count) * 8 < size) {
       std::vector<Sequence> list;
@@ -1091,6 +1153,15 @@ void standard(N64Rom& rom) {
       if (read && read * 2 >= filled) ++lists, rom.way = hudson ? "s2" : rom.way.empty() ? "s1" : rom.way;
       for (Sequence& q : list) q.list = lists;
       if (read && read * 2 >= filled) found.insert(found.end(), std::make_move_iterator(list.begin()), std::make_move_iterator(list.end()));
+    }
+  }
+  // (Many songs and no bank for them.)
+  size_t behind = 0;
+  if (banks.empty() && found.size() >= 20) {
+    Bank bank;
+    if (lonelyBank(rom, bank, behind)) {
+      banks.push_back(std::move(bank)), rom.way += "+single";
+      for (Sequence& q : found) lonelyPrograms(q);
     }
   }
   if (std::getenv("N64SONGS") && banks.empty()) std::fprintf(stderr, "standard: no banks\n");
@@ -1191,6 +1262,7 @@ void standard(N64Rom& rom) {
   std::vector<int> ready(banks.size(), -1);
   std::set<size_t> known;
   for (const Bank& b : banks) if (b.samplesAt) known.insert(b.samplesAt);
+  if (behind) known.insert((behind + 7) & ~size_t(7)), known.insert((behind + 15) & ~size_t(15));
   int searches = 0;
   auto usable = [&](size_t i) {
     if (ready[i] < 0) {
@@ -1269,6 +1341,47 @@ void standard(N64Rom& rom) {
     for (const auto& track : q.tracks)
       for (const Event& e : track) send += e.kind == Event::Control && e.a == 22;
   rom.hal = send >= 100;
+}
+
+// --- Banjo-Kazooie's places ---
+//
+// Its big songs hold the versions of several places at once. The game plays them all the time and lets only the channels
+// be heard that belong to where the player stands (and whether they are under water). Here is what it lets be heard, place
+// by place. The whole song, with everything at once, stays in the list too.
+struct PlaceVersion {
+  uint16_t channels;
+  const char* place;
+};
+struct PlacedSong {
+  int number, notes;  // our number, and how many notes it has: another song in its place (a changed game) is left alone
+  const char* name;
+  std::vector<PlaceVersion> versions;
+};
+const std::vector<PlacedSong>& kazooieSongs() {
+  static const std::vector<PlacedSong> songs = {
+#include "n64_kazooie.inc"
+  };
+  return songs;
+}
+
+void kazooiePlaces(N64Rom& rom) {
+  if (rom.size() < 0x40 || std::memcmp(rom.at(0x3B), "NBK", 3)) return;
+  std::vector<N64Song> songs;
+  for (N64Song& song : rom.songs) {
+    songs.push_back(song);
+    for (const PlacedSong& p : kazooieSongs()) {
+      if (p.number != song.number || std::abs(p.notes - rom.sequences[size_t(song.sequence)].noteCount) * 50 > p.notes) continue;
+      int n = 0;
+      for (const PlaceVersion& v : p.versions) {
+        N64Song one = song;
+        one.number = song.number + kPlaceVersion * ++n;
+        one.parts = v.channels;
+        one.title = std::string(p.name) + " (" + v.place + ")";
+        songs.push_back(std::move(one));
+      }
+    }
+  }
+  rom.songs = std::move(songs);
 }
 
 // --- Banjo-Tooie ---
@@ -1447,7 +1560,7 @@ void tooie(N64Rom& rom) {
 
   // The game's own echo.
   auto f = [](int v) { return float(v) / 32768.0f; };
-  rom.echo = {6720, {{0, 192, f(9830), f(-9830), 0, 0}, {192, 392, f(9830), f(-9830), f(11140), 0}, {880, 2816, f(16384), f(-16384), f(4587), 0},
+  rom.echo = {true, 6720, {{0, 192, f(9830), f(-9830), 0, 0}, {192, 392, f(9830), f(-9830), f(11140), 0}, {880, 2816, f(16384), f(-16384), f(4587), 0},
                      {1056, 2112, f(8192), f(-8192), 0, 0}, {3528, 6168, f(16384), f(-16384), f(4587), 0}, {3704, 5288, f(8192), f(-8192), 0, 0},
                      {5288, 5952, f(8192), f(-8192), 0, 0}, {0, 6520, f(13000), f(-13000), 0, 0}}};
 }
@@ -1463,6 +1576,7 @@ struct EadSample {
   bool loops = false, plain = false;  // (plain: 16-bit samples, not packed)
   int order = 0, predictors = 0;
   std::vector<int16_t> book;
+  size_t bookAt = 0;
 };
 struct EadTone {
   int sample = -1;
@@ -1610,6 +1724,7 @@ EadBank ootBank(const uint8_t* d, size_t size, size_t font, size_t length, int i
     s.loops = be32(d + font + loop + 8) != 0 && s.loopEnd > s.loopStart;
     if (!s.plain) {
       if (!room(book, 8)) return known[offset] = -1;
+      s.bookAt = font + book;
       s.order = int(be32(d + font + book)), s.predictors = int(be32(d + font + book + 4));
       if (s.order < 1 || s.order > 8 || s.predictors < 1 || s.predictors > 16 || !room(book, 8 + size_t(s.order * s.predictors) * 16)) return known[offset] = -1;
       for (int i = 0; i < s.order * s.predictors * 8; ++i) s.book.push_back(s16(d + font + book + 8 + i * 2));
@@ -2715,8 +2830,10 @@ bool ootPlaces(const uint8_t* d, size_t size, const uint8_t* c, const OotTable& 
     // (One with sound effects only has nothing to go by: Pokemon Stadium 2.)
     if (be32(e + 4) && (e[12] || e[13])) firstFonts.push_back(e);
   }
+  // (1080 Snowboarding: the three begin at a multiple of 8.)
+  for (size_t step = 16; step >= 8 && fontBase == SIZE_MAX; step -= 8)
   for (list = 8; list >= 4 && fontBase == SIZE_MAX; list -= 4)
-    for (size_t b = 0; b + fonts.reach <= size && fontBase == SIZE_MAX; b += 16) {
+    for (size_t b = 0; b + fonts.reach <= size && fontBase == SIZE_MAX; b += step) {
       bool all = !firstFonts.empty();
       for (const uint8_t* e : firstFonts)
         if (!(all = fontFits(b + be32(e), be32(e + 4), e[12], e[13]))) break;
@@ -2730,7 +2847,8 @@ bool ootPlaces(const uint8_t* d, size_t size, const uint8_t* c, const OotTable& 
     const uint8_t* e = c + songs.at + 16 + size_t(i) * 16;
     if (be32(e + 4) >= 16) firstSongs.push_back(be32(e));
   }
-  for (size_t b = 0; b + songs.reach <= size && songBase == SIZE_MAX && firstSongs.size() >= 3; b += 16) {
+  const size_t step = fontBase % 16 ? 8 : 16;
+  for (size_t b = fontBase % 16 ? 8 : 0; b + songs.reach <= size && songBase == SIZE_MAX && firstSongs.size() >= 3; b += step) {
     size_t good = 0;
     for (uint32_t at : firstSongs) good += d[b + at] >= 0xC4 && d[b + at] <= 0xDF;
     if (good + 1 >= firstSongs.size()) songBase = b;
@@ -2750,7 +2868,7 @@ bool ootPlaces(const uint8_t* d, size_t size, const uint8_t* c, const OotTable& 
   }
   if (std::getenv("EADDEBUG")) std::fprintf(stderr, "later sample probes %zu\n", probes.size());
   if (probes.size() < 3) return false;
-  for (size_t b = 0; b + samples.reach <= size && sampleBase == SIZE_MAX; b += 16) {
+  for (size_t b = 0; b + samples.reach <= size && sampleBase == SIZE_MAX; b += step) {
     bool all = true;
     for (const Probe& p : probes) {
       if (b + p.at + p.size > size) { all = false; break; }
@@ -2760,6 +2878,35 @@ bool ootPlaces(const uint8_t* d, size_t size, const uint8_t* c, const OotTable& 
     if (all) sampleBase = b;
   }
   return sampleBase != SIZE_MAX;
+}
+
+// A game with next to no notes: its songs are among the samples. The three files lie one after the other.
+void recordings(N64Rom& rom, const OotTable& songs, const OotTable& fonts, const OotTable& samples, size_t fontBase, bool effects) {
+  const uint8_t* d = rom.at(0);
+  const size_t size = rom.size(), songBase = (fontBase + fonts.reach + 15) & ~size_t(15), sampleBase = (songBase + songs.reach + 15) & ~size_t(15);
+  if (sampleBase + samples.reach > size) return;
+  std::set<uint32_t> seen;
+  for (int f = 0; f < fonts.count; ++f) {
+    const uint8_t* e = ootEntry(d, fonts, f);
+    if (!e) continue;
+    auto bankPlace = [&](int k) -> size_t {
+      const uint8_t* b = k == 0xFF ? nullptr : ootEntry(d, samples, k);
+      return b ? sampleBase + be32(b) : SIZE_MAX;
+    };
+    const EadBank font = ootBank(d, size, fontBase + be32(e), be32(e + 4), e[12], e[13], bankPlace(e[10]), bankPlace(e[11]), effects);
+    for (const EadInstrument& in : font.instruments) {
+      if (!in.present) continue;
+      const EadSample& s = font.samples[size_t(in.normal.sample)];
+      if (s.plain || s.size < 90 || !seen.insert(s.at).second) continue;
+      // (Every frame begins with one of the predictors' numbers; else these are not the places.)
+      for (uint32_t k = 0; k < 40 && k * 9 < s.size; ++k) if ((d[s.at + k * 9] & 15) >= s.predictors) { rom.streams.clear(); return; }
+      N64Stream t;
+      t.at = s.at, t.size = s.size / 9 * 9, t.book = int64_t(s.bookAt), t.samples = std::min<int64_t>(t.size / 9 * 16, s.loopEnd ? s.loopEnd : INT64_MAX);
+      if (s.loops) t.loopStart = s.loopStart;
+      t.rate = int(std::lround(in.normal.tuning * 32000 / 50) * 50);
+      if (t.rate >= 4000 && t.rate <= 48000) rom.streams.push_back(t);
+    }
+  }
 }
 
 void oot(N64Rom& rom) {
@@ -2817,11 +2964,13 @@ void oot(N64Rom& rom) {
   bool effects = true;
   const bool placed = ootPlaces(d, size, d, songs, fonts, samples, fontBase, songBase, sampleBase, effects);
   if (std::getenv("EADDEBUG")) std::fprintf(stderr, "later songs %zx (%d) fonts %zx (%d) samples %zx (%d) sets %zx; files at %zx %zx %zx\n", songs.at, songs.count, fonts.at, fonts.count, samples.at, samples.count, sets, fontBase, songBase, sampleBase);
+  if (!placed && fontBase != SIZE_MAX && songs.count <= 4) recordings(rom, songs, fonts, samples, fontBase, effects);
   if (!placed) return;
   ootPlay(rom, d, songs, fonts, samples, sets, fontBase, songBase, sampleBase, "later", effects);
 }
 
 #include "n64_wess.inc"
+#include "n64_paper.inc"
 
 // Each way of keeping music in turn, and where it was found (n64Found).
 // --- The developer kit's own music library (libmus, by Software Creations) ---
@@ -3065,13 +3214,14 @@ void musStream(const uint8_t* d, size_t size, size_t at, size_t stop, uint32_t e
 // The rate the game mixes its sound at: the library's pitches count from it (Gex 64 at 22050 played 6.4 semitones too high
 // when taken for 32000, as Harvest Moon 64 is). A game gives it to the library in a struct of a dozen numbers, written with
 // one store after another: the rate is a constant whose store has others right before and after its place.
-int musRate(const N64Rom& rom) {
+int musRate(const N64Rom& rom, int otherwise = 32000) {
   static const int kRates[] = {11025, 16000, 18900, 19200, 20000, 22050, 22500, 24000, 28800, 32000, 44100, 48000};
   const uint8_t* d = rom.at(0);
   const size_t from = 0x1000, count = (std::min<size_t>(rom.size(), 0x401000) - std::min<size_t>(rom.size(), from)) / 4;
   auto word = [&](size_t i) { return be32(d + from + i * 4); };
   int best = 0, sure = 0;
   std::map<int, int> loaded;
+  std::set<int> stored;
   for (size_t i = 0; i < count; ++i) {
     const uint32_t x = word(i);
     if ((x >> 21) != 0x120 && (x >> 21) != 0x1A0) continue;  // addiu / ori rt, zero, value
@@ -3087,6 +3237,7 @@ int musRate(const N64Rom& rom) {
         int beside = 0;
         for (int q : {-3, -2, -1, 1, 2, 3, 4}) beside += int(near.count((y + uint32_t(q * 4)) & 0xFFFF));
         if (beside > sure) sure = beside, best = value;
+        stored.insert(value);
         break;
       }
       if ((y >> 26 == 9 || y >> 26 == 13 || y >> 26 == 15) && (y >> 16 & 31) == rt) break;
@@ -3096,12 +3247,25 @@ int musRate(const N64Rom& rom) {
   // Not told that way: the one usual rate its code has at all.
   std::vector<int> usual;
   for (int v : {22050, 32000, 44100}) if (loaded.count(v)) usual.push_back(v);
-  return usual.size() == 1 ? usual[0] : 32000;
+  if (usual.size() == 1 && stored.count(usual[0])) return usual[0];
+  // The library's settings, kept as plain numbers (mus_config): how many updates, the output's speed, how many commands, the
+  // frames between two pieces, and how many buffers of which size. (Only when the code doesn't say: Custom Robo has such a
+  // block and stores another speed over it; Evangelion's code names 32,000 only for something else. Checked by the songs' tuning, scratch/n64/tune2.py.)
+  const auto at = [&](size_t o) { return be32(rom.at(0) + o); };
+  for (size_t o = 0x1000; o + 24 < std::min<size_t>(rom.size(), 0x400000); o += 4) {
+    const uint32_t v = at(o);
+    if (v < 8000 || v > 48000 || std::find(std::begin(kRates), std::end(kRates), int(v)) == std::end(kRates)) continue;
+    const uint32_t updates = at(o - 4), commands = at(o + 4), frames = at(o + 8), buffers = at(o + 12), bytes = at(o + 16);
+    if (updates >= 16 && updates <= 2048 && commands >= 512 && commands <= 0x8000 && frames >= 1 && frames <= 4 && buffers >= 4 && buffers <= 1024 && bytes >= 128 && bytes <= 8192 && bytes % 64 == 0) return int(v);
+  }
+  return usual.size() == 1 ? usual[0] : otherwise;
 }
 
-void libmusIn(N64Rom& rom) {
+// The library's sample tables, each with the file its samples lie in.
+std::vector<MusWaves> musSets(const N64Rom& rom) {
   const uint8_t* d = rom.at(0);
   const size_t size = rom.size();
+  std::vector<MusWaves> sets;
   auto all = [&](const char* tag) {
     std::vector<size_t> at;
     const size_t n = std::strlen(tag);
@@ -3110,10 +3274,9 @@ void libmusIn(N64Rom& rom) {
     return at;
   };
   const std::vector<size_t> ptrs = all("N64 PtrTables"), datas = all("N64 WaveTables");
-  if (ptrs.empty() || datas.empty()) return;
-  std::vector<MusWaves> sets;
+  if (ptrs.empty() || datas.empty()) return sets;
   for (size_t i = 0; i < ptrs.size(); ++i) {
-    if (scanStopped()) return;
+    if (scanStopped()) return {};
     MusWaves w;
     if (ptrs.size() == datas.size() && rom.unpacked.empty()) {
       if (musWaves(rom, ptrs[i], datas[i], w)) sets.push_back(std::move(w));
@@ -3134,11 +3297,20 @@ void libmusIn(N64Rom& rom) {
     if (!w.waves.empty()) sets.push_back(std::move(w));
   }
   if (std::getenv("N64DEBUG")) for (const MusWaves& w : sets) std::fprintf(stderr, "set %zx (%zx) %zx %zu samples\n", w.ptr, rom.source(w.ptr), w.data, w.waves.size());
+  return sets;
+}
+
+void libmusIn(N64Rom& rom) {
+  const uint8_t* d = rom.at(0);
+  const size_t size = rom.size();
+  const std::vector<MusWaves> sets = musSets(rom);
   if (sets.empty()) return;
   // The songs, by their heads.
   std::vector<MusSong> songs;
   auto inside = [&](size_t o, uint32_t v) { return v >= 0x18 && v < 0x100000 && o + v < size; };
-  for (size_t o = 0; o + 0x40 <= size; o += 4) {
+  size_t open = size;  // (of what was unpacked, every second place)
+  for (const auto& u : rom.unpacked) open = std::min(open, size_t(u.at));
+  for (size_t o = 0; o + 0x40 <= size; o += o < open ? 4 : 2) {
     const uint8_t* h = d + o;
     const uint32_t a = be32(h);
     MusSong s;
@@ -3162,19 +3334,27 @@ void libmusIn(N64Rom& rom) {
       n = a;
       tp = be32(h + 4), vp = be32(h + 8), pp = be32(h + 12);
       s.drums = o + be32(h + 16), s.envelopes = o + be32(h + 20);
+      // (Snowboard Kids: the two the other way round; its songs without drums have four empty bytes there.)
+      auto sane = [&](size_t at) { const uint8_t* e = d + at; return at + 7 <= size && e[0] >= 1 && e[1] < 128 && e[3] < 128 && e[5] < 128 && (e[1] || e[3] || e[5]); };
+      if (!sane(s.envelopes) && sane(s.drums)) std::swap(s.drums, s.envelopes);
+    } else if (a >= 1 && a <= 32 && be32(h + 4) == 0x10 + 4 * a && be32(h + 12) == 0x10 + 8 * a && be32(h + 8) >= 0x10 + 8 * a && inside(o, be32(h + 8))) {
+      // (Hexen, the oldest: the tracks, then one stream beside each.)
+      n = a;
+      tp = 0x10, vp = be32(h + 4), pp = 0;
+      s.envelopes = o + be32(h + 8), s.drums = o + be32(h + 12);
     } else {
       continue;
     }
     if (o + tp + n * 4 > size || o + vp + n * 4 > size || o + pp + n * 4 > size) continue;
     bool fits = true;
     for (uint32_t i = 0; i < n && fits; ++i) {
-      const uint32_t t = be32(d + o + tp + i * 4), v = be32(d + o + vp + i * 4), b = be32(d + o + pp + i * 4);
+      const uint32_t t = be32(d + o + tp + i * 4), v = be32(d + o + vp + i * 4), b = pp ? be32(d + o + pp + i * 4) : 0;
       fits = (!t || inside(o, t)) && (!v || inside(o, v)) && (!b || inside(o, b));
       s.tracks.push_back(t ? o + t : 0), s.volumes.push_back(v ? o + v : 0), s.bends.push_back(b ? o + b : 0);
     }
     if (fits) songs.push_back(std::move(s));
   }
-  if (std::getenv("N64DEBUG")) std::fprintf(stderr, "ptrs %zu datas %zu sets %zu songs %zu\n", ptrs.size(), datas.size(), sets.size(), songs.size());
+  if (std::getenv("N64DEBUG")) std::fprintf(stderr, "sets %zu songs %zu\n", sets.size(), songs.size());
   if (songs.empty()) return;
   const int rate = musRate(rom);
   if (std::getenv("N64DEBUG")) std::fprintf(stderr, "rate %d\n", rate);
@@ -3271,6 +3451,9 @@ void libmusIn(N64Rom& rom) {
         const double step = 1e6 / 240;
         sound.attack = int32_t(e[0] * step), sound.attackLevel = musLevel(e[1]);
         sound.decay = e[2] + e[4] ? int32_t((e[2] + e[4]) * step) : -1, sound.decayLevel = musLevel(e[5]);
+        // (Our player knows two ways, not three: where the second goes on upwards the first two are one. Eight of
+        // Snowboard Kids' songs start every note at 1 and were silent.)
+        if (e[3] > e[1]) sound.attack = int32_t((e[0] + e[2]) * step), sound.attackLevel = musLevel(e[3]), sound.decay = e[4] ? int32_t(e[4] * step) : -1;
         sound.release = int32_t(std::max(1, int(e[6])) * step);
       } else {
         sound.attack = 0, sound.decay = -1, sound.release = 50000;
@@ -3293,6 +3476,95 @@ void libmusIn(N64Rom& rom) {
   rom.trackChannels = true, rom.libmus = true;
   rom.way = "libmus" + rom.packing;
   rom.echo = echoOf(rom);
+}
+
+// Sin and Punishment: thirteen songs as recordings of one sample each, "N64 PTR by matsu" between them. The tag's list is
+// the library's (places from the tag on: one sample, its semitones, its cents, the sample's record); the samples lie in
+// front of it, and a song of one note, played at the game's own rate, between the two.
+void matsu(N64Rom& rom) {
+  const uint8_t* d = rom.at(0);
+  const size_t size = rom.size();
+  int rate = 0;
+  for (size_t o = 0x1000; o + 0x120 < size; o += 4) {
+    if (d[o] != 'N' || std::memcmp(d + o, "N64 PTR by mats", 15) || be32(d + o + 0x20) != 1) continue;
+    const uint32_t list = be32(d + o + 0x2C);
+    if (list > 0x100 || be32(d + o + list) > 0x100) continue;
+    const size_t wave = o + be32(d + o + list);
+    const uint32_t length = be32(d + wave + 4), loop = be32(d + wave + 12), book = be32(d + wave + 16);
+    if (d[wave + 8] || length < 90 || length + 0x38 > o || loop > 0x200 || book > 0x200 || be32(d + o + book) != 2) continue;
+    if (!rate) rate = musRate(rom);
+    N64Stream t;
+    t.size = length / 9 * 9, t.book = int64_t(o + book), t.at = int64_t((o - 0x38 - length) & ~size_t(7));
+    const uint32_t predictors = be32(d + o + book + 4);
+    bool fits = predictors >= 1 && predictors <= 16;
+    for (int64_t k = 0; k < 400 && k * 9 < t.size && fits; ++k) fits = (d[t.at + k * 9] & 15) < predictors;
+    if (!fits) continue;
+    t.samples = t.size / 9 * 16, t.rate = rate ? rate : 22050;
+    if (loop && be32(d + o + loop + 8)) t.loopStart = be32(d + o + loop), t.samples = std::min<int64_t>(t.samples, be32(d + o + loop + 4));
+    rom.streams.push_back(t);
+  }
+}
+
+// No songs at all, but recordings among the sounds: a standard bank ("B1", see readBank) in which some samples go on for
+// many seconds (Shadows of the Empire, Episode I Racer: up to half a megabyte each). The library plays a sound at the
+// output's own speed, changed by the key it was recorded at (middle C: as it is).
+void longSounds(N64Rom& rom) {
+  const uint8_t* d = rom.at(0);
+  const size_t size = rom.size();
+  std::set<size_t> known, listed;
+  int rate = 0;
+  // One sample, long enough for music: `from` is where its tables begin (the book, whose place we don't keep, lies behind).
+  auto add = [&](const Wave& w, size_t samplesAt, size_t from, int speed) {
+    N64Stream t;
+    t.at = int64_t(samplesAt + w.at), t.size = w.length / 9 * 9, t.samples = t.size / 9 * 16, t.rate = speed;
+    if (w.plain || w.order != 2 || t.size < 9000 || t.at + t.size > int64_t(size)) return;
+    if (t.rate < 4000 || t.rate > 48000 || t.samples < t.rate * 8 || !listed.insert(size_t(t.at)).second) return;
+    std::vector<uint8_t> head;
+    for (uint32_t v : {uint32_t(w.order), uint32_t(w.predictors)}) for (int k = 24; k >= 0; k -= 8) head.push_back(uint8_t(v >> k));
+    for (size_t k = 0; k < 8 && k < w.book.size(); ++k) head.push_back(uint8_t(w.book[k] >> 8)), head.push_back(uint8_t(w.book[k]));
+    const uint8_t* end = d + std::min(size, from + (size_t(1) << 20));
+    const uint8_t* book = std::search(d + from, end, head.begin(), head.end());
+    if (book == end) return;
+    t.book = int64_t(book - d);
+    if (w.loops) t.loopStart = w.loopStart, t.samples = std::min<int64_t>(t.samples, w.loopEnd);
+    if (std::getenv("N64DEBUG")) std::fprintf(stderr, "  %llx %lld bytes, %d Hz, %.1f s\n", (long long)t.at, (long long)t.size, t.rate, double(t.samples) / t.rate);
+    rom.streams.push_back(t);
+  };
+  // The other library's tables: a sample's tuning is its own speed against the output's (Magical Tetris Challenge, Hot Wheels
+  // Turbo Racing, Ready 2 Rumble).
+  for (const MusWaves& set : musSets(rom)) {
+    if (rom.source(set.ptr) != set.ptr) continue;  // (unpacked: its books are not in the cartridge)
+    if (!rate) rate = musRate(rom, 22050);
+    for (size_t i = 0; i < set.waves.size(); ++i) add(set.waves[i], set.data, set.ptr, int(std::lround(rate * std::pow(2.0, (set.base[i] + set.fine[i] / 100.0) / 12.0))));
+  }
+  for (size_t o = 0x1000; o + 64 < size; o += 4) {
+    if (!(o & 0xFFFFC) && scanStopped()) return;
+    if (d[o] != 'B' || d[o + 1] != '1') continue;
+    const int count = s16(d + o + 2);
+    if (count < 1 || count > 64) continue;
+    for (int i = 0; i < count; ++i) {
+      Bank bank;
+      const uint32_t at = be32(d + o + 4 + i * 4);
+      if (at < 4 + uint32_t(count) * 4 || at >= (16u << 20) || !readBank(rom, o, at, bank)) continue;
+      const bool any = std::any_of(bank.waves.begin(), bank.waves.end(), [](const Wave& w) { return !w.plain && w.length > 60000; });
+      if (!any || !findSamples(rom, bank, known, true) || bank.samplesAt == o) continue;  // (Space Invaders: a song's own instruments)
+      known.insert(bank.samplesAt);
+      if (!rate) rate = musRate(rom, 22050);
+      if (std::getenv("N64DEBUG")) std::fprintf(stderr, "bank %zx samples %zx rate %d\n", o, bank.samplesAt, rate);
+      std::set<int> keys;
+      for (const Sound& s : bank.sounds) keys.insert(s.keyBase);
+      const bool same = keys.size() == 1 && *keys.begin() && std::abs(*keys.begin() - 60) > 12;
+      for (const Sound& s : bank.sounds) {
+        // (Jeopardy!: every sound has a key of its own, and is played with it. Elsewhere all of a bank have the same one, or
+        // none: Midway's Greatest Arcade Hits.)
+        const bool own = keys.size() >= 3 && s.keyMin == s.keyMax && s.keyMin == s.keyBase;
+        // (One and the same far key on every sound says nothing. Shadows of the Empire and Racer play them at half the speed, as
+        // recordings and the Dreamcast's songs show; PGA European Tour, whose sounds take every key, as they are: the PlayStation's.)
+        if (same) { add(bank.waves[size_t(s.wave)], bank.samplesAt, o, s.keyMin == s.keyMax ? rate / 2 : rate); continue; }
+        add(bank.waves[size_t(s.wave)], bank.samplesAt, o, own || !s.keyBase ? rate : int(std::lround(rate * std::pow(2.0, ((s.keyBase - 60) * 100 + s.detune) / 1200.0))));
+      }
+    }
+  }
 }
 
 void libmus(N64Rom& rom) {
@@ -3323,6 +3595,212 @@ void libmus(N64Rom& rom) {
   }
   rom.banks = std::move(best.banks), rom.sequences = std::move(best.sequences), rom.songs = std::move(best.songs), rom.way = std::move(best.way);
   rom.trackChannels = best.trackChannels, rom.libmus = best.libmus, rom.konami = best.konami, rom.echo = best.echo;
+  kazooiePlaces(rom);
+}
+
+// Factor 5's MusyX: project, instruments, directory and recordings one behind the other, the songs after them (The World
+// Is Not Enough).
+class ImageSource : public Source {
+public:
+  ImageSource(const uint8_t* from, const uint8_t* to) : bytes_(from, to) {}
+  int64_t size() const override { return int64_t(bytes_.size()); }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (offset < 0 || uint64_t(offset) + length > bytes_.size()) return false;
+    std::memcpy(destination, bytes_.data() + offset, length);
+    return true;
+  }
+
+private:
+  std::vector<uint8_t> bytes_;
+};
+// The cartridge's zlib blocks, each with where it lay.
+struct Block { size_t from = 0, to = 0; std::vector<uint8_t> data; };
+std::vector<Block> zlibBlocks(const std::vector<uint8_t>& image) {
+  std::vector<Block> blocks;
+  std::vector<uint8_t> plain(256 << 10);
+  for (size_t p = 0; p + 64 < image.size();) {
+    if (image[p] != 0x78 || (image[p + 1] != 0xDA && image[p + 1] != 0x9C) || scanStopped()) { ++p; continue; }
+    z_stream z{};
+    if (inflateInit(&z) != Z_OK) break;
+    z.next_in = const_cast<uint8_t*>(&image[p]), z.avail_in = uInt(std::min<size_t>(image.size() - p, 4 << 20));
+    size_t made = 0;
+    int state = Z_OK;
+    while (state == Z_OK && made < (8u << 20)) {
+      if (made == plain.size()) plain.resize(plain.size() * 2);
+      z.next_out = &plain[made], z.avail_out = uInt(plain.size() - made);
+      state = inflate(&z, Z_NO_FLUSH);
+      made = plain.size() - z.avail_out;
+      if (state == Z_BUF_ERROR && made == plain.size()) state = Z_OK;
+    }
+    const size_t used = z.total_in;
+    inflateEnd(&z);
+    if (state != Z_STREAM_END || made < 64) { ++p; continue; }
+    blocks.push_back({p, p + used, std::vector<uint8_t>(plain.begin(), plain.begin() + ptrdiff_t(made))});
+    p += used;
+  }
+  return blocks;
+}
+
+// Boss Game Studios keep each file in pieces of 16,000 bytes, every piece packed by itself: how long all of it is packed
+// and unpacked, then a length and a zlib block each time, to even places. Some of the files are FastTracker 2's songs.
+void packedXms(N64Rom& rom) {
+  const std::vector<uint8_t>& b = rom.image;
+  auto word = [&](size_t o) { return uint32_t(b[o]) << 24 | uint32_t(b[o + 1]) << 16 | uint32_t(b[o + 2]) << 8 | b[o + 3]; };
+  for (size_t p = 12; p + 16 < b.size(); p += 2) {
+    if (b[p] != 0x78 || b[p + 1] != 0xDA) continue;
+    if (scanStopped()) return;
+    const size_t whole = word(p - 8);
+    if (whole < 400 || whole > (8u << 20)) continue;
+    std::vector<uint8_t> file(whole);
+    size_t made = 0, at = p - 4;
+    while (made < whole && at + 4 < b.size()) {
+      const size_t packed = word(at);
+      if (packed < 8 || packed > (1u << 20) || at + 4 + packed > b.size()) break;
+      z_stream z{};
+      if (inflateInit(&z) != Z_OK) break;
+      z.next_in = const_cast<uint8_t*>(&b[at + 4]), z.avail_in = uInt(packed), z.next_out = &file[made], z.avail_out = uInt(whole - made);
+      const int state = inflate(&z, Z_FINISH);
+      const size_t got = whole - made - z.avail_out;
+      inflateEnd(&z);
+      if (state != Z_STREAM_END || !got) break;
+      // (Other files aren't unpacked any further than their first piece.)
+      if (!made && (got < 80 || std::memcmp(file.data(), "Extended Module: ", 17))) break;
+      made += got, at = (at + 4 + packed + 1) & ~size_t(1);
+    }
+    if (made != whole) continue;
+    const std::shared_ptr<XmSong> song = xmSong(file.data(), file.size());
+    if (!song) continue;
+    N64Song one;
+    one.number = one.sequence = int(rom.xms.size()), one.title = "Song " + std::to_string(rom.xms.size() + 1);
+    rom.songs.push_back(std::move(one)), rom.xms.push_back(song), rom.musyxParts.emplace_back(p - 12, at);
+    p = at + 10;
+  }
+  if (rom.xms.empty()) return;
+  rom.way = "xm";
+  char text[64];
+  std::snprintf(text, sizeof text, "xm:songs=%zu@%zx-%zx", rom.xms.size(), rom.musyxParts.front().first, rom.musyxParts.back().second);
+  rom.found = text;
+}
+
+void factor5(N64Rom& rom) {
+  MusyxParts parts = musyxParts(rom.image, "Song 1");
+  std::vector<std::pair<size_t, size_t>> needed;
+  bool packed = false;
+  if (parts.songs.empty() || parts.banks.empty()) {
+    // Each part packed by itself, the songs too (Rogue Squadron, Battle for Naboo, Indiana Jones).
+    parts = {}, packed = true;
+    const std::vector<Block> blocks = zlibBlocks(rom.image);
+    std::vector<size_t> pools, projects, directories;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const char kind = musyxPart(blocks[i].data);
+      if (kind) (kind == 'i' ? pools : kind == 'p' ? projects : directories).push_back(i);
+    }
+    if (std::getenv("MUSYXDEBUG")) std::fprintf(stderr, "PACKED %zu blocks: %zu pools, %zu projects, %zu directories\n", blocks.size(), pools.size(), projects.size(), directories.size());
+    if (pools.empty() || projects.empty() || directories.empty()) return;
+    auto nearest = [](const std::vector<size_t>& list, size_t to) {
+      return *std::min_element(list.begin(), list.end(), [&](size_t a, size_t b) { return std::max(a, to) - std::min(a, to) < std::max(b, to) - std::min(b, to); });
+    };
+    for (const size_t i : pools) {
+      const Block &pool = blocks[i], &project = blocks[nearest(projects, i)], &directory = blocks[nearest(directories, i)];
+      MusyxBank b;
+      b.name = "Song 1", b.project = project.data, b.pool = pool.data, b.directory = directory.data;
+      b.at = musyxRecordingsAt(directory.data, rom.image, directory.to);
+      if (std::getenv("MUSYXDEBUG")) std::fprintf(stderr, "PACKED pool %zx project %zx directory %zx recordings %llx\n", pool.from, project.from, directory.from, static_cast<long long>(b.at));
+      if (b.at < 0) continue;
+      for (const Block* k : {&pool, &project, &directory}) needed.emplace_back(k->from, k->to);
+      parts.banks.push_back(std::move(b));
+    }
+    if (parts.banks.empty()) return;
+    for (const Block& block : blocks) {
+      if (scanStopped()) return;
+      MusyxParts inside = musyxParts(block.data, "Song 1");
+      if (!inside.songs.empty()) needed.emplace_back(block.from, block.to);
+      for (MusyxNotes& n : inside.songs) n.from = block.from, parts.songs.push_back(std::move(n));
+    }
+    for (size_t i = 0; i < parts.songs.size(); ++i) parts.songs[i].name = "Song " + std::to_string(i + 1);
+  }
+  if (parts.songs.empty()) return;
+  std::vector<MusyxBank> banks;
+  for (MusyxBank& b : parts.banks) {
+    const int64_t end = b.at + musyxExtent(b.directory);
+    if (b.at < 0 || end > int64_t(rom.image.size())) continue;
+    b.samples = std::make_shared<ImageSource>(rom.image.data() + b.at, rom.image.data() + end);
+    needed.emplace_back(packed ? size_t(b.at) : b.from, size_t(end));
+    banks.push_back(std::move(b));
+  }
+  if (banks.empty()) return;
+  size_t first = rom.image.size(), last = 0;
+  for (const MusyxNotes& n : parts.songs) {
+    first = std::min(first, n.from), last = std::max(last, n.from);
+    if (!packed) needed.emplace_back(n.from, std::min(rom.image.size(), n.from + n.data.size()));
+  }
+  rom.musyx = openMusyx(std::move(banks), std::move(parts.songs));
+  if (!rom.musyx) return;
+  std::sort(needed.begin(), needed.end());
+  for (const auto& [from, to] : needed) {
+    if (!rom.musyxParts.empty() && from <= rom.musyxParts.back().second) rom.musyxParts.back().second = std::max(rom.musyxParts.back().second, to);
+    else rom.musyxParts.emplace_back(from, to);
+  }
+  for (const MusyxSong& s : musyxSongs(*rom.musyx)) {
+    N64Song one;
+    one.number = s.index + 1, one.sequence = s.index, one.title = "Song " + std::to_string(one.number);
+    rom.songs.push_back(one);
+  }
+  char text[96];
+  std::snprintf(text, sizeof text, "musyx:songs=%zu@%zx-%zx", rom.songs.size(), first, last);
+  rom.way = "musyx", rom.found = text;
+}
+
+#include "n64_speed.inc"
+
+// The echo of a game whose program is packed (Banjo-Kazooie and Rare's others: "11 72"; gzip; Nintendo's three): looked for
+// in every packed piece. (Checked with recordings: tools/soundtracks/echo_check.py.)
+void packedEcho(N64Rom& rom) {
+  const uint8_t* d = rom.at(0);
+  const size_t size = rom.size();
+  size_t total = 0;
+  // (Rare's pieces lie right behind each other, at odd places too.)
+  for (size_t o = 0x1000; o + 0x40 <= size && total < (64u << 20); ++o) {
+    if (!(o & 0xFFFFF) && scanStopped()) return;
+    std::function<std::vector<uint8_t>(size_t)> open;
+    size_t end = 0;
+    if (d[o] == 0x11 && (d[o + 1] == 0x72 || d[o + 1] == 0x73)) {
+      // (With the length in front, or without.)
+      const size_t behind = d[o + 2] ? 2 : 6;
+      open = [&, behind](size_t most) { return inflated(d + o + behind, size - o - behind, most); };
+    } else if (d[o] == 0x1F && d[o + 1] == 0x8B && d[o + 2] == 8 && !(d[o + 3] & 0xE4)) {
+      size_t at = o + 10;
+      for (int text = 8; text <= 16; text <<= 1) if (d[o + 3] & text) { while (at < size && d[at]) ++at; ++at; }
+      if (at + 0x40 > size) continue;
+      open = [&, at](size_t most) { return inflated(d + at, size - at, most); };
+    } else if (!(o & 3) && (d[o] == 'Y' || d[o] == 'M') && d[o + 3] == '0') {
+      if (!std::memcmp(d + o, "Yaz0", 4)) open = [&](size_t) { return yaz0(d + o, size - o); };
+      else if (!std::memcmp(d + o, "Yay0", 4) || !std::memcmp(d + o, "MIO0", 4)) open = [&](size_t) { return threeStreams(d + o, size - o, end); };
+      else continue;
+    } else if (!(o & 1) && rncMark(d + o)) {
+      open = [&](size_t) { return rncUnpack(d + o, size - o, end); };
+    } else continue;
+    const auto x = open(4u << 20);
+    total += x.size();
+    EchoShape shape;
+    if (echoIn(x.data(), 0, x.size(), shape)) {
+      if (std::getenv("N64DEBUG")) std::fprintf(stderr, "echo in the piece at %zx, %zu taps, length %d\n", o, shape.taps.size(), shape.length);
+      rom.echo = std::move(shape);
+      return;
+    }
+  }
+}
+
+// Is it the console's first sound program (aspMain), whose levels move by multiplying? In the later ones they move in a
+// straight line. What runs is a program for the sound chip, and each has a table of its own behind the same sixteen bytes
+// (the word 40 bytes in tells them apart, as in the emulators). Checked against recordings: Body Harvest, Mario Party,
+// Bomberman 64, BattleTanx the one way, Chameleon Twist 2, Blast Corps (1E3C1390) and GoldenEye the other.
+bool steepFades(const N64Rom& rom) {
+  constexpr uint8_t kHead[16] = {0, 0, 0, 1, 0, 2, 0xFF, 0xFF, 0, 0x20, 8, 0, 0x7F, 0xFF, 0x40, 0};
+  const uint8_t* d = rom.image.data();
+  for (size_t at = 0x1000; at + 48 <= rom.size(); at += 8)
+    if (d[at + 3] == 1 && d[at + 5] == 2 && !std::memcmp(d + at, kHead, sizeof kHead) && be32(d + at + 40) == 0x1E24138C) return true;
+  return false;
 }
 
 void findSongs(N64Rom& rom) {
@@ -3331,9 +3809,45 @@ void findSongs(N64Rom& rom) {
   if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), ead(rom);
   if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), oot(rom);
   if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), wess(rom);
+  if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), paper(rom);
   if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), rom.trackChannels = false, libmus(rom);
+  if (rom.songs.empty() && rom.streams.empty() && !scanStopped()) matsu(rom);
+  if (rom.songs.empty() && rom.streams.empty() && !scanStopped()) factor5(rom);
+  if (rom.songs.empty() && rom.streams.empty() && !rom.musyx && !scanStopped()) rom.h2o = openH2o(rom.image);
+  if (rom.h2o) {
+    for (const int n : h2oNumbers(*rom.h2o)) {
+      N64Song song;
+      song.number = song.sequence = n, song.title = "Song " + std::to_string(n + 1);
+      rom.songs.push_back(std::move(song));
+    }
+    rom.musyxParts = h2oParts(*rom.h2o), rom.way = "h2o";
+    rom.found = "h2o:songs=" + std::to_string(rom.songs.size());
+    return;
+  }
+  if (rom.songs.empty() && rom.streams.empty() && !rom.musyx && !scanStopped()) packedXms(rom);
+  if (!rom.xms.empty()) return;
+  if (rom.songs.empty() && rom.streams.empty() && !rom.musyx && !scanStopped()) longSounds(rom);
+  if (rom.musyx) return;
   char text[96];
   size_t first = rom.size(), last = 0;
+  if (!rom.streams.empty()) {
+    rom.way = "recordings";
+    for (const N64Stream& s : rom.streams) first = std::min(first, size_t(s.at)), last = std::max(last, size_t(s.at + s.size));
+    std::snprintf(text, sizeof text, ":songs=%zu@%zx-%zx", rom.streams.size(), first, last);
+    rom.found = rom.way + text;
+    return;
+  }
+  // (The standard library's banks. Libmus is told its speed by musRate; the others have their own ways.)
+  static const std::set<std::string> kStandard = {"s1", "s2", "loose", "midi", "mbf0", "packed"};
+  const std::string plainWay = rom.way.substr(0, rom.way.find('+'));
+  rom.steep = kStandard.count(plainWay) && !rom.hal && steepFades(rom);
+  if (kStandard.count(plainWay) && !rom.hal && !scanStopped()) if (const int speed = outputSpeed(rom)) for (Bank& b : rom.banks) b.rate = speed;
+  if (plainWay == "libmus") if (const int speed = heardSpeed(rom)) for (Bank& b : rom.banks) b.rate = speed;
+  if (!rom.echo.own && (kStandard.count(plainWay) || plainWay == "libmus" || plainWay == "konami") && !scanStopped()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    packedEcho(rom);
+    if (std::getenv("N64DEBUG")) std::fprintf(stderr, "ECHO %s %s %d %zu taps %.3f s\n", plainWay.c_str(), rom.echo.own ? "packed" : "usual", rom.echo.length, rom.echo.taps.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  } else if (std::getenv("N64DEBUG")) std::fprintf(stderr, "ECHO %s %s %d %zu taps\n", plainWay.c_str(), rom.echo.own ? "open" : "other", rom.echo.length, rom.echo.taps.size());
   std::set<int> used;
   for (const Sequence& q : rom.sequences) {
     if (q.where) first = std::min(first, q.where), last = std::max(last, q.where);
@@ -3355,7 +3869,7 @@ uint64_t songsPrint(const N64Rom& rom) {
   auto add = [&](uint64_t v) { for (int i = 0; i < 8; ++i) h = (h ^ ((v >> (i * 8)) & 0xFF)) * 1099511628211ull; };
   auto addFloat = [&](float f) { uint32_t u; std::memcpy(&u, &f, 4); add(u); };
   for (char c : rom.found) add(uint8_t(c));
-  add(rom.hal), add(rom.trackChannels), add(uint64_t(rom.echo.length));
+  add(rom.hal), add(rom.trackChannels), add(rom.steep), add(uint64_t(rom.echo.length));
   for (const Tap& p : rom.echo.taps) add(uint64_t(p.input)), add(uint64_t(p.output)), addFloat(p.back), addFloat(p.forward), addFloat(p.gain), addFloat(p.pass);
   for (const Sequence& q : rom.sequences) {
     add(q.where), add(uint64_t(q.division)), add(uint64_t(q.bank)), add(uint64_t(q.noteCount)), add(uint64_t(q.volume)), add(uint64_t(q.list));
@@ -3405,6 +3919,7 @@ std::vector<std::pair<size_t, size_t>> neededParts(const std::vector<uint8_t>& w
   std::vector<uint8_t> image = whole;
   const uint64_t want = look(image, first);
   if (first.songs.empty()) return all;
+  if (first.musyx || first.h2o || !first.xms.empty()) return first.musyxParts;
   // The samples are always needed (to be heard; finding the songs does not read them).
   std::vector<std::pair<size_t, size_t>> parts;
   for (const Bank& b : first.banks) {
@@ -3502,11 +4017,24 @@ std::vector<uint8_t> wholeCartridge(Source& image) {
 }
 
 uint64_t printOf(Source& image) {
+  // (Of a big cartridge in a zip it is worked out once: Conker's 148 songs each unpacked all 64 MB for it.)
+  static std::mutex lock;
+  static std::map<uint64_t, uint64_t> seen;
+  const uint64_t mark = image.likeness();
+  if (mark) {
+    std::lock_guard<std::mutex> hold(lock);
+    if (const auto known = seen.find(mark); known != seen.end()) return known->second;
+  }
   uint64_t h = 1469598103934665603ull ^ uint64_t(image.size());
   std::array<uint8_t, 64> b;
   for (int i = 0; i < 64; ++i) {
     if (!image.read(i == 0 ? 0 : image.size() / 64 * i, b.data(), b.size())) return 0;
     for (uint8_t c : b) h = (h ^ c) * 1099511628211ull;
+  }
+  if (mark) {
+    std::lock_guard<std::mutex> hold(lock);
+    if (seen.size() > 100) seen.clear();
+    seen[mark] = h | 1;
   }
   return h | 1;
 }
@@ -3543,7 +4071,7 @@ std::shared_ptr<N64Rom> n64Rom(Source& image) {
   std::shared_ptr<N64Rom>& last = slot->rom;
   if (last && last->print == print) {
     if (marks && !last->songs.empty()) markParts(*last, last->partsKnown ? std::vector<uint8_t>() : wholeCartridge(image), *marks);
-    return last->songs.empty() ? nullptr : last;
+    return last->songs.empty() && last->streams.empty() ? nullptr : last;
   }
   last.reset();
   auto rom = std::make_shared<N64Rom>();
@@ -3569,7 +4097,9 @@ std::shared_ptr<N64Rom> n64Rom(Source& image) {
     if (!b.samplesAt && b.waves.empty()) continue;
     for (const Wave& w : b.waves) low = std::min(low, b.samplesAt + w.at), high = std::max(high, std::min(size, b.samplesAt + w.at + w.length));
   }
-  if (rom->songs.empty() || low >= high) {
+  if (rom->musyx || rom->h2o || !rom->xms.empty()) {
+    rom->image = {};
+  } else if (rom->songs.empty() || low >= high) {
     rom->songs.clear();
     rom->image = {};
   } else {
@@ -3578,9 +4108,10 @@ std::shared_ptr<N64Rom> n64Rom(Source& image) {
     for (Bank& b : rom->banks) b.samplesAt -= low;
   }
   last = rom;
-  return rom->songs.empty() ? nullptr : rom;
+  return rom->songs.empty() && rom->streams.empty() ? nullptr : rom;
 }
 
+const std::vector<N64Stream>& n64Streams(const N64Rom& rom) { return rom.streams; }
 const std::vector<N64Song>& n64Songs(const N64Rom& rom) { return rom.songs; }
 const std::string& n64Found(const N64Rom& rom) { return rom.found; }
 
@@ -3604,8 +4135,23 @@ struct Voice {
   bool fresh = true, held = false;
 
   // The level at a moment of the note's life: up to the first level, down to the second, and away once let go.
-  double level(int64_t t) const {
+  // floor: above 0, the older standard library's way, whose lowest level that is. There every level is reached by
+  // multiplying: a note let go has lost most of its loudness at once, and one that comes in slowly is heard late.
+  double level(int64_t t, double floor = 0) const {
     const int64_t off = held ? INT64_MAX / 2 : this->off;
+    if (floor > 0) {
+      const auto move = [&](double from, double to, double part) {
+        from = std::max(from, floor), to = std::max(to, floor);
+        return from * std::pow(to / from, std::clamp(part, 0.0, 1.0));
+      };
+      const auto held = [&](double at) {
+        if (at < attack) return move(0, first, at / attack);
+        if (decay < 0) return first;
+        return at < attack + decay ? move(first, second, (at - attack) / decay) : second;
+      };
+      if (t < off) return held(double(t));
+      return double(t - off) >= release ? 0.0 : move(held(double(off)), 0, double(t - off) / release);
+    }
     const auto held = [&](double at) {
       if (at < attack) return first * at / attack;
       if (decay < 0) return first;
@@ -3659,7 +4205,11 @@ const std::array<std::array<float, 4>, 257>& curve() {
 
 } // namespace
 
+#include "n64_h2o.inc"
+
 struct N64Player::State : Playback {
+  std::unique_ptr<MusyxPlayer> other;  // Factor 5's songs have a player of their own
+  std::unique_ptr<TrackerPlayer> tracker;  // and so have H2O's and FastTracker 2's
   std::shared_ptr<N64Rom> rom;
   const Sequence* notes = nullptr;
   const Bank* bank = nullptr;
@@ -3676,7 +4226,11 @@ struct N64Player::State : Playback {
   std::vector<Round> rounds;
   std::vector<std::pair<int64_t, int64_t>> clock;  // (tick, sample) at every change of tempo and jump
 
-  bool heard(size_t track) const { return track >= 32 || (song.parts >> track & 1); }
+  // (Parts are tracks where each track has its own volume, and else the channels of the notes.)
+  bool heard(size_t track, int channel) const {
+    const size_t part = rom->trackChannels ? track : size_t(channel);
+    return part >= 32 || (song.parts >> part & 1);
+  }
 
   void start() {
     static_cast<Playback&>(*this) = Playback{};
@@ -3688,8 +4242,10 @@ struct N64Player::State : Playback {
         if (i != 9 || rom->trackChannels || bank->percussion < 0) instrument(channels[i], 0);
     for (size_t i = 0; i < tracks.size(); ++i) tracks[i].ended = notes->tracks[i].empty();
     setTempo(song.tempo > 0 ? uint32_t(60000000 / song.tempo) : 500000);
-    line.assign(size_t(rom->echo.length) + 1, 0.0f);
-    passed.assign(rom->echo.taps.size(), 0.0f);
+    // Super Smash Bros. has a room of its own, but not on its main menu (22 other songs fit their recordings best with it).
+    room = rom->hal && rom->echo.own && song.number == 45 ? &kUsualEcho : &rom->echo;
+    line.assign(size_t(room->length) + 1, 0.0f);
+    passed.assign(room->taps.size(), 0.0f);
   }
 
   // (Never more than one step a sample, whatever a damaged song says.)
@@ -3713,7 +4269,7 @@ struct N64Player::State : Playback {
   }
 
   void note(size_t track, const Event& e) {
-    if (!heard(track)) return;
+    if (!heard(track, e.channel)) return;
     const size_t where = rom->trackChannels ? track : e.channel;
     const Channel& c = channels[where];
     if (e.b == 0) return;
@@ -3789,8 +4345,8 @@ struct N64Player::State : Playback {
             t.next = e.value;
             if (measuring && e.left == 255 && !rounds[i].done) {
               bool sounds = false;
-              for (size_t k = e.value; k < self && !sounds; ++k) sounds = list[k].kind == Event::Note;
-              rounds[i] = {tick, sounds && heard(i) ? period : 0, true};
+              for (size_t k = e.value; k < self && !sounds; ++k) sounds = list[k].kind == Event::Note && heard(i, list[k].channel);
+              rounds[i] = {tick, sounds ? period : 0, true};
             }
             break;
           }
@@ -3809,8 +4365,9 @@ struct N64Player::State : Playback {
   }
 
   // The echo: one value in, one out.
+  const EchoShape* room = nullptr;
   float echoed(float in) {
-    const auto& shape = rom->echo;
+    const auto& shape = *room;
     const size_t size = line.size();
     head = head + 1 == size ? 0 : head + 1;
     line[head] = in;
@@ -3843,7 +4400,8 @@ struct N64Player::State : Playback {
         const double strength = v.strength * c.volume / 127.0 * c.second / 127.0 * notes->volume / 127.0;
         const int pan = std::clamp(c.pan - 64 + v.sound->pan, 0, 127);
         const auto gains = [&](int64_t t, float* g) {
-          const double all = strength * strength * v.level(t), dry = all * std::cos(c.echo / 127.0 * kPi / 2), send = all * std::sin(c.echo / 127.0 * kPi / 2);
+          const double loud = strength * strength;
+          const double all = loud * v.level(t, rom->steep ? std::min(1.0, 1 / std::max(1.0, 32767 * loud)) : 0), dry = all * std::cos(c.echo / 127.0 * kPi / 2), send = all * std::sin(c.echo / 127.0 * kPi / 2);
           const double l = std::cos(pan / 127.0 * kPi / 2), r = std::sin(pan / 127.0 * kPi / 2);
           g[0] = float(dry * l), g[1] = float(dry * r), g[2] = float(send * (l + r) * 0.70710678);
         };
@@ -3893,8 +4451,48 @@ struct N64Player::State : Playback {
   }
 };
 
+// (For tools/soundtracks/n64_speed.py: every ready sample's own pitch beside the key its bank gives it. At the game's real
+// output speed the two agree, for most of the instruments, to the octave.)
+void sayKeys(const Bank& bank) {
+  for (size_t i = 0; i < bank.sounds.size(); ++i) {
+    const Sound& s = bank.sounds[i];
+    if (s.wave < 0) continue;
+    const Wave& w = bank.waves[size_t(s.wave)];
+    constexpr int kWindow = 2048, kMost = 1100;
+    if (int(w.pcm.size()) < kWindow + kMost + 64) continue;
+    const size_t last = w.pcm.size() - kWindow - kMost, at = w.loops ? std::min<size_t>(w.loopStart, last) : last / 3;
+    const int16_t* x = w.pcm.data() + at;
+    std::vector<double> d(kMost + 1);
+    double sum = 0, power = 0;
+    for (int k = 0; k < kWindow; ++k) power += double(x[k]) * x[k];
+    if (power < 1e8) continue;
+    for (int lag = 1; lag <= kMost; ++lag) {
+      for (int k = 0; k < kWindow; ++k) { const double e = double(x[k]) - x[k + lag]; d[size_t(lag)] += e * e; }
+      sum += d[size_t(lag)];
+      d[size_t(lag)] = d[size_t(lag)] * lag / std::max(sum, 1.0);  // (YIN's measure: 0 = the same again, 1 = nothing in common)
+    }
+    int best = 0;
+    for (int lag = 12; lag < kMost; ++lag) if (d[size_t(lag)] < 0.12 && d[size_t(lag)] <= d[size_t(lag) + 1]) { best = lag; break; }
+    if (!best) continue;
+    const double a = d[size_t(best) - 1], b = d[size_t(best)], c = d[size_t(best) + 1], fine = a - 2 * b + c > 1e-9 ? best + 0.5 * (a - c) / (a - 2 * b + c) : best;
+    std::fprintf(stderr, "KEY %zu key %d detune %d range %d-%d rate %d period %.2f clear %.3f\n", i, s.keyBase, s.detune, s.keyMin, s.keyMax, bank.rate, fine, 1 - b);
+  }
+}
+
 N64Player::N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops, double fadeSeconds) : state_(std::make_unique<State>()) {
   State& s = *state_;
+  if (rom && rom->musyx) {
+    s.other = std::make_unique<MusyxPlayer>(rom->musyx, song.sequence, loops, fadeSeconds), s.rate = MusyxPlayer::kRate;
+    return;
+  }
+  if (rom && rom->h2o) {
+    s.tracker = std::make_unique<H2oPlayer>(rom->h2o, song.sequence, loops, fadeSeconds), s.rate = H2oPlayer::kRate;
+    return;
+  }
+  if (rom && !rom->xms.empty()) {
+    if (song.sequence >= 0 && size_t(song.sequence) < rom->xms.size()) s.tracker = xmPlayer(rom->xms[size_t(song.sequence)], loops, fadeSeconds), s.rate = kXmRate;
+    return;
+  }
   if (!rom || song.sequence < 0 || size_t(song.sequence) >= rom->sequences.size()) return;
   s.rom = rom;
   s.song = song;
@@ -3918,7 +4516,7 @@ N64Player::N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops
       for (const Event& e : q.tracks[t]) {
         const size_t c = rom->trackChannels ? t : e.channel;
         if (e.kind == Event::Program) program[c] = e.a;
-        if (e.kind == Event::Note && s.heard(t)) used.emplace(program[c], e.a << 8 | e.b);
+        if (e.kind == Event::Note && s.heard(t, e.channel)) used.emplace(program[c], e.a << 8 | e.b);
       }
     }
     // A channel shared by tracks may have another instrument when a note comes than the order above says: take every one.
@@ -3928,6 +4526,7 @@ N64Player::N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops
     for (int p : programs)
       for (int k : keys)
         if (const Sound* found = soundFor(bank, p, k >> 8, k & 255)) rom->decode(bank, bank.waves[size_t(found->wave)]);
+    if (std::getenv("N64KEYS")) sayKeys(bank);
   }
   if (loopEnd > loopStart && loopStart >= 0) {
     s.fadeSamples = int64_t(fadeSeconds * s.rate);
@@ -3939,13 +4538,15 @@ N64Player::N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops
 }
 
 N64Player::~N64Player() = default;
-bool N64Player::ok() const { return state_->notes != nullptr; }
+bool N64Player::ok() const { return state_->other ? state_->other->ok() : state_->tracker ? state_->tracker->ok() : state_->notes != nullptr; }
 int N64Player::rate() const { return state_->rate; }
-int64_t N64Player::position() const { return state_->produced; }
+int64_t N64Player::position() const { return state_->other ? state_->other->position() : state_->tracker ? state_->tracker->position() : state_->produced; }
 void N64Player::notes(int& found, int& missing) const { found = state_->found, missing = state_->missing; }
 
 void N64Player::measure(int64_t& length, int64_t& loopStart, int64_t& loopEnd) {
   State& s = *state_;
+  if (s.other) return s.other->measure(length, loopStart, loopEnd);
+  if (s.tracker) return s.tracker->measure(length, loopStart, loopEnd);
   length = loopStart = loopEnd = -1;
   if (!ok()) return;
   s.measuring = true;
@@ -3978,6 +4579,8 @@ void N64Player::measure(int64_t& length, int64_t& loopStart, int64_t& loopEnd) {
 
 int N64Player::render(int16_t* stereo, int frames) {
   State& s = *state_;
+  if (s.other) return s.other->render(stereo, frames);
+  if (s.tracker) return s.tracker->render(stereo, frames);
   if (!ok()) return 0;
   int written = 0;
   while (written < frames) {
@@ -4004,6 +4607,8 @@ int N64Player::render(int16_t* stereo, int frames) {
 
 void N64Player::seek(int64_t sample) {
   State& s = *state_;
+  if (s.other) return s.other->seek(sample);
+  if (s.tracker) return s.tracker->seek(sample);
   if (!ok()) return;
   if (s.stopAt >= 0) sample = std::min(sample, s.stopAt);
   if (sample < s.produced) s.start();

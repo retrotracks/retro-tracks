@@ -24,6 +24,10 @@ struct SaturnSong {
   // Further tone banks, by the number the song asks for them (all other numbers: the one above).
   struct Tone { int number = 0; std::string file; int64_t at = 0, size = 0; };
   std::vector<Tone> more;
+  // Where the driver stands, when it is no file of its own.
+  std::string driverFile;
+  int64_t driverAt = 0;
+  static constexpr int kDriver = 16;  // (its number among the banks behind tonFile in path())
   std::string title;
   int64_t length = 0, loopStart = -1, loopEnd = -1;  // samples at 44,100, one time through (loopEnd = length)
 

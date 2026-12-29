@@ -183,7 +183,7 @@ struct AkaoTrack {
         drums = true;
         if (version == 3) put(Event::Program, kDrums);
         else if (const size_t at = jump(); kits && (kits->size() < 100 || kits->count(at))) put(Event::Program, kDrums + 1 + kits->emplace(at, int(kits->size())).first->second);
-        put(Event::Shape, -1, 0, 255);
+        put(Event::Shape, -1, 0, 0, 255);
         break;
       case 5: drums = false; break;
       case 6: {
@@ -257,15 +257,15 @@ struct AkaoTrack {
             wide(op - 0xE8, byte, jump, drums, layers, passed, calls);
             if (gone) return;
             break;
-          case 0xF2: put(Event::Program, byte()), put(Event::Shape, -1, 0, 255); break;
-          case 0xF4: put(Event::Program, byte()), put(Event::Shape, -1, 0, 255), byte(); break;  // (a second sound laid over it)
+          case 0xF2: put(Event::Program, byte()), put(Event::Shape, -1, 0, 0, 255); break;
+          case 0xF4: put(Event::Program, byte()), put(Event::Shape, -1, 0, 0, 255), byte(); break;  // (a second sound laid over it)
           default: if (const int n = after(op, 0); n >= 0) p += size_t(n); else bad = true, why = op; break;
         }
         continue;
       }
       switch (meant) {
         case 0xA0: return;
-        case 0xA1: put(Event::Program, byte()), put(Event::Shape, -1, 0, 255); break;
+        case 0xA1: put(Event::Program, byte()), put(Event::Shape, -1, 0, 0, 255); break;
         case 0xA2: once = byte(); break;
         case 0xA3: { const int v = byte() & 127; sets(loud, v), put(Event::Volume, v); break; }
         case 0xA4: { int over = byte(); if (!over) over = 256; put(Event::Lean, int8_t(byte()), uint32_t(over)); break; }
@@ -277,25 +277,25 @@ struct AkaoTrack {
         case 0xAA: { const int v = place(byte()); sets(side, v), put(Event::Pan, v); break; }
         case 0xAB: { int over = byte(); if (!over) over = 256; const int v = place(byte()); sets(side, v, uint32_t(over)), put(Event::Pan, v, uint32_t(over)); break; }
         case 0xAC: byte(); break;
-        case 0xAD: put(Event::Shape, byte(), 0, 0); break;
-        case 0xAE: put(Event::Shape, byte(), 0, 1); break;
-        case 0xAF: put(Event::Shape, byte(), 0, 2); break;
-        case 0xB0: put(Event::Shape, byte(), 0, 1), put(Event::Shape, byte(), 0, 2); break;
-        case 0xB1: put(Event::Shape, byte(), 0, 3); break;
-        case 0xB2: put(Event::Shape, byte(), 0, 4); break;
-        case 0xB3: put(Event::Shape, -1, 0, 255); break;
+        case 0xAD: put(Event::Shape, byte(), 0, 0, 0); break;
+        case 0xAE: put(Event::Shape, byte(), 0, 0, 1); break;
+        case 0xAF: put(Event::Shape, byte(), 0, 0, 2); break;
+        case 0xB0: put(Event::Shape, byte(), 0, 0, 1), put(Event::Shape, byte(), 0, 0, 2); break;
+        case 0xB1: put(Event::Shape, byte(), 0, 0, 3); break;
+        case 0xB2: put(Event::Shape, byte(), 0, 0, 4); break;
+        case 0xB3: put(Event::Shape, -1, 0, 0, 255); break;
         case 0xB4: { const int wait = byte(), rate = byte(), kind = byte(); put(Event::Sway, rate ? rate : 256, 0, wait, kind); break; }
         case 0xB5: put(Event::SwayDepth, byte()); break;
-        case 0xB6: put(Event::SwayDepth, 0, 0, 1); break;
-        case 0xB7: put(Event::Shape, byte(), 0, 5); break;
+        case 0xB6: put(Event::SwayDepth, 0, 0, 0, 1); break;
+        case 0xB7: put(Event::Shape, byte(), 0, 0, 5); break;
         case 0xB8: byte(), byte(), byte(); break;
         case 0xB9: byte(); break;
         case 0xBA: break;
-        case 0xBB: put(Event::Shape, byte(), 0, 6); break;
+        case 0xBB: put(Event::Shape, byte(), 0, 0, 6); break;
         case 0xBC: byte(), byte(); break;
         case 0xBD: byte(); break;
         case 0xBE: break;
-        case 0xBF: put(Event::Shape, byte(), 0, 7); break;
+        case 0xBF: put(Event::Shape, byte(), 0, 0, 7); break;
         case 0xC0: transpose = int8_t(byte()); break;
         case 0xC1: transpose += int8_t(byte()); break;
         case 0xC2: put(Event::Echo, 1); break;
@@ -320,7 +320,7 @@ struct AkaoTrack {
           p = layers.back().at;
           if (!s) return;
           break;
-        case 0xCB: slur = full = false; put(Event::Noise, 0), put(Event::SwayDepth, 0, 0, 1); break;
+        case 0xCB: slur = full = false; put(Event::Noise, 0), put(Event::SwayDepth, 0, 0, 0, 1); break;
         case 0xCC: slur = true; break;
         case 0xCD: slur = false; break;
         case 0xCE: case 0xCF: byte(); break;
@@ -360,7 +360,7 @@ struct AkaoTrack {
             case 0x11: break;
             case 0x12: { int over = byte(); if (!over) over = 256; const int v = byte() & 127; sets(loud, v, uint32_t(over)), put(Event::Volume, v, uint32_t(over)); break; }
             case 0x13: case 0x1A: case 0x1B: break;
-            case 0x14: put(Event::Program, kSplit + (byte() & 15)), put(Event::Shape, -1, 0, 255); break;
+            case 0x14: put(Event::Program, kSplit + (byte() & 15)), put(Event::Shape, -1, 0, 0, 255); break;
             case 0x15: case 0x16: byte(), byte(); break;
             case 0x19: byte(), byte(); if (version == 3) byte(); break;
             case 0x1C: byte(); break;

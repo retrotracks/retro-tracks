@@ -1,6 +1,7 @@
 // Games kept in zips, read where they lie: check points through the packed data give quick jumps to any spot.
 #include "readers.h"
 
+#include <array>
 #include <zlib.h>
 
 #include <algorithm>
@@ -14,7 +15,10 @@ namespace gamemusic {
 bool zipEntries(Source& image, std::vector<ZipEntry>& entries) {
   const int64_t size = image.size();
   uint8_t magic[4];
-  if (size < 22 || !image.read(0, magic, 4) || (le32(magic) != 0x04034B50u && le32(magic) != 0x08074B50u)) return false;
+  if (size < 22 || !image.read(0, magic, 4)) return false;
+  const bool program = magic[0] == 'M' && magic[1] == 'Z';  // (one that unpacks itself, called .zip)
+  // (0x30304B50: "made for several disks, fitted on one", as PKZIP marks it.)
+  if (!program && le32(magic) != 0x04034B50u && le32(magic) != 0x08074B50u && le32(magic) != 0x30304B50u) return false;
   const size_t tail = size_t(std::min<int64_t>(size, 65557));
   std::vector<uint8_t> end(tail);
   if (!image.read(size - int64_t(tail), end.data(), tail)) return false;
@@ -41,6 +45,7 @@ bool zipEntries(Source& image, std::vector<ZipEntry>& entries) {
   if (!image.read(start, list.data(), list.size()) || list.size() < 4 || le32(list.data()) != 0x02014B50u) {
     if (before < 0 || before == start || !image.read(before, list.data(), list.size())) return false;
   }
+  if (program && (list.size() < 46 || le32(list.data()) != 0x02014B50u)) return false;
   for (size_t p = 0; p + 46 <= list.size() && int64_t(entries.size()) < count;) {
     const uint8_t* e = list.data() + p;
     if (le32(e) != 0x02014B50u) break;
@@ -68,6 +73,11 @@ bool zipEntries(Source& image, std::vector<ZipEntry>& entries) {
     }
     if (!z.name.empty() && z.name.back() != '/' && z.size >= 0 && z.packed >= 0 && z.offset >= 0) entries.push_back(std::move(z));
     p += 46 + name + extra + comment;
+  }
+  // (In a program the files' places may count from where the archive begins.)
+  if (program && !entries.empty() && before > start) {
+    uint8_t head[4];
+    if (!image.read(entries.front().offset, head, 4) || le32(head) != 0x04034B50u) for (ZipEntry& z : entries) z.offset += before - start;
   }
   return !entries.empty();
 }
@@ -120,6 +130,18 @@ public:
         span_(std::max<int64_t>(4 << 20, size / 400)), in_(128 << 10), window_(kWindow) {
     points_.push_back({});
     if (!saved_.empty()) loaded_ = load();
+  }
+  // (From the packed bytes: looking into the unpacked ones would mean unpacking it all.)
+  uint64_t likeness() override {
+    uint64_t h = 1469598103934665603ull ^ uint64_t(size_);
+    std::array<uint8_t, 64> b;
+    const int64_t whole = packed_->size();
+    for (int i = 0; i < 64; ++i) {
+      const size_t n = size_t(std::min<int64_t>(int64_t(b.size()), whole));
+      if (!packed_->read((whole - int64_t(n)) / 63 * i, b.data(), n)) return 0;
+      for (size_t k = 0; k < n; ++k) h = (h ^ b[k]) * 1099511628211ull;
+    }
+    return h | 1;
   }
   ~DeflateSource() override {
     if (alive_) inflateEnd(&z_);
@@ -294,13 +316,13 @@ private:
 
 class ZipFiles : public Container {
 public:
-  ZipFiles(std::shared_ptr<Source> image, std::vector<ZipEntry> entries, std::string id) : image_(std::move(image)), id_(std::move(id)) {
+  ZipFiles(std::shared_ptr<Source> image, std::vector<ZipEntry> entries, std::string id, const char* format) : image_(std::move(image)), id_(std::move(id)), format_(format) {
     for (auto& e : entries) {
       files_.push_back({e.name, int64_t(entries_.size()), e.size});
       entries_.push_back(std::move(e));
     }
   }
-  const char* format() const override { return "Zip"; }
+  const char* format() const override { return format_; }
   const std::vector<Entry>& files() const override { return files_; }
   std::shared_ptr<Source> open(const Entry& entry) override {
     if (entry.offset < 0 || size_t(entry.offset) >= entries_.size()) return nullptr;
@@ -312,6 +334,7 @@ private:
   std::vector<ZipEntry> entries_;
   std::vector<Entry> files_;
   std::string id_;
+  const char* format_;
 };
 
 } // namespace
@@ -363,10 +386,10 @@ std::shared_ptr<Source> openZipEntry(const std::shared_ptr<Source>& image, const
   return std::make_shared<DeflateSource>(std::move(packed), entry.size, std::move(saved));
 }
 
-std::unique_ptr<Container> openZipFiles(const std::shared_ptr<Source>& image, const std::string& id) {
+std::unique_ptr<Container> openZipFiles(const std::shared_ptr<Source>& image, const std::string& id, const char* format) {
   std::vector<ZipEntry> entries;
   if (!zipEntries(*image, entries)) return nullptr;
-  return std::make_unique<ZipFiles>(image, std::move(entries), id);
+  return std::make_unique<ZipFiles>(image, std::move(entries), id, format);
 }
 
 } // namespace gamemusic

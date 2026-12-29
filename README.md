@@ -235,7 +235,7 @@ loses scans of your own that the database doesn't have. A copy lies in the folde
 
 ## What it can read
 
-44 systems, from the NES to the Switch. The app comes with a list of about 34,000 releases and where their music lies, so those are read in seconds. Other
+46 systems, from the NES to the Switch, and MS-DOS as an experiment. The app comes with a list of about 35,000 releases and where their music lies, so those are read in seconds. Other
 games are searched, which takes a little longer.
 
 <details>
@@ -243,34 +243,35 @@ games are searched, which takes a little longer.
 
 | Console | Releases tried | With music |
 | --- | ---: | ---: |
-| Nintendo Entertainment System | 5,980 | 3,731 |
+| Nintendo Entertainment System | 5,981 | 3,886 |
 | Famicom Disk System | 200 | 140 |
-| Super Nintendo | 3,904 | 3,503 |
-| Game Boy | 2,168 | 1,883 |
-| Game Boy Color | 2,613 | 1,955 |
-| Game Boy Advance | 3,831 | 3,333 |
+| Super Nintendo | 3,906 | 3,503 |
+| Game Boy | 2,168 | 1,890 |
+| Game Boy Color | 2,614 | 1,980 |
+| Game Boy Advance | 3,832 | 3,333 |
 | Virtual Boy | 22 | 21 |
-| Nintendo 64 | 1,296 | 817 |
+| Nintendo 64 | 1,296 | 997 |
 | Nintendo 64DD | 15 | 7 |
-| Nintendo DS | 3,023 | 2,363 |
-| Nintendo 3DS | 437 | 384 |
-| GameCube | 669 | 495 |
+| Nintendo DS | 3,029 | 2,369 |
+| Nintendo 3DS | 440 | 387 |
+| GameCube | 669 | 512 |
 | Wii | 1,355 | 1,022 |
 | Wii U | 113 | 90 |
-| Nintendo Switch | 1,043 | 542 |
-| PlayStation | 2,153 | 1,945 |
-| PlayStation Portable | 1,257 | 1,097 |
-| PlayStation 2 | 1,633 | 1,474 |
+| Nintendo Switch | 1,080 | 574 |
+| PlayStation | 2,158 | 1,958 |
+| PlayStation Portable | 1,285 | 1,122 |
+| PlayStation 2 | 1,647 | 1,487 |
+| PlayStation 3 | 10 | 8 |
 | SG-1000 | 188 | 110 |
 | Master System | 1,025 | 700 |
 | Game Gear | 800 | 654 |
-| Genesis / Mega Drive | 3,569 | 3,007 |
-| Sega CD / Mega-CD | 42 | 38 |
-| Sega 32X | 50 | 37 |
-| Sega Saturn | 650 | 592 |
-| Dreamcast | 147 | 133 |
-| Xbox | 14 | 12 |
-| Xbox 360 | 17 | 10 |
+| Genesis / Mega Drive | 3,574 | 3,000 |
+| Sega CD / Mega-CD | 128 | 109 |
+| Sega 32X | 50 | 40 |
+| Sega Saturn | 650 | 611 |
+| Dreamcast | 147 | 141 |
+| Xbox | 21 | 18 |
+| Xbox 360 | 18 | 11 |
 | PC Engine / TurboGrafx-16 | 297 | 267 |
 | SuperGrafx | 5 | 5 |
 | PC Engine CD / TurboGrafx-CD | 108 | 107 |
@@ -285,6 +286,7 @@ games are searched, which takes a little longer.
 | Amiga CD32 | 154 | 89 |
 | Commodore CDTV | 4 | 0 |
 | MSX and MSX2 | 682 | 451 |
+| MS-DOS | 1,716 | 329 |
 | Philips CD-i | 54 | 40 |
 | 3DO | 196 | 92 |
 | PICO-8 | 2,533 | 1,780 |

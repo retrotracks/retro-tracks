@@ -251,10 +251,55 @@ private:
   uint8_t head_[kHead] = {};
 };
 
+// Square's films (Final Fantasy VIII and IX, Chrono Cross): of every picture's sectors the first two are sound, left and
+// right, each with a head in front (`skip`). PlayStation sound, woven here block by block.
+class SquareFilmSource : public Source {
+public:
+  SquareFilmSource(std::shared_ptr<Source> file, const RawSound& sound) : file_(std::move(file)), sound_(sound), blocks_(sound.samples() / 28) {}
+  int64_t size() const override { return blocks_ * 32; }
+  // The first block of a picture: always as many, or at 48,000 Hz 800 in seven pictures.
+  static int64_t first(const RawSound& s, int64_t picture) { return s.block > 0 ? picture * (s.block / 16) : (picture * 800 + 6) / 7; }
+  static int64_t pictures(const RawSound& s) { return s.period >= 4096 && s.size >= 4096 ? (s.size - 4096) / s.period + 1 : 0; }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!liesIn(offset, length, size())) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    std::lock_guard<std::mutex> lock(mutex_);
+    while (length > 0) {
+      const int64_t block = offset / 32;
+      int64_t picture = sound_.block > 0 ? block / (sound_.block / 16) : block * 7 / 800;
+      while (first(sound_, picture + 1) <= block) ++picture;
+      while (picture > 0 && first(sound_, picture) > block) --picture;
+      const int64_t from = first(sound_, picture), n = first(sound_, picture + 1) - from;
+      if (picture != at_) {
+        std::vector<uint8_t> side(size_t(n) * 16);
+        woven_.assign(size_t(n) * 32, 0), at_ = -1;
+        for (int c = 0; c < 2; ++c) {
+          if (!file_->read(sound_.offset + picture * sound_.period + c * 2048 + sound_.skip, side.data(), side.size())) return false;
+          for (int64_t b = 0; b < n; ++b) std::memcpy(&woven_[size_t(b * 32 + c * 16)], &side[size_t(b) * 16], 16);
+        }
+        at_ = picture;
+      }
+      const int64_t within = offset - from * 32;
+      const size_t take = size_t(std::min<int64_t>(int64_t(length), n * 32 - within));
+      std::memcpy(out, &woven_[size_t(within)], take);
+      out += take, offset += int64_t(take), length -= take;
+    }
+    return true;
+  }
+
+private:
+  std::shared_ptr<Source> file_;
+  RawSound sound_;
+  int64_t blocks_ = 0, at_ = -1;
+  std::vector<uint8_t> woven_;
+  std::mutex mutex_;
+};
+
 } // namespace
 
 int64_t RawSound::samples() const {
   if (count > 0) return count;
+  if (codec == 'q') return SquareFilmSource::first(*this, SquareFilmSource::pictures(*this)) * 28;
   if (codec == 'w') return period > skip && skip > 0 && channels > 0 ? size / period * (skip / (channels * 2)) : 0;
   int64_t data = size;
   if (period > skip && period > 0 && skip >= 0) data = size / period * (period - skip) + std::max<int64_t>(0, size % period - skip);
@@ -268,6 +313,7 @@ int64_t RawSound::samples() const {
   if (codec == 'a') return channels > 1 && !block ? data : data * 2;
   if (codec == 's' && channels > 1 && block <= 0) return data / 2 / channels;
   if (codec == 'e') return channels > 1 && block <= 1 ? data / channels : data;
+  if (codec == 'v') return data / 9 * 16;
   return codec == 'p' ? data / 16 * 28 : codec == 'd' ? data / 8 * 14 : data / 2;
 }
 
@@ -278,7 +324,7 @@ std::string rawName(const std::string& file, const RawSound& s) {
   if (s.loopStart >= 0) n += std::snprintf(text + n, sizeof text - size_t(n), "l%lld-%lld", static_cast<long long>(s.loopStart), static_cast<long long>(s.loopEnd));
   if (s.count > 0) n += std::snprintf(text + n, sizeof text - size_t(n), "n%lld", static_cast<long long>(s.count));
   if (s.lips) n += std::snprintf(text + n, sizeof text - size_t(n), "h");
-  if (s.codec == 'd' && s.coefAt >= 0) std::snprintf(text + n, sizeof text - size_t(n), "c%lld+%d", static_cast<long long>(s.coefAt), s.coefStep);
+  if ((s.codec == 'd' || s.codec == 'v') && s.coefAt >= 0) std::snprintf(text + n, sizeof text - size_t(n), "c%lld+%d", static_cast<long long>(s.coefAt), s.coefStep);
   return file + text + (s.guessed ? "g.genh" : ".genh");
 }
 
@@ -292,7 +338,7 @@ Track rawTrack(const std::string& file, const RawSound& sound, const std::string
   track.loops = sound.loopStart >= 0 && sound.loopEnd > sound.loopStart;
   track.loopStart = std::max<int64_t>(0, sound.loopStart);
   track.loopEnd = sound.loopEnd;
-  track.codec = sound.codec == 'p' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' ? "Nintendo DSP 4-bit ADPCM" : sound.codec == 'a' || sound.codec == 'y' ? "Yamaha AICA 4-bit ADPCM" : sound.codec == 'e' ? "8-bit PCM" : "16-bit PCM";
+  track.codec = sound.codec == 'p' || sound.codec == 'q' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' ? "Nintendo DSP 4-bit ADPCM" : sound.codec == 'a' || sound.codec == 'y' ? "Yamaha AICA 4-bit ADPCM" : sound.codec == 'v' ? "Nintendo 64 4-bit ADPCM" : sound.codec == 'e' ? "8-bit PCM" : "16-bit PCM";
   return track;
 }
 
@@ -311,6 +357,8 @@ bool rawFrom(const std::string& name, RawSound& s) {
   if (*rest == 'c' && std::sscanf(rest, "c%lld+%d", &coefAt, &coefStep) == 2) s.coefAt = coefAt, s.coefStep = coefStep;
   s.count = count;
   if (s.codec == 'd' && (s.coefAt < 0 || s.channels > 4)) return false;
+  if (s.codec == 'q' && (s.channels != 2 || (s.block && (s.block < 16 || s.block % 16 || s.block + skip > 2048)) || (!s.block && skip + 1840 > 2048) || period < 4096 || period % 2048 || period > 65536 || size < 4096)) return false;
+  if (s.codec == 'v' && (s.coefAt < 0 || s.channels != 1)) return false;
   s.offset = at, s.size = size, s.period = period, s.skip = skip, s.loopStart = from, s.loopEnd = to;
   return at >= 0 && size > 0 && s.rate >= 1000 && s.rate <= 192000 && s.channels >= 1 && s.channels <= 16 && s.block >= 0;
 }
@@ -448,6 +496,64 @@ private:
   int64_t offset_, size_;
 };
 
+// The Nintendo 64's packed samples: nine bytes hold sixteen values, foretold from the ones before by a code book. Given
+// out as plain 16-bit samples. (A cartridge file may have its bytes in another order: its first byte tells.)
+class VadpcmSource : public Source {
+public:
+  VadpcmSource(const std::shared_ptr<Source>& file, const RawSound& s) {
+    uint8_t first = 0;
+    file->read(0, &first, 1);
+    const int64_t turn = first == 0x37 ? 1 : first == 0x40 ? 3 : 0;
+    auto take = [&](int64_t at, int64_t size) {
+      std::vector<uint8_t> all;
+      const int64_t from = at & ~int64_t(3), to = (at + size + 3) & ~int64_t(3);
+      if (size <= 0 || size > (32 << 20) || to > file->size()) return all;
+      std::vector<uint8_t> raw(size_t(to - from));
+      if (!file->read(from, raw.data(), raw.size())) return all;
+      all.resize(size_t(size));
+      for (int64_t i = 0; i < size; ++i) all[size_t(i)] = raw[size_t((at + i - from) ^ turn)];
+      return all;
+    };
+    const std::vector<uint8_t> head = take(s.coefAt, 8);
+    if (head.empty()) return;
+    const int order = int(be32(head.data())), predictors = int(be32(head.data() + 4));
+    if (order < 1 || order > 8 || predictors < 1 || predictors > 16) return;
+    const std::vector<uint8_t> book = take(s.coefAt + 8, int64_t(order) * predictors * 16), data = take(s.offset, s.size / 9 * 9);
+    if (book.empty() || data.empty()) return;
+    auto coef = [&](int p, int o, int i) { const size_t k = size_t(((p * order) + o) * 8 + i) * 2; return int32_t(int16_t(book[k] << 8 | book[k + 1])); };
+    out_.reserve(data.size() / 9 * 32);
+    int32_t before[8] = {};  // the last eight values
+    for (size_t f = 0; f + 9 <= data.size(); f += 9) {
+      const int scale = data[f] >> 4, p = std::min(data[f] & 15, predictors - 1);
+      for (int half = 0; half < 2; ++half) {
+        int32_t in[8], now[8];
+        for (int i = 0; i < 8; ++i) {
+          const uint8_t b = data[f + 1 + size_t(half) * 4 + size_t(i / 2)];
+          int v = i & 1 ? b & 15 : b >> 4;
+          if (v > 7) v -= 16;
+          in[i] = v * (1 << scale);
+        }
+        for (int i = 0; i < 8; ++i) {
+          int64_t sum = int64_t(in[i]) << 11;
+          for (int o = 0; o < order; ++o) sum += int64_t(coef(p, o, i)) * before[8 - order + o];
+          for (int k = 0; k < i; ++k) sum += int64_t(coef(p, order - 1, i - 1 - k)) * in[k];
+          now[i] = int32_t(std::max<int64_t>(-32768, std::min<int64_t>(32767, sum >> 11)));
+        }
+        for (int i = 0; i < 8; ++i) before[i] = now[i], out_.push_back(uint8_t(now[i])), out_.push_back(uint8_t(now[i] >> 8));
+      }
+    }
+  }
+  int64_t size() const override { return int64_t(out_.size()); }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!liesIn(offset, length, size())) return false;
+    std::memcpy(destination, out_.data() + offset, length);
+    return true;
+  }
+
+private:
+  std::vector<uint8_t> out_;
+};
+
 // A film of Sega's with nothing but sound in it (Myst's songs): pieces of 8- or 16-bit samples, each with all of the left
 // side before the right. Given out as plain 16-bit samples, the sides taking turns.
 class FilmSource : public Source {
@@ -538,6 +644,18 @@ std::shared_ptr<Source> openRaw(const std::shared_ptr<Source>& file, const RawSo
     auto sides = std::make_shared<SidesSource>(file, right, sound.offset, sound.size);
     both.size = sides->size();
     return both.size > 0 ? std::make_shared<RawSource>(std::move(sides), both) : nullptr;
+  }
+  if (sound.codec == 'v') {
+    RawSound plain = sound;
+    auto samples = std::make_shared<VadpcmSource>(file, sound);
+    plain.codec = 's', plain.offset = 0, plain.size = samples->size(), plain.coefAt = -1;
+    return plain.size > 0 ? std::make_shared<RawSource>(std::move(samples), plain) : nullptr;
+  }
+  if (sound.codec == 'q') {
+    RawSound plain = sound;
+    auto film = std::make_shared<SquareFilmSource>(file, sound);
+    plain.codec = 'p', plain.offset = 0, plain.size = film->size(), plain.block = 16, plain.period = plain.skip = 0;
+    return plain.size > 0 ? std::make_shared<RawSource>(std::move(film), plain) : nullptr;
   }
   if (sound.codec == 'w') return std::make_shared<WovenSource>(file, sound);
   if (sound.codec == 'f') {

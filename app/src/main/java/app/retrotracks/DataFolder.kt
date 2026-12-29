@@ -26,7 +26,8 @@ import java.io.File
  * Where it is is asked at the first start; the settings can move it ([DataMove]).
  */
 object DataFolder {
-    const val NAME = "Retro Tracks"
+    /** (A test build is installed beside the real app and must leave its folder alone.) */
+    val NAME = if (BuildConfig.APPLICATION_ID.endsWith(".test")) "Retro Tracks Test" else "Retro Tracks"
     private const val PLACE = "data_folder"
     private fun phone(): File = Environment.getExternalStorageDirectory()
 

@@ -59,7 +59,15 @@ public:
   };
   // times: how often it became something else. mates: which bytes of its four were written in one go with it, and what
   // they were: a game may put a mark beside the number of the song it wants.
-  struct Place { int times = 0; uint64_t first = 0; int value = -1; uint8_t mates = 0, with[4] = {}; };
+  struct Place {
+    int times = 0;
+    uint64_t first = 0;
+    int value = -1;
+    uint8_t mates = 0, with[4] = {};
+    // What was written somewhere else within a few steps of it, not nothing: "play it", say (Final Fantasy III's $7F42).
+    struct Beside { uint16_t at; uint8_t value; };
+    std::vector<Beside> beside;
+  };
 
   Look look = Look::Sound;
   std::vector<CallFrame> stack;
@@ -106,6 +114,7 @@ public:
   // The longest time a function took until it returned (Look::Told and Look::Callers).
   std::unordered_map<uint32_t, uint64_t> lasted;
   std::unordered_map<uint16_t, Place> places;
+  uint64_t few = 0;  // two writes at most this far apart belong together (0: nobody asks)
 
 private:
   std::unordered_map<uint64_t, int> index_;
@@ -118,6 +127,7 @@ private:
   uint64_t goAt_ = ~uint64_t(0);  // the bytes written in one go: when, where, which
   uint16_t goBase_ = 0;
   uint8_t go_ = 0, goes_[4] = {};
+  struct { uint64_t at = 0; uint16_t place = 0; uint8_t value = 0; bool any = false; } last_;  // the write before
 };
 
 // How a game's songs are asked for.
@@ -137,6 +147,9 @@ struct ChipRecipe {
   // are as it needs them then, but for the number.
   static constexpr uint64_t kHere = uint64_t(1) << 58;
   bool here() const { return where && !poke && (mapper & kHere); }
+  // (A place.) Something else has to stand somewhere else first: the place << 8, the value << 24. Zelda II has five lists of
+  // songs, one for each kind of land; which one is meant is read there.
+  static constexpr uint64_t kBeside = uint64_t(1) << 55;
   uint64_t mapper = 0;      // (of a place: which bytes of its four are written with it, bits; what they are: `registers`)
   uint8_t registers[kRegisters] = {};
   int quiet = -1;           // asking for this number first makes it silent
@@ -192,6 +205,8 @@ public:
   virtual uint32_t twin(uint32_t function) const = 0;
   // The other banks with the same function: how the cartridge has to stand for each of them.
   virtual std::vector<uint64_t> twins(uint32_t function, uint64_t mapper) = 0;
+  // The place in memory a function reads before anything else (a song's number may wait there), or -1. In the program's order.
+  virtual std::vector<int> asksAt(uint32_t function) const { return (void)function, std::vector<int>(); }
   virtual uint8_t cartridge(uint32_t where) const = 0;  // a byte of it, bank << 16 | address
   virtual bool farPlaces() const { return false; }  // lists hold places of four bytes: where, and in which bank
   virtual bool anywhere() const { return false; }  // every 8 KB of what the processor sees may be any part of the cartridge

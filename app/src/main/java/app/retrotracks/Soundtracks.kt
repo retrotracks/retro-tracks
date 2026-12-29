@@ -878,7 +878,9 @@ object Soundtracks {
     /** Consoles whose games can hold music this app reads. The older ones make theirs as they run: those take a ready-made soundtrack. */
     val OWN = setOf("gb", "gbc", "gba", "nes", "snes", "n64", "n64dd", "nds", "n3ds", "gc", "wii", "wiiu", "switch", "psx", "ps2", "ps3", "psp", "psvita", "xbox", "xbox360",
         "segacd", "saturn", "dreamcast", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "genesis", "32x", "sms", "gg", "sg1000", "fds", "vb",
-        "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "pico8")
+        "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "pico8", "dos")
+    /** A game of one of these, in a file the reader opens (a DOS game: its files in a zip, not a disc or a program). */
+    fun reads(system: String, path: String) = system in OWN && (system != "dos" || path.substringAfterLast('.').lowercase().let { it == "zip" || it == "dosz" })
     /** Of these, games with a set from the web keep that (its songs have their names) until they are looked through again by hand. */
     private val SETS = setOf("gb", "gbc", "nes", "fds", "snes", "n64", "genesis", "32x", "sms", "gg", "sg1000", "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc")
     /** Ready-made music the reader plays: whole music files, and the old consoles' own music. */
@@ -1300,7 +1302,7 @@ object Soundtracks {
 
     /** The game's own entry (made when it has none), or null for a console whose games hold no songs. */
     fun ofGame(context: Context, game: Game): Soundtrack? {
-        if (game.system !in OWN) return null
+        if (!reads(game.system, game.path)) return null
         val db = db(context)
         db.albumAt(game.path)?.let { a ->
             // (Its folder was said to be another console's since.)
@@ -1337,7 +1339,7 @@ object Soundtracks {
     /** Consoles whose games take a lot of memory while they are read: two of them at a time. */
     private val LARGE = setOf("switch", "switch2", "ps3", "xbox360", "wiiu", "psvita")
     /** Consoles by how long a game takes that has to be searched: the quick ones first. */
-    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "32x", "neogeo", "arcade", "ngp", "ngpc"),
+    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "dos", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "32x", "neogeo", "arcade", "ngp", "ngpc"),
         setOf("psp", "gc", "dreamcast", "saturn", "segacd", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "n3ds", "psx", "wii"))
     private fun slowness(system: String) = SLOW.indexOfFirst { system in it }.let { if (it < 0) SLOW.size else it }
     val running get() = progress.value?.ended == false
@@ -1378,7 +1380,7 @@ object Soundtracks {
         val little = if (games.any { it.system in WORTH }) little(context, stamps) else emptySet()
         val sets = if (games.any { it.system in SETS }) db(context).albums().filter { !it.own && it.state == 1 && it.tunes > 0 }.map { it.game }.toSet() else emptySet()
         val was = db(context).systems()
-        return games.filter { it.system in OWN && !it.missing && (stamps[it.path] == null || it.path in little || was[it.path]?.let { s -> s != it.system } == true) && !(it.system in SETS && it.path in sets) }
+        return games.filter { reads(it.system, it.path) && !it.missing && (stamps[it.path] == null || it.path in little || was[it.path]?.let { s -> s != it.system } == true) && !(it.system in SETS && it.path in sets) }
     }
 
     /** Games that gave few songs or none, to a reader that knew less than this one. */
@@ -1405,7 +1407,7 @@ object Soundtracks {
     fun lookThrough(context: Context, games: List<Game>, again: Boolean = false, fresh: Boolean = false): Int {
         if (running) return 0
         val app = context.applicationContext
-        var todo = if (again) games.filter { it.system in OWN && !it.missing } else waiting(app, games)
+        var todo = if (again) games.filter { reads(it.system, it.path) && !it.missing } else waiting(app, games)
         // Games that were being read when Retro Tracks died (a crash in a reader, or the phone ran out of memory) get one
         // more try, at the very end and each on its own; the second time it is left out, so no game can stop every look.
         val p = prefs(app)

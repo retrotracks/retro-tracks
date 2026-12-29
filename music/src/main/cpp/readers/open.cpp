@@ -1,6 +1,7 @@
 // The way in: a game by its path, whatever it is packed as.
 #include "readers.h"
 #include "boards.h"
+#include "dos.h"
 #include "pico8.h"
 
 #include <dirent.h>
@@ -210,6 +211,11 @@ std::unique_ptr<Container> openImage(std::shared_ptr<Source> image, const std::s
     }
     if (loose || (music > 0 && music * 2 > entries.size() - beside)) return openZipFiles(image, path);
     if (auto set = openBoard(image, entries, path)) return set;
+    if (dosZip(entries)) {
+      auto game = openZipFiles(image, path, "DOS");
+      if (game) game->notes["dos"] = std::make_shared<std::string>(dosSigns(entries));
+      return game;
+    }
     // (A PICO-8 cart beside the programs made from it: the cart.)
     const auto cart = [](const ZipEntry& e) { const std::string n = lowerCase(e.name); return hasSuffix(n, ".p8") || hasSuffix(n, ".p8.png"); };
     const auto biggest = std::max_element(entries.begin(), entries.end(), [&](const ZipEntry& a, const ZipEntry& b) { return cart(a) != cart(b) ? cart(b) : a.size < b.size; });

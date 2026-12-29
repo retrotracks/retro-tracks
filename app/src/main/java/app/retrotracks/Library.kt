@@ -43,13 +43,13 @@ object Catalogue {
 
     /** What people call their console folders, beyond the list's own names. */
     private val ALIASES = mapOf("gen" to "genesis", "megadrive" to "genesis", "mega drive" to "genesis", "sega genesis" to "genesis", "md" to "genesis",
-        "ps1" to "psx", "psone" to "psx", "playstation" to "psx", "playstation 1" to "psx", "ps2" to "ps2", "playstation 2" to "ps2", "playstation 3" to "ps3",
+        "ps1" to "psx", "ps" to "psx", "psone" to "psx", "playstation" to "psx", "playstation 1" to "psx", "ps2" to "ps2", "playstation 2" to "ps2", "playstation 3" to "ps3",
         "ds" to "nds", "nintendo ds" to "nds", "3ds" to "n3ds", "nintendo 3ds" to "n3ds", "mame" to "arcade", "fbneo" to "arcade", "vita" to "psvita",
         "ps vita" to "psvita", "playstation vita" to "psvita", "gamecube" to "gc", "ngc" to "gc", "wii u" to "wiiu", "pc engine" to "pce", "turbografx 16" to "pce",
-        "turbografx" to "pce", "sega cd" to "segacd", "sega 32x" to "32x", "genesis 32x" to "32x", "mega drive 32x" to "32x", "megadrive 32x" to "32x", "sega genesis 32x" to "32x", "mega cd" to "segacd", "master system" to "sms", "game gear" to "gg", "game boy" to "gb", "gameboy" to "gb",
+        "turbografx" to "pce", "sega cd" to "segacd", "sega 32x" to "32x", "genesis 32x" to "32x", "mega drive 32x" to "32x", "megadrive 32x" to "32x", "sega genesis 32x" to "32x", "mega cd" to "segacd", "mcd" to "segacd", "master system" to "sms", "game gear" to "gg", "game boy" to "gb", "gameboy" to "gb",
         "game boy color" to "gbc", "gameboy color" to "gbc", "game boy advance" to "gba", "gameboy advance" to "gba", "super nintendo" to "snes",
-        "super nes" to "snes", "super famicom" to "snes", "sfc" to "snes", "famicom" to "nes", "nintendo" to "nes", "nintendo 64" to "n64", "xbox 360" to "xbox360",
-        "x360" to "xbox360", "nintendo switch" to "switch", "ns" to "switch", "neo geo" to "neogeo", "neo geo cd" to "neocd", "sega saturn" to "saturn",
+        "super nes" to "snes", "super famicom" to "snes", "sfc" to "snes", "famicom" to "nes", "fc" to "nes", "nintendo" to "nes", "nintendo 64" to "n64", "xbox 360" to "xbox360",
+        "x360" to "xbox360", "nintendo switch" to "switch", "ns" to "switch", "neo geo" to "neogeo", "neo geo cd" to "neocd", "sega saturn" to "saturn", "ss" to "saturn",
         "sega dreamcast" to "dreamcast", "dc" to "dreamcast", "playstation portable" to "psp", "pokemon mini" to "pokemini", "virtual boy" to "vb")
 
     /** The console a folder called [folder] holds ("Game Cube", "Gen", "XBOX 360", "psx"...), or null. */
@@ -191,7 +191,7 @@ class LibraryDb(private val context: Context) {
         }
         for (f in files) {
             val e = f.extension.lowercase()
-            if ((e !in c.extensions && !(e == "zip" && zipped(c))) || f.name.lowercase() in parts) continue
+            if ((e !in c.extensions && !(e == "zip" && zipped(c))) || f.name.lowercase() in parts || !Soundtracks.reads(c.id, f.path)) continue
             if (e in PART_ENDINGS && ("cue" in endings || "gdi" in endings || "ccd" in endings) && "cue" in c.extensions) continue
             // (A list of discs or a cue sheet is a few lines long; anything else that small is no game.)
             if (e !in LISTS && f.length() < 1024) continue
@@ -231,8 +231,8 @@ class LibraryDb(private val context: Context) {
         private val ANY_GAME = setOf("nes", "fds", "sfc", "smc", "gb", "gbc", "gba", "vb", "z64", "n64", "v64", "ndd", "nds", "3ds", "cci", "rvz", "gcm", "wbfs", "wua", "wux", "nsp", "xci", "nsz", "xcz",
             "iso", "chd", "cue", "gdi", "cso", "pbp", "pkg", "md", "gen", "sms", "gg", "sg", "32x", "pce", "ngp", "ngc", "ws", "wsc", "xiso", "zip")
         private val DISCS = setOf("iso", "chd", "cue", "gdi", "cso", "rvz", "xci", "nsp", "pkg", "wua", "wud")
-        /** Cartridge games are often kept zipped, and so are the discs of a few consoles. */
-        private fun zipped(c: ConsoleEntry) = c.extensions.none { it in DISCS } || c.id in setOf("3do", "cdi", "cd32", "cdtv")
+        /** Cartridge games are often kept zipped (the 32X has a few on disc as well), and so are the discs of a few consoles. */
+        private fun zipped(c: ConsoleEntry) = c.extensions.none { it in DISCS } || c.id in setOf("3do", "cdi", "cd32", "cdtv", "dos", "32x")
         private val PART_ENDINGS = setOf("bin", "img", "sub", "raw", "wav", "ogg", "ape", "flac")
         private val NOT_GAMES = setOf("gba_bios", "bios", "scph1001", "scph5501", "scph7001", "syscard3")
         private val SKIP = setOf("saves", "save", "sav", "savestates", "sstates", "states", "memcards", "memcard", "bios", "snap", "snaps", "screenshots", "docs",
