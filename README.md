@@ -15,6 +15,7 @@ one long list, in playlists. From the NES to the Switch.
 - **Your games stay as they are.** They are only read. Nothing is written into your game folders.
 - **Private.** No account needed, no ads, no tracking. What goes over the internet, and when, is [listed below](#what-goes-online).
 - **Plays as the console did**: the consoles' sound chips and the games' own sound programs are run, not recorded.
+  [How it works, in numbers](#how-retro-tracks-plays-your-music).
 - **One entry per game.** Other versions, further discs and ROM hacks are listed inside it, with only the songs that are new.
 - Search, shuffle, playlists, favourites, a queue, playing with the screen off, controls on the lock screen and widgets.
 - **Your data is yours**: playlists, names, scans, settings and pictures lie in one folder you can open, move and keep.
@@ -23,7 +24,151 @@ one long list, in playlists. From the NES to the Switch.
 
 **This is an early version.** Things will change, and some games give wrong or no songs. [Reports are welcome](#reporting).
 
-**On this page:** [Getting started](#getting-started) · [Features](#features) · [What it can read](#what-it-can-read) · [What you need to bring](#what-you-need-to-bring) · [What goes online](#what-goes-online) · [Reporting](#reporting) · [Building it](#building-it)
+**On this page:** [How it plays your music](#how-retro-tracks-plays-your-music) · [Getting started](#getting-started) · [Features](#features) · [What it can read](#what-it-can-read) · [What you need to bring](#what-you-need-to-bring) · [What goes online](#what-goes-online) · [Reporting](#reporting) · [Building it](#building-it)
+
+## How Retro Tracks plays your music
+
+**Doesn't it just play the music files inside a game?** Most games have none. The app's list knows 35,078 releases with music, and they keep
+it in three ways:
+
+- **56% have no music files at all** (19,574 releases: NES, Super Nintendo, Genesis, Game Boy, arcade and more). The music is part of the
+  game's program, which tells the sound chip what to do about sixty times a second. Retro Tracks starts the game on a small console of its
+  own, without a picture, finds out how the game asks for a song, and plays what the sound chip is told. Every one of these games needs
+  its own instructions for that, and the list has them.
+- **20% hold sheet music** (7,127 releases: Nintendo 64, Nintendo DS, Game Boy Advance, MS-DOS and more): which note, when, on which
+  instrument, with the instruments stored somewhere else in the game. Retro Tracks has to be the orchestra.
+- **24% hold recordings** (8,377 releases, most of them on discs), usually without a name and often buried inside huge files.
+
+| | In numbers |
+| ---: | :--- |
+| **741,000** | songs in the app's list |
+| **15** | small emulators, for 23 systems |
+| **About 60** | note players, one for each kind of sheet music |
+| **84** | sound formats |
+| **About 95** | games whose sound programs were disassembled and studied, one by one |
+
+**Some games took detective work.** Where a game would not give up its songs, its sound program was disassembled: turned from bare numbers back
+into readable processor instructions, then followed step by step until it was clear how a song is started. About 95 games got that treatment:
+20 on the Genesis, 17 on the Nintendo 64, 11 on the Super Nintendo, 10 on arcade boards and Neo Geo, 8 each on PlayStation and 32X, and the rest on
+nine other systems. 84 of them play now. One sound program, once understood, opened 606 Genesis releases with 9,849 songs.
+
+No game code is in the app or its list, only where the songs are and how to ask for them.
+
+The sound chips and most of the formats for recordings come from other free projects, such as libvgm, Game Music Emu, vgmstream and FFmpeg.
+[All of them are thanked here](CREDITS.md).
+
+<details>
+<summary>What the games of each system hold</summary>
+
+| System | Releases with music | Part of the program | Sheet music | Recordings |
+| --- | ---: | ---: | ---: | ---: |
+| NES | 3,886 | 3,886 | – | – |
+| Super Nintendo | 3,504 | 3,504 | – | – |
+| Game Boy Advance | 3,333 | 1,625 | 1,708 | – |
+| Genesis | 3,000 | 3,000 | – | – |
+| Nintendo DS | 2,370 | – | 1,736 | 634 |
+| Game Boy Color | 1,985 | 1,985 | – | – |
+| PlayStation | 1,968 | – | 423 | 1,545 |
+| Game Boy | 1,890 | 1,890 | – | – |
+| PICO-8 | 1,780 | – | 1,780 | – |
+| PlayStation 2 | 1,487 | – | 73 | 1,414 |
+| PSP | 1,125 | – | 1 | 1,124 |
+| Wii | 1,022 | – | 33 | 989 |
+| Nintendo 64 | 997 | – | 956 | 41 |
+| Master System | 700 | 700 | – | – |
+| Game Gear | 654 | 654 | – | – |
+| Arcade | 622 | 622 | – | – |
+| Saturn | 611 | 155 | – | 456 |
+| Switch | 575 | – | 5 | 570 |
+| GameCube | 512 | – | 24 | 488 |
+| MSX | 451 | 451 | – | – |
+| Nintendo 3DS | 387 | – | 35 | 352 |
+| MS-DOS | 329 | – | 327 | 2 |
+| PC Engine | 267 | 267 | – | – |
+| Neo Geo | 164 | 164 | – | – |
+| Dreamcast | 141 | – | 17 | 124 |
+| Famicom Disk System | 140 | 140 | – | – |
+| SG-1000 | 110 | 110 | – | – |
+| Sega CD | 109 | – | – | 109 |
+| PC Engine CD | 107 | – | – | 107 |
+| WonderSwan | 102 | 102 | – | – |
+| 3DO | 92 | – | – | 92 |
+| Wii U | 90 | – | 2 | 88 |
+| WonderSwan Color | 90 | 90 | – | – |
+| Amiga CD32 | 89 | – | – | 89 |
+| ColecoVision | 84 | 84 | – | – |
+| Neo Geo CD | 76 | – | – | 76 |
+| Neo Geo Pocket Color | 70 | 70 | – | – |
+| Sega 32X | 40 | 40 | – | – |
+| CD-i | 40 | – | – | 40 |
+| Virtual Boy | 21 | 21 | – | – |
+| Xbox | 18 | – | – | 18 |
+| Xbox 360 | 11 | – | – | 11 |
+| Neo Geo Pocket | 9 | 9 | – | – |
+| PlayStation 3 | 8 | – | – | 8 |
+| Nintendo 64DD | 7 | – | 7 | – |
+| SuperGrafx | 5 | 5 | – | – |
+| **All** | **35,078** | **19,574** | **7,127** | **8,377** |
+
+A release is counted by what most of its songs are. About 1,100 mix two kinds. (Version 0.8.3)
+
+</details>
+
+<details>
+<summary>What each system needs: search programs, players and emulators</summary>
+
+| System | Search programs | Note players | Sound formats | What is emulated |
+| --- | ---: | ---: | ---: | --- |
+| NES | 1 | – | – | whole console, about 70 kinds of cartridge |
+| Super Nintendo | 1 | – | – | both processors, 3 extra cartridge chips |
+| Game Boy Advance | 2 | 1 | – | whole console |
+| Genesis | 4 | – | – | both processors, both sound chips |
+| Nintendo DS | 2 | 1 | 18 | – |
+| Game Boy Color | 1 | – | – | whole console |
+| PlayStation | 5 | 14 | 6 | – |
+| Game Boy | 1 | – | – | whole console |
+| PICO-8 | 1 | 1 | – | – |
+| PlayStation 2 | 9 | 3 | 27 | – |
+| PSP | 6 | 1 | 14 | – |
+| Wii | 2 | 2 | 34 | – |
+| Nintendo 64 | 31 | 13 | 2 | – |
+| Master System | 1 | – | – | whole console |
+| Game Gear | 1 | – | – | whole console |
+| Arcade | 1 | – | – | sound half of 391 boards, 19 sound chips |
+| Saturn | 4 | – | 16 | sound half |
+| Switch | 3 | 3 | 29 | (a few GBA collections) |
+| GameCube | 2 | 2 | 22 | – |
+| MSX | 1 | – | – | whole computer |
+| Nintendo 3DS | 2 | 1 | 18 | – |
+| MS-DOS | 3 | 19 | 2 | – |
+| PC Engine | 1 | – | – | whole console |
+| Neo Geo | 1 | – | – | sound half |
+| Dreamcast | 3 | 3 | 11 | – |
+| Famicom Disk System | 1 | – | – | console and disk drive |
+| SG-1000 | 1 | – | – | whole console |
+| Sega CD | 1 | – | 1 | – |
+| PC Engine CD | 1 | – | 1 | – |
+| WonderSwan | 1 | – | – | whole console |
+| 3DO | 1 | – | 6 | – |
+| Wii U | 2 | 1 | 16 | – |
+| WonderSwan Color | 1 | – | – | whole console |
+| Amiga CD32 | 1 | – | 1 | – |
+| ColecoVision | 1 | – | – | whole console |
+| Neo Geo CD | 1 | – | 1 | – |
+| Neo Geo Pocket Color | 1 | – | – | both processors |
+| Sega 32X | 1 | – | – | Genesis plus the 32X's two processors |
+| CD-i | 1 | – | 2 | – |
+| Virtual Boy | 1 | – | – | whole console |
+| Xbox | 2 | – | 6 | – |
+| Xbox 360 | 2 | – | 7 | – |
+| Neo Geo Pocket | 1 | – | – | both processors |
+| PlayStation 3 | 2 | – | 4 | – |
+| Nintendo 64DD | 1 | 1 | – | – |
+| SuperGrafx | 1 | – | – | whole console |
+
+Some systems share a search program or a player (Game Boy and Game Boy Color, for example), so the columns add up to more than the totals above.
+
+</details>
 
 ## Getting started
 
@@ -245,21 +390,21 @@ games are searched, which takes a little longer.
 | --- | ---: | ---: |
 | Nintendo Entertainment System | 5,981 | 3,886 |
 | Famicom Disk System | 200 | 140 |
-| Super Nintendo | 3,906 | 3,503 |
+| Super Nintendo | 3,907 | 3,504 |
 | Game Boy | 2,168 | 1,890 |
-| Game Boy Color | 2,614 | 1,980 |
+| Game Boy Color | 2,614 | 1,985 |
 | Game Boy Advance | 3,832 | 3,333 |
 | Virtual Boy | 22 | 21 |
 | Nintendo 64 | 1,296 | 997 |
 | Nintendo 64DD | 15 | 7 |
-| Nintendo DS | 3,029 | 2,369 |
+| Nintendo DS | 3,030 | 2,370 |
 | Nintendo 3DS | 440 | 387 |
 | GameCube | 669 | 512 |
 | Wii | 1,355 | 1,022 |
 | Wii U | 113 | 90 |
-| Nintendo Switch | 1,080 | 574 |
-| PlayStation | 2,158 | 1,958 |
-| PlayStation Portable | 1,285 | 1,122 |
+| Nintendo Switch | 1,080 | 575 |
+| PlayStation | 2,158 | 1,968 |
+| PlayStation Portable | 1,285 | 1,125 |
 | PlayStation 2 | 1,647 | 1,487 |
 | PlayStation 3 | 10 | 8 |
 | SG-1000 | 188 | 110 |
