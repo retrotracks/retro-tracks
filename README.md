@@ -28,23 +28,23 @@ one long list, in playlists. From the NES to the Switch.
 
 ## How Retro Tracks plays your music
 
-**Doesn't it just play the music files inside a game?** Most games have none. The app's list knows 35,078 releases with music, and they keep
+**Doesn't it just play the music files inside a game?** Most games have none. The app's list knows 36,373 releases with music, and they keep
 it in three ways:
 
-- **56% have no music files at all** (19,574 releases: NES, Super Nintendo, Genesis, Game Boy, arcade and more). The music is part of the
+- **56% have no music files at all** (20,213 releases: NES, Super Nintendo, Genesis, Game Boy, arcade and more). The music is part of the
   game's program, which tells the sound chip what to do about sixty times a second. Retro Tracks starts the game on a small console of its
   own, without a picture, finds out how the game asks for a song, and plays what the sound chip is told. Every one of these games needs
   its own instructions for that, and the list has them.
-- **20% hold sheet music** (7,127 releases: Nintendo 64, Nintendo DS, Game Boy Advance, MS-DOS and more): which note, when, on which
+- **20% hold sheet music** (7,365 releases: Nintendo 64, Nintendo DS, Game Boy Advance, MS-DOS and more): which note, when, on which
   instrument, with the instruments stored somewhere else in the game. Retro Tracks has to be the orchestra.
-- **24% hold recordings** (8,377 releases, most of them on discs), usually without a name and often buried inside huge files.
+- **24% hold recordings** (8,795 releases, most of them on discs), usually without a name and often buried inside huge files.
 
 | | In numbers |
 | ---: | :--- |
-| **741,000** | songs in the app's list |
+| **766,000** | songs in the app's list |
 | **15** | small emulators, for 23 systems |
-| **About 60** | note players, one for each kind of sheet music |
-| **84** | sound formats |
+| **About 65** | note players, one for each kind of sheet music |
+| **85** | sound formats |
 | **About 95** | games whose sound programs were disassembled and studied, one by one |
 
 **Some games took detective work.** Where a game would not give up its songs, its sound program was disassembled: turned from bare numbers back
@@ -62,34 +62,34 @@ The sound chips and most of the formats for recordings come from other free proj
 
 | System | Releases with music | Part of the program | Sheet music | Recordings |
 | --- | ---: | ---: | ---: | ---: |
-| NES | 3,886 | 3,886 | – | – |
+| NES | 4,032 | 4,032 | – | – |
 | Super Nintendo | 3,504 | 3,504 | – | – |
 | Game Boy Advance | 3,333 | 1,625 | 1,708 | – |
-| Genesis | 3,000 | 3,000 | – | – |
-| Nintendo DS | 2,370 | – | 1,736 | 634 |
-| Game Boy Color | 1,985 | 1,985 | – | – |
+| Genesis | 3,033 | 3,033 | – | – |
+| Nintendo DS | 2,671 | – | 1,968 | 703 |
+| Game Boy Color | 2,060 | 2,060 | – | – |
+| Game Boy | 1,980 | 1,980 | – | – |
 | PlayStation | 1,968 | – | 423 | 1,545 |
-| Game Boy | 1,890 | 1,890 | – | – |
 | PICO-8 | 1,780 | – | 1,780 | – |
 | PlayStation 2 | 1,487 | – | 73 | 1,414 |
 | PSP | 1,125 | – | 1 | 1,124 |
 | Wii | 1,022 | – | 33 | 989 |
 | Nintendo 64 | 997 | – | 956 | 41 |
-| Master System | 700 | 700 | – | – |
-| Game Gear | 654 | 654 | – | – |
+| Master System | 747 | 747 | – | – |
+| Game Gear | 702 | 702 | – | – |
 | Arcade | 622 | 622 | – | – |
 | Saturn | 611 | 155 | – | 456 |
 | Switch | 575 | – | 5 | 570 |
 | GameCube | 512 | – | 24 | 488 |
 | MSX | 451 | 451 | – | – |
+| Sega CD | 447 | – | – | 447 |
 | Nintendo 3DS | 387 | – | 35 | 352 |
-| MS-DOS | 329 | – | 327 | 2 |
-| PC Engine | 267 | 267 | – | – |
+| MS-DOS | 346 | – | 333 | 13 |
+| Famicom Disk System | 316 | 316 | – | – |
+| PC Engine | 289 | 289 | – | – |
 | Neo Geo | 164 | 164 | – | – |
 | Dreamcast | 141 | – | 17 | 124 |
-| Famicom Disk System | 140 | 140 | – | – |
-| SG-1000 | 110 | 110 | – | – |
-| Sega CD | 109 | – | – | 109 |
+| SG-1000 | 112 | 112 | – | – |
 | PC Engine CD | 107 | – | – | 107 |
 | WonderSwan | 102 | 102 | – | – |
 | 3DO | 92 | – | – | 92 |
@@ -108,9 +108,9 @@ The sound chips and most of the formats for recordings come from other free proj
 | PlayStation 3 | 8 | – | – | 8 |
 | Nintendo 64DD | 7 | – | 7 | – |
 | SuperGrafx | 5 | 5 | – | – |
-| **All** | **35,078** | **19,574** | **7,127** | **8,377** |
+| **All** | **36,373** | **20,213** | **7,365** | **8,795** |
 
-A release is counted by what most of its songs are. About 1,100 mix two kinds. (Version 0.8.3)
+A release is counted by what most of its songs are. About 1,100 mix two kinds. (Version 0.8.4)
 
 </details>
 
@@ -123,10 +123,10 @@ A release is counted by what most of its songs are. About 1,100 mix two kinds. (
 | Super Nintendo | 1 | – | – | both processors, 3 extra cartridge chips |
 | Game Boy Advance | 2 | 1 | – | whole console |
 | Genesis | 4 | – | – | both processors, both sound chips |
-| Nintendo DS | 2 | 1 | 18 | – |
+| Nintendo DS | 9 | 6 | 18 | – |
 | Game Boy Color | 1 | – | – | whole console |
-| PlayStation | 5 | 14 | 6 | – |
 | Game Boy | 1 | – | – | whole console |
+| PlayStation | 5 | 14 | 6 | – |
 | PICO-8 | 1 | 1 | – | – |
 | PlayStation 2 | 9 | 3 | 27 | – |
 | PSP | 6 | 1 | 14 | – |
@@ -139,14 +139,14 @@ A release is counted by what most of its songs are. About 1,100 mix two kinds. (
 | Switch | 3 | 3 | 29 | (a few GBA collections) |
 | GameCube | 2 | 2 | 22 | – |
 | MSX | 1 | – | – | whole computer |
+| Sega CD | 1 | – | 5 | – |
 | Nintendo 3DS | 2 | 1 | 18 | – |
-| MS-DOS | 3 | 19 | 2 | – |
+| MS-DOS | 3 | 19 | 4 | – |
+| Famicom Disk System | 1 | – | – | console and disk drive |
 | PC Engine | 1 | – | – | whole console |
 | Neo Geo | 1 | – | – | sound half |
 | Dreamcast | 3 | 3 | 11 | – |
-| Famicom Disk System | 1 | – | – | console and disk drive |
 | SG-1000 | 1 | – | – | whole console |
-| Sega CD | 1 | – | 1 | – |
 | PC Engine CD | 1 | – | 1 | – |
 | WonderSwan | 1 | – | – | whole console |
 | 3DO | 1 | – | 6 | – |
@@ -380,7 +380,7 @@ loses scans of your own that the database doesn't have. A copy lies in the folde
 
 ## What it can read
 
-46 systems, from the NES to the Switch, and MS-DOS as an experiment. The app comes with a list of about 35,000 releases and where their music lies, so those are read in seconds. Other
+46 systems, from the NES to the Switch, and MS-DOS as an experiment. The app comes with a list of about 36,000 releases and where their music lies, so those are read in seconds. Other
 games are searched, which takes a little longer.
 
 <details>
@@ -388,16 +388,16 @@ games are searched, which takes a little longer.
 
 | Console | Releases tried | With music |
 | --- | ---: | ---: |
-| Nintendo Entertainment System | 5,981 | 3,886 |
-| Famicom Disk System | 200 | 140 |
+| Nintendo Entertainment System | 5,981 | 4,032 |
+| Famicom Disk System | 387 | 316 |
 | Super Nintendo | 3,907 | 3,504 |
-| Game Boy | 2,168 | 1,890 |
-| Game Boy Color | 2,614 | 1,985 |
+| Game Boy | 2,199 | 1,980 |
+| Game Boy Color | 2,614 | 2,060 |
 | Game Boy Advance | 3,832 | 3,333 |
 | Virtual Boy | 22 | 21 |
 | Nintendo 64 | 1,296 | 997 |
 | Nintendo 64DD | 15 | 7 |
-| Nintendo DS | 3,030 | 2,370 |
+| Nintendo DS | 3,030 | 2,671 |
 | Nintendo 3DS | 440 | 387 |
 | GameCube | 669 | 512 |
 | Wii | 1,355 | 1,022 |
@@ -407,17 +407,17 @@ games are searched, which takes a little longer.
 | PlayStation Portable | 1,285 | 1,125 |
 | PlayStation 2 | 1,647 | 1,487 |
 | PlayStation 3 | 10 | 8 |
-| SG-1000 | 188 | 110 |
-| Master System | 1,025 | 700 |
-| Game Gear | 800 | 654 |
-| Genesis / Mega Drive | 3,574 | 3,000 |
-| Sega CD / Mega-CD | 128 | 109 |
+| SG-1000 | 188 | 112 |
+| Master System | 1,025 | 747 |
+| Game Gear | 800 | 702 |
+| Genesis / Mega Drive | 3,574 | 3,033 |
+| Sega CD / Mega-CD | 506 | 447 |
 | Sega 32X | 50 | 40 |
 | Sega Saturn | 650 | 611 |
 | Dreamcast | 147 | 141 |
 | Xbox | 21 | 18 |
 | Xbox 360 | 18 | 11 |
-| PC Engine / TurboGrafx-16 | 297 | 267 |
+| PC Engine / TurboGrafx-16 | 297 | 289 |
 | SuperGrafx | 5 | 5 |
 | PC Engine CD / TurboGrafx-CD | 108 | 107 |
 | Arcade | 770 | 622 |
@@ -431,7 +431,7 @@ games are searched, which takes a little longer.
 | Amiga CD32 | 154 | 89 |
 | Commodore CDTV | 4 | 0 |
 | MSX and MSX2 | 682 | 451 |
-| MS-DOS | 1,716 | 329 |
+| MS-DOS | 1,745 | 346 |
 | Philips CD-i | 54 | 40 |
 | 3DO | 196 | 92 |
 | PICO-8 | 2,533 | 1,780 |

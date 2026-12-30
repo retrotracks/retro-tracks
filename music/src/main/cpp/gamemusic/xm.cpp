@@ -144,11 +144,355 @@ std::shared_ptr<XmSong> xmSong(const uint8_t* b, size_t size) {
   return m;
 }
 
+// The set: 1 or 3, 1, how many instruments, how many songs, how long the instruments are, where the rows begin and how long they are, where each song begins;
+// the instruments (each with its sound behind it), the rows, the songs. A row is kept once and named by its place, -1 for an empty one: five bits for every
+// channel, high bit first (note, instrument, effect, volume, value), then the bytes they announce.
+struct XmSet {
+  std::vector<uint8_t> bytes;
+  bool old = false;          // the first form: a shorter head, 124 bytes for an instrument instead of 128
+  bool plain = false;        // places written as FastTracker does, from 0 to 255, instead of from the middle
+  uint32_t rows = 0, rowsSize = 0;
+  std::vector<uint32_t> songs, instruments;
+  size_t head() const { return old ? 124 : 128; }
+};
+
+bool xmSetHead(const uint8_t* h, int64_t size) {
+  if ((h[0] != 1 && h[0] != 3) || h[1] != 1 || !h[2] || !h[3] || size < 0x150 || size > (16 << 20)) return false;
+  const uint64_t first = 16 + uint64_t(h[3]) * 4, sound = le32(h + 4), rows = le32(h + 8), all = le32(h + 12);
+  return first + sound == rows && sound >= uint64_t(h[2]) * 124 && all > 0 && rows + all + uint64_t(h[3]) * 0x30 <= uint64_t(size);
+}
+
+std::shared_ptr<XmSet> xmSet(std::vector<uint8_t> bytes) {
+  if (bytes.size() < 16 || !xmSetHead(bytes.data(), int64_t(bytes.size()))) return nullptr;
+  auto s = std::make_shared<XmSet>();
+  s->bytes = std::move(bytes);
+  const uint8_t* const b = s->bytes.data();
+  const size_t size = s->bytes.size();
+  s->old = b[0] == 1, s->rows = le32(b + 8), s->rowsSize = le32(b + 12);
+  size_t p = 16 + size_t(b[3]) * 4;
+  bool middle = true;
+  for (int i = 0; i < b[2]; ++i) {
+    if (p + s->head() > s->rows || b[p + 12] > 2 || uint64_t(le32(b + p)) * 4 > s->rows - p - s->head()) return nullptr;
+    s->instruments.push_back(uint32_t(p));
+    middle = middle && b[p + 15] == 128;
+    p += s->head() + size_t(le32(b + p)) * 4;
+  }
+  if (p != s->rows) return nullptr;
+  s->plain = s->old && middle;
+  for (int i = 0; i < b[3]; ++i) {
+    const uint32_t at = le32(b + 16 + i * 4);
+    if (at < s->rows + s->rowsSize || size_t(at) + 0x2C > size || !b[at] || b[at] > 32 || !b[at + 1] || !b[at + 2]) return nullptr;
+    s->songs.push_back(at);
+  }
+  return s;
+}
+size_t xmSetCount(const XmSet& set) { return set.songs.size(); }
+
+namespace {
+
+// The DS chip's 4-bit sound: the first word says where it begins.
+void fourBit(const uint8_t* b, size_t bytes, std::vector<float>& out) {
+  static const int kSteps[89] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+      253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+      5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+  static const int kMoves[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
+  if (bytes < 4) return;
+  int value = int16_t(le16(b)), step = std::min<int>(b[2], 88);
+  out.reserve((bytes - 4) * 2);
+  for (size_t i = 4; i < bytes; ++i) for (const int code : {b[i] & 15, b[i] >> 4}) {
+    const int s = kSteps[step], move = (s >> 3) + (code & 1 ? s >> 2 : 0) + (code & 2 ? s >> 1 : 0) + (code & 4 ? s : 0);
+    value = code & 8 ? std::max(-32767, value - move) : std::min(32767, value + move);
+    step = std::clamp(step + kMoves[code & 7], 0, 88);
+    out.push_back(float(value) / 32768);
+  }
+}
+
+} // namespace
+
+std::shared_ptr<XmSong> xmSetSong(const XmSet& set, size_t which) {
+  if (which >= set.songs.size()) return nullptr;
+  const uint8_t* const b = set.bytes.data();
+  const size_t size = set.bytes.size();
+  size_t p = set.songs[which];
+  auto m = std::make_shared<XmSong>();
+  m->channels = b[p], m->restart = b[p + 4], m->speed = std::clamp<int>(b[p + 5], 1, 31), m->tempo = std::clamp<int>(b[p + 6], 32, 255);
+  const int patterns = b[p + 1], length = b[p + 2];
+  p += 0x28;
+  if (p + size_t(length) + 3 > size) return nullptr;
+  for (int i = 0; i < length; ++i) m->order.push_back(b[p + size_t(i)]);
+  if (m->restart >= length) m->restart = 0;
+  p += size_t(length + 3) / 4 * 4;
+  const size_t mask = size_t(m->channels * 5 + 7) / 8;
+  std::vector<bool> used(set.instruments.size() + 1);
+  for (int i = 0; i < patterns; ++i) {
+    if (p + 4 > size) return nullptr;
+    Pattern t;
+    const uint32_t rows = le32(b + p);
+    if (rows < 1 || rows > 256 || p + 4 + rows * 4 > size) return nullptr;
+    t.rows = int(rows), t.cells.resize(rows * size_t(m->channels));
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t at = le32(b + p + 4 + r * 4);
+      if (at == 0xFFFFFFFFu) continue;
+      if (at + mask > set.rowsSize) return nullptr;
+      const uint8_t* const row = b + set.rows + at;
+      const uint8_t* q = row + mask;
+      const uint8_t* const end = b + set.rows + set.rowsSize;
+      for (int c = 0; c < m->channels; ++c) {
+        Cell& cell = t.cells[size_t(r) * size_t(m->channels) + size_t(c)];
+        uint8_t* const fields[5] = {&cell.note, &cell.instrument, &cell.effect, &cell.volume, &cell.value};
+        for (int f = 0; f < 5; ++f) {
+          const int bit = c * 5 + f;
+          if (!(row[bit / 8] >> (7 - bit % 8) & 1)) continue;
+          if (q >= end) return nullptr;
+          *fields[f] = *q++;
+        }
+        if (cell.instrument < used.size()) used[cell.instrument] = true;
+      }
+    }
+    m->patterns.push_back(std::move(t));
+    p += 4 + rows * 4;
+  }
+  m->instruments.emplace_back();
+  for (size_t i = 0; i < set.instruments.size(); ++i) {
+    Instrument n;
+    if (used[i + 1]) {
+      const uint8_t* const h = b + set.instruments[i];
+      const uint8_t* const e = h + (set.old ? 20 : 24);
+      const size_t bytes = size_t(le32(h)) * 4;
+      const int form = h[12];
+      const int64_t from = int32_t(le32(h + 4)), length = int32_t(le32(h + 8));
+      Sample s;
+      s.volume = std::min<int>(h[14], 64), s.pan = set.plain ? h[15] : uint8_t(h[15] + 128), s.fine = int8_t(h[16]), s.relative = int8_t(h[17]);
+      n.fade = le16(h + (set.old ? 18 : 22));
+      const uint8_t* const sound = h + set.head();
+      if (form == 0) for (size_t j = 0; j < bytes; ++j) s.data.push_back(float(int8_t(sound[j])) / 128);
+      else if (form == 1) for (size_t j = 0; j + 1 < bytes; j += 2) s.data.push_back(float(int16_t(le16(sound + j))) / 32768);
+      else fourBit(sound, bytes, s.data);
+      if (from >= 0 && length > 0) {
+        const int64_t each = form == 0 ? 4 : form == 1 ? 2 : 8, first = std::max<int64_t>(from - (form == 2), 0) * each, last = std::min<int64_t>(first + length * each, int64_t(s.data.size()));
+        if (last > first + 1) s.loopStart = first, s.loopEnd = last, s.data.resize(size_t(last));
+      }
+      for (const auto& [to, at] : {std::pair<Envelope*, const uint8_t*>{&n.volume, e}, {&n.place, e + 52}}) {
+        for (int j = 0; j < std::min<int>(at[0], 12); ++j) to->points.emplace_back(le16(at + 4 + j * 4), std::min(64, le16(at + 6 + j * 4)));
+        to->on = !to->points.empty();
+        if (at[1] != 255) to->sustain = at[1];
+        if (at[2] != 255 && at[3] != 255) to->loopStart = at[2], to->loopEnd = at[3];
+      }
+      n.samples.push_back(std::move(s));
+    }
+    m->instruments.push_back(std::move(n));
+  }
+  return m;
+}
+
+namespace {
+
+// Rob Northen's packing, the second way: codes and data in one stream, bits from the top of each byte. Empty: not whole.
+std::vector<uint8_t> rncTwo(const std::vector<uint8_t>& v) {
+  if (v.size() < 20 || std::memcmp(v.data(), "RNC\2", 4) != 0) return v;
+  const size_t size = size_t(v[4]) << 24 | size_t(v[5]) << 16 | size_t(v[6]) << 8 | v[7];
+  if (size > (4 << 20)) return {};
+  std::vector<uint8_t> out;
+  out.reserve(size);
+  size_t p = 18;
+  int have = 0, now = 0;
+  bool good = true;
+  auto byte = [&]() -> int { return p < v.size() ? v[p++] : (good = false, 0); };
+  auto bit = [&] {
+    if (!have) now = byte(), have = 8;
+    return now >> --have & 1;
+  };
+  auto far = [&] {
+    int high = 0;
+    if (bit()) {
+      high = bit();
+      if (bit()) {
+        high = high << 1 | bit() | 4;
+        if (!bit()) high = high << 1 | bit();
+      } else if (!high) {
+        high = bit() + 2;
+      }
+    }
+    return (high << 8 | byte()) + 1;
+  };
+  bit(), bit();
+  while (good) {
+    if (!bit()) {
+      out.push_back(uint8_t(byte()));
+      continue;
+    }
+    int count, back;
+    if (bit()) {
+      if (!bit()) {
+        count = 2, back = byte() + 1;
+      } else if (!bit()) {
+        count = 3, back = far();
+      } else {
+        count = byte() + 8;
+        if (count == 8) {
+          if (bit()) continue;
+          break;
+        }
+        back = far();
+      }
+    } else {
+      count = 4 + bit();
+      if (bit()) {
+        count = (count - 1) << 1 | bit();
+        if (count == 9) {
+          int more = 0;
+          for (int i = 0; i < 4; ++i) more = more << 1 | bit();
+          for (int i = 0; i < (more + 3) * 4; ++i) out.push_back(uint8_t(byte()));
+          continue;
+        }
+      }
+      back = far();
+    }
+    if (size_t(back) > out.size() || out.size() + size_t(count) > size) return {};
+    for (int i = 0; i < count; ++i) out.push_back(out[out.size() - size_t(back)]);
+  }
+  return good && out.size() == size ? out : std::vector<uint8_t>{};
+}
+
+// One sample archive of a sound archive: where each of its samples lies.
+struct Waves { size_t at = 0, size = 0; std::vector<uint32_t> each; };
+std::vector<Waves> wavesOf(const std::vector<uint8_t>& a) {
+  std::vector<Waves> all;
+  auto word = [&](size_t at) -> uint32_t { return at + 4 <= a.size() ? le32(&a[at]) : 0; };
+  if (a.size() < 0x40 || std::memcmp(a.data(), "SDAT", 4) != 0) return all;
+  const size_t info = word(0x18), files = word(0x20), list = info + word(info + 8 + 4 * 3);
+  if (!info || !files || list == info) return all;
+  const uint32_t count = word(list);
+  for (uint32_t i = 0; i < std::min<uint32_t>(count, 1000); ++i) {
+    Waves w;
+    if (const uint32_t record = word(list + 4 + i * 4)) {
+      const size_t entry = files + 12 + size_t(word(info + record) & 0xFFFF) * 16;
+      w.at = word(entry), w.size = word(entry + 4);
+      if (w.at + w.size > a.size() || w.size < 0x3C || std::memcmp(&a[w.at], "SWAR", 4) != 0) {
+        w = {};
+      } else {
+        for (uint32_t k = 0; k < std::min<uint32_t>(word(w.at + 0x38), 1000); ++k) {
+          const uint32_t at = word(w.at + 0x3C + k * 4);
+          w.each.push_back(at + 12 <= w.size ? at : 0);
+        }
+      }
+    }
+    all.push_back(std::move(w));
+  }
+  return all;
+}
+
+} // namespace
+
+bool lsSongHead(const uint8_t* h, int64_t size) { return size >= 16 && size < (1 << 20) && (std::memcmp(h, "LS_SOUND", 8) == 0 || std::memcmp(h, "RNC\2", 4) == 0); }
+
+// 0x28: channels, 0x34: how long the order is (255: as far as it is filled), 0x138: patterns, rows, restart, tempo, speed, the order (256 bytes) and each
+// pattern's place; since the second version also how many rows each has. A pattern holds four columns a channel, each packed by itself (how often, what):
+// note and instrument, one never used, volume and effect with its value, FastTracker's own.
+std::shared_ptr<XmSong> lsSong(const std::vector<uint8_t>& packedSong, const std::vector<uint8_t>& packedInfo, const std::vector<uint8_t>& a) {
+  const std::vector<uint8_t> v = rncTwo(packedSong), info = rncTwo(packedInfo);
+  if (v.size() < 0x660 || std::memcmp(v.data(), "LS_SOUND", 8) != 0 || info.size() < 4096) return nullptr;
+  auto m = std::make_shared<XmSong>();
+  const uint32_t channels = le32(&v[0x28]), patterns = le32(&v[0x138]), rows = le32(&v[0x13C]);
+  if (!channels || channels > 32 || !patterns || patterns > 255 || !rows || rows > 256) return nullptr;
+  m->channels = int(channels), m->restart = v[0x140], m->tempo = std::clamp<int>(int(le32(&v[0x144])), 32, 255), m->speed = std::clamp<int>(int(le32(&v[0x148])), 1, 31);
+  for (int i = 0; i < std::min<int>(v[0x34], 255) && v[0x14C + size_t(i)] < patterns; ++i) m->order.push_back(v[0x14C + size_t(i)]);
+  if (m->order.empty()) return nullptr;
+  if (size_t(m->restart) >= m->order.size()) m->restart = 0;
+  bool second = v.size() > 0x760;
+  for (size_t i = 0; i < 256 && second; ++i) second = i < patterns ? v[0x650 + i] > 0 : v[0x650 + i] == 0;
+  const size_t base = second ? 0x750 : 0x650;
+  std::vector<bool> used(129);
+  bool sounds = false;
+  for (uint32_t k = 0; k < patterns; ++k) {
+    Pattern t;
+    t.rows = second ? v[0x650 + k] : int(rows), t.cells.resize(size_t(t.rows) * channels);
+    size_t p = base + le32(&v[0x24C + k * 4]);
+    for (uint32_t c = 0; c < channels; ++c) {
+      if (p + 20 > v.size()) return nullptr;
+      uint32_t ends[5];
+      for (int i = 0; i < 5; ++i) ends[i] = le32(&v[p + size_t(i) * 4]);
+      const uint8_t* const b = &v[p] + 20;
+      if (p + 20 + ends[4] > v.size() || ends[4] > v.size()) return nullptr;
+      for (int f = 0; f < 4; ++f) {
+        const uint32_t end = ends[f], width = f == 0 || f == 3 ? 2 : 1;
+        uint32_t q = f ? ends[f - 1] : 0;
+        if (q > end || end > ends[4]) return nullptr;
+        for (size_t row = 0; q < end && b[q] && q + width < end;) {
+          for (int n = b[q]; n > 0 && row < size_t(t.rows); --n, ++row) {
+            Cell& cell = t.cells[row * channels + c];
+            const uint8_t one = b[q + 1], two = width == 2 ? b[q + 2] : 0;
+            if (f == 0) {
+              if (one < 72) cell.note = uint8_t(one + 25), sounds = true;
+              cell.instrument = two & 127;
+              used[cell.instrument] = true;
+            } else if (f == 2 && one) {
+              cell.volume = uint8_t(0x10 + std::min(one - 1, 64));
+            } else if (f == 3) {
+              cell.effect = one, cell.value = two;
+            }
+          }
+          q += 1 + width;
+        }
+      }
+      p += 20 + ends[4];
+    }
+    m->patterns.push_back(std::move(t));
+  }
+  if (!sounds) return nullptr;
+  // Which sample archive is this song's: the one whose samples have the rates and lengths its table tells (its lengths are those of the 16-bit originals).
+  const size_t each = info.size() / 256;
+  const std::vector<Waves> waves = wavesOf(a);
+  const Waves* best = nullptr;
+  double most = 0;
+  int asked = 0;
+  for (size_t i = 1; i < used.size(); ++i) asked += used[i];
+  auto original = [&](size_t i) { return 8363 * std::pow(2, (int16_t(le16(&info[(i - 1) * each + 12])) + int16_t(le16(&info[(i - 1) * each + 4])) / 128.0) / 12); };
+  for (const Waves& w : waves) {
+    double fits = 0;
+    for (size_t i = 1; i < used.size() && (i - 1) * each + 16 <= info.size(); ++i) {
+      if (!used[i] || i > w.each.size() || !w.each[i - 1]) continue;
+      const uint8_t* const s = &a[w.at + w.each[i - 1]];
+      const double rate = le16(s + 2), frames = (le16(s + 6) + double(le32(s + 8))) * (s[0] == 0 ? 4 : s[0] == 1 ? 2 : 8), told = original(i), length = std::max(1u, le32(&info[(i - 1) * each]) / 2);
+      if (rate <= 0 || frames <= 0) continue;
+      if (std::abs(std::log2(rate / (told * frames / length))) < 0.03) fits += 1;
+      else if (std::abs(std::log2(rate / told)) < 0.03 && frames <= length * 2 + 16) fits += 0.5;
+    }
+    if (fits > most) most = fits, best = &w;
+  }
+  if (!best || most * 2 < asked) return nullptr;
+  m->instruments.emplace_back();
+  for (size_t i = 1; i <= best->each.size() && i < used.size(); ++i) {
+    Instrument n;
+    const uint32_t at = best->each[i - 1];
+    if (used[i] && at && (i - 1) * each + 16 <= info.size()) {
+      const uint8_t* const s = &a[best->at + at];
+      const uint8_t* const told = &info[(i - 1) * each];
+      const size_t room = best->size - at - 12, start = size_t(le16(s + 6)) * 4, bytes = std::min(room, start + size_t(le32(s + 8)) * 4);
+      Sample one;
+      if (s[0] == 0) for (size_t j = 0; j < bytes; ++j) one.data.push_back(float(int8_t(s[12 + j])) / 128);
+      else if (s[0] == 1) for (size_t j = 0; j + 1 < bytes; j += 2) one.data.push_back(float(int16_t(le16(s + 12 + j))) / 32768);
+      else fourBit(s + 12, bytes, one.data);
+      if (s[1]) {
+        one.loopStart = s[0] == 0 ? int64_t(start) : s[0] == 1 ? int64_t(start / 2) : std::max<int64_t>(int64_t(start) - 4, 0) * 2, one.loopEnd = int64_t(one.data.size());
+        if (one.loopEnd <= one.loopStart + 1) one.loopStart = one.loopEnd = 0;
+      }
+      // The sample's own rate is what note 24 plays.
+      const double tuned = 12 * std::log2(std::max(1, le16(s + 2)) / 8363.0);
+      one.relative = int(std::floor(tuned)), one.fine = std::clamp(int(std::lround((tuned - one.relative) * 128)), 0, 127);
+      one.volume = std::min(le16(told + 6), 64), one.pan = each >= 20 ? std::min(255, le16(told + 16)) : 128;
+      n.samples.push_back(std::move(one));
+    }
+    m->instruments.push_back(std::move(n));
+  }
+  return m;
+}
+
 namespace {
 
 class Player final : public TrackerPlayer {
 public:
-  Player(std::shared_ptr<const XmSong> song, int loops, double fadeSeconds) : m_(std::move(song)) {
+  Player(std::shared_ptr<const XmSong> song, int loops, double fadeSeconds, bool straight) : m_(std::move(song)), straight_(straight) {
     if (!m_) return;
     // Played once without sound, until a row comes a second time.
     start();
@@ -432,9 +776,10 @@ private:
       if (n.volume.on) volume *= n.volume.at(c.volumeAt) / 64, n.volume.step(c.volumeAt, c.held);
       double pan = c.pan;
       if (n.place.on) pan += (n.place.at(c.placeAt) - 32) * (128 - std::abs(c.pan - 128)) / 32, n.place.step(c.placeAt, c.held);
-      pan = std::clamp(pan / 255, 0.0, 1.0);
+      pan = std::clamp(pan / (straight_ ? 256 : 255), 0.0, 1.0);
       if (!c.held) c.fade = std::max(0, c.fade - n.fade);
-      wantLeft_[size_t(&c - ch_.data())] = float(volume * std::sqrt(1 - pan)), wantRight_[size_t(&c - ch_.data())] = float(volume * std::sqrt(pan));
+      const double left = straight_ ? (1 - pan) * 1.41421356 : std::sqrt(1 - pan), right = straight_ ? pan * 1.41421356 : std::sqrt(pan);
+      wantLeft_[size_t(&c - ch_.data())] = float(volume * left), wantRight_[size_t(&c - ch_.data())] = float(volume * right);
     }
     next_ = kXmRate * 2.5 / tempo_;
     if (++tick_ >= speed_) forward();
@@ -495,6 +840,7 @@ private:
   }
 
   std::shared_ptr<const XmSong> m_;
+  bool straight_ = false;
   std::vector<Channel> ch_;
   float wantLeft_[64] = {}, wantRight_[64] = {};
   int order_ = 0, row_ = 0, tick_ = 0, speed_ = 6, tempo_ = 125, global_ = 64, delay_ = 0;
@@ -506,8 +852,9 @@ private:
 
 } // namespace
 
-std::unique_ptr<TrackerPlayer> xmPlayer(std::shared_ptr<const XmSong> song, int loops, double fadeSeconds) {
-  return std::make_unique<Player>(std::move(song), loops, fadeSeconds);
+std::unique_ptr<TrackerPlayer> xmPlayer(std::shared_ptr<const XmSong> song, int loops, double fadeSeconds, bool straight) {
+  if (!song) return nullptr;
+  return std::make_unique<Player>(std::move(song), loops, fadeSeconds, straight);
 }
 
 } // namespace gamemusic

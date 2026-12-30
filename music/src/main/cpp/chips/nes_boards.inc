@@ -11,7 +11,14 @@
       case 0: case 3: case 13: case 87: case 185: case 184:
         half(2, banks_ > 2 ? 1 : 0);
         break;
-      case 1: case 105: case 155: {
+      case 105:  // (Nintendo World Championships: its first 32 KB until it was woken, then one of four, or an MMC1's further up)
+        if (m[6] < 2) whole(0);
+        else if (!(m[1] & 8)) whole(m[1] >> 1 & 3);
+        else if (!(m[0] & 8)) whole(((m[2] & 7) | 8) >> 1);
+        else if (m[0] & 4) half(0, (m[2] & 7) | 8), half(2, 15);
+        else half(0, 8), half(2, (m[2] & 7) | 8);
+        break;
+      case 1: case 155: {
         const int outer = banks_ > 32 ? (m[1] & 0x10) : 0, b = (m[2] & 15) | outer;
         if (!(m[0] & 8)) whole(b >> 1);
         else if (m[0] & 4) half(0, b), half(2, banks_ > 32 ? 15 | outer : last >> 1);
@@ -57,6 +64,8 @@
       case 92: half(0, 0), half(2, m[0]); break;
       case 86: whole(m[0]); break;
       case 153: half(0, (m[0] & 15) | m[1] << 4), half(2, 15 | m[1] << 4); break;
+      case 68: half(0, m[0]); if (banks_ == 18) half(0, m[0] & 8 ? m[0] & 7 : 8), half(2, 7); break;  // (18: with the little cartridge on top)
+      case 188: half(0, m[0]), half(2, 7); break;
       case 20: at[0] = 1, at[1] = 2, at[2] = 3, at[3] = 4; break;  // the Disk System: its memory, then its BIOS
       default: half(0, m[0]); break;  // 16 KB at 8000, the last 16 KB above
     }
@@ -88,6 +97,7 @@
     else if (rom && board_ == 11) m[7] = v >> 4;
     else if (rom && (board_ == 70 || board_ == 152)) m[7] = v & 15;
     else if (rom && board_ == 66) m[7] = v & 3;
+    else if (rom && board_ == 185 && part_ >= 4 && part_ < 8) m[7] = (v & 3) == part_ - 4 ? 0 : 0x80;
     else if (rom && board_ == 185) m[7] = (v & 15) && v != 0x13 ? 0 : 0x80;
     else if (!rom && a >= 0x6000 && board_ == 87) m[7] = uint8_t((v & 1) << 1 | (v >> 1 & 1));
     switch (board_) {
@@ -100,13 +110,19 @@
         m[3] = uint8_t(m[3] | (v & 1) << m[4]);
         if (++m[4] == 5) {
           if (a < 0xA000) m[0] = m[3];
-          else if (a < 0xC000) m[1] = s.chr[0] = m[3];
+          else if (a < 0xC000) {
+            m[1] = s.chr[0] = m[3];
+            if (board_ == 105 && m[6] == ((m[1] & 0x10) ? 1 : 0)) ++m[6];
+          }
           else if (a < 0xE000) s.chr[1] = m[3];
           else m[2] = m[3] & 15;
           m[3] = m[4] = 0;
         }
         break;
       case 2: if (rom) m[0] = v; break;
+      case 30: if (rom) m[0] = v & 31; break;
+      case 94: if (rom) m[0] = (v >> 2) & 7; break;
+      case 188: if (rom) m[0] = v & 16 ? v & 7 : (v & 15) | 8; break;  // Karaoke Studio: its own songs, or the little cartridge's
       case 71: if (a >= 0xC000) m[0] = v & 15; break;
       case 93: case 89: case 70: case 152: if (rom) m[0] = (v >> 4) & (board_ == 89 ? 7 : 15); break;
       case 72: case 92: if (rom && (v & 0x80)) m[0] = v & 15; break;
@@ -227,6 +243,8 @@
       case 33: case 48:
         if ((a & 0xE003) == 0x8000) m[0] = v & 63;
         else if ((a & 0xE003) == 0x8001) m[1] = v & 63;
+        else if ((a & 0xE000) == 0x8000) s.chr[a & 1] = v;
+        else if ((a & 0xE000) == 0xA000) s.chr[2 + (a & 3)] = v;
         else if (board_ == 48 && (a & 0xE000) == 0xC000) {
           if ((a & 3) == 0) s.irq[0] = uint8_t(~v);
           else if ((a & 3) == 1) s.irq[1] = 0, s.irq[2] = 1;
@@ -262,7 +280,11 @@
           else if (m[4] == 15) s.count = (s.count & 0xFF) | uint32_t(v) << 8;
         }
         break;
-      case 80: if (a >= 0x7EFA && a <= 0x7EFF) m[(a - 0x7EFA) >> 1] = v; break;
+      case 80:
+        if (a >= 0x7EF0 && a <= 0x7EF5) s.chr[a - 0x7EF0] = v;
+        else if (a >= 0x7EFA && a <= 0x7EFF) m[(a - 0x7EFA) >> 1] = v;
+        else if (a == 0x7EF8 || a == 0x7EF9) m[5] = v;
+        break;
       case 82: if (a >= 0x7EFA && a <= 0x7EFC) m[a - 0x7EFA] = v >> 2; break;
       default: break;
     }

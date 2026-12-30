@@ -69,10 +69,20 @@ struct Sdat {
     if (symb.data.size() < 0x28) return {};
     const uint32_t base = symb.u32(8 + record * 4);
     if (i >= symb.u32(base)) return {};
-    const uint32_t at = symb.u32(base + 4 + i * 4);
+    // (A sequence archive has two places here: its name, and the list of its sequences' names.)
+    return text(symb.u32(base + 4 + i * (record == 1 ? 8 : 4)));
+  }
+  std::string text(uint32_t at) const {
     if (at == 0 || at >= symb.data.size()) return {};
     const char* p = reinterpret_cast<const char*>(symb.data.data() + at);
     return std::string(p, strnlen(p, symb.data.size() - at));
+  }
+  std::string nameWithin(uint32_t archive, uint32_t i) const {
+    if (symb.data.size() < 0x28) return {};
+    const uint32_t base = symb.u32(8 + 4);
+    if (archive >= symb.u32(base)) return {};
+    const uint32_t list = symb.u32(base + 8 + archive * 8);
+    return list && i < symb.u32(list) ? text(symb.u32(list + 4 + i * 4)) : std::string();
   }
   bool file(uint32_t id, Block& out) const {
     if (id >= fat.u32(8)) return false;
@@ -231,7 +241,9 @@ std::vector<SdatSequence> sdatSequences(Source& sdatSource) {
       if (file.u32(entry) == 0xFFFFFFFF || file.u32(0x18) + file.u32(entry) >= file.data.size()) continue;
       SdatSequence seq;
       seq.index = int((a + 1) << 16 | i);
-      seq.name = name + " " + std::to_string(i + 1);
+      seq.name = sdat.nameWithin(a, i);
+      if (seq.name.empty()) seq.name = name + " " + std::to_string(i + 1);
+      else seq.shelf = name + " " + std::to_string(i + 1);
       seq.volume = file.u8(entry + 6);
       seq.file = int(0x1000000 | a << 12) + int(file.u32(entry) & 0xFFF) + int(file.u32(entry) >> 12) * 0x10000;
       seq.bank = file.u16(entry + 4);

@@ -388,6 +388,30 @@ bool kin(const Heard& a, const Heard& b) {
   return false;
 }
 
+// One and the same note, or silence: what a number that stops the music gives. Held against a song it is alike to every one of them,
+// as it has nothing that could differ (Battle Out Run's first number made its other thirteen "one tune").
+bool hollow(const Heard& h) {
+  std::set<uint16_t> notes;
+  for (const auto& row : h.rows) notes.insert(row.begin(), row.end());
+  return notes.size() < 2;
+}
+
+// What played anyway just goes on. (Where that is one note, or a voice switched off, any song beginning with it would seem to be it.)
+bool goesOn(const Heard& h, const Heard& hum) { return alike(h, hum) && (hollow(h) || !hollow(hum)); }
+
+// The same, but most of the voices that play have to say so: songs of one game often share their drums.
+bool kinIn(const Heard& a, const Heard& b) {
+  size_t of = 0, same = 0;
+  for (size_t c = 0; c < a.rows.size() && c < b.rows.size(); ++c) {
+    if (a.rows[c].size() < 12 && b.rows[c].size() < 12) continue;
+    ++of;
+    Heard x, y;
+    x.rows[0] = a.rows[c], y.rows[0] = b.rows[c];
+    same += kin(x, y);
+  }
+  return same * 2 >= of && same;
+}
+
 // Where the table of songs ends, when the player is seen to look them up in one: the numbers past it are no songs.
 // `looks`: for a few numbers, what was read of the cartridge right after asking; the table lies where that goes up by
 // the same step with every number, and what stands in it are the places of the songs. `endless`: every number gives
@@ -611,24 +635,47 @@ struct Search {
     if (ChipMachine::Stored s; !r.poke && r.in >= 8 && m.wideTables()) return m.stored(s) ? s.songs : std::vector<int>();
     return m.handed(r.where, r.poke ? -1 : m.wideTables() && (r.mapper >> 57 & 1) ? 16 + r.in : r.in);
   }
+  std::vector<int> named(const ChipRecipe& r) const {
+    return r.poke || r.in >= 8 || m.wideTables() ? handed(r) : m.named(r.where, r.in);
+  }
 
-  void play(const ChipRecipe& r, uint64_t until) {
+  // (on: it goes on from where the last stretch ended; the player's next turn comes when it is due, not at once.)
+  void play(const ChipRecipe& r, uint64_t until, bool on = false) {
     if (r.every <= 0) return m.run(until, nullptr);
-    double next = double(m.clock());
+    double next = on ? due : double(m.clock());
+    if (double(m.clock()) < next) m.run(std::min(until, uint64_t(next)), nullptr);
     while (m.clock() < until && !m.lost()) {
       const double now = r.paced ? m.pace() : 0;
       next += now > 0 ? now * r.paced : r.every;
       if (now > 0) steps += now, ++timed;
-      if (!m.call(r.player, r.playerRegisters, r.playerMapper, uint64_t(frame * 3))) return;
+      if (!turn(r) || !m.call(r.player, r.playerRegisters, r.playerMapper, uint64_t(frame * 3))) return;
       if (double(m.clock()) < next) m.run(std::min(until, uint64_t(next)), nullptr);
       else next = double(m.clock());
     }
+    due = next;
+  }
+  double due = 0;
+  // What the song that plays needs before each turn of its player: places the game's interrupt writes ("one picture has passed"), and other
+  // functions of the same program (one for the notes, one for the sounds; or one for each voice).
+  std::vector<ChipAsk> turns;
+  bool turn(const ChipRecipe& r) {
+    for (const ChipAsk& a : turns) {
+      if (a.way == '!') {
+        m.poke(uint16_t(a.at), uint8_t(a.number));
+        continue;
+      }
+      uint8_t registers[kRegisters] = {};
+      for (int i = 0; i < 8 && i < kRegisters; ++i) registers[i] = uint8_t(a.number >> (8 * i));
+      if (!m.call(a.at, registers, r.playerMapper, uint64_t(frame * 3))) return false;
+    }
+    return true;
   }
 
   // To the moment a recipe starts from, and at rest there.
   bool ready(const ChipRecipe& r) {
     m.still(false);
     if (r.poke && r.where > 0xFFFF) m.opening(r.where);
+    m.sit(r.hands, r.with);
     m.power();
     m.run(r.warm, nullptr);
     if (m.lost()) return false;
@@ -641,6 +688,24 @@ struct Search {
 
   // Asks for a song. False when the game did not come back from it.
   bool ask(const ChipRecipe& r, int number) {
+    const auto list = r.lists ? r.lists->find(number) : ChipLists::const_iterator();
+    if (!r.lists || list == r.lists->end()) return one(r, number);
+    for (const ChipAsk& a : list->second) {
+      if (a.way == '@') {
+        m.poke(uint16_t(a.at), uint8_t(a.number));
+      } else if (a.way == '!' || a.way == '_') {
+        turns.push_back(a);
+      } else if (a.way == '^') {
+        uint8_t registers[kRegisters] = {};
+        for (int i = 0; i < 8 && i < kRegisters; ++i) registers[i] = uint8_t(a.number >> (8 * i));
+        if (!m.call(a.at, registers, r.poke ? r.playerMapper : r.mapper, uint64_t(patience * second))) return false;
+      } else if (!one(r, int(a.number))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  bool one(const ChipRecipe& r, int number) {
     if (!r.where && !r.poke) return true;
     if (r.poke && r.where > 0xFFFF) return m.order(r.where, number), true;
     if (r.poke) {
@@ -648,6 +713,8 @@ struct Search {
       for (int i = 0; i < 4; ++i) if ((r.mapper >> i) & 1) m.poke(uint16_t((r.where & ~3u) + uint32_t(i)), r.registers[i]);
       if (r.mapper & ChipRecipe::kBeside) m.poke(uint16_t(r.mapper >> 8), uint8_t(r.mapper >> 24));
       m.poke(uint16_t(r.where), uint8_t(number));
+      // (Koei's first games for the NES keep no numbers: where the song stands is written there, two bytes.)
+      if (number > 0xFF) m.poke(uint16_t(r.where + 1), uint8_t(number >> 8));
       if (r.once) {
         const double wait = r.every > 0 ? r.every * 0.9 : frame * 1.05;
         play(r, m.clock() + uint64_t(wait));
@@ -660,7 +727,8 @@ struct Search {
     // (The NES has three registers: "7" is a place the number has to stand in, named by the next two. Rare's later games.)
     uint64_t mapper = r.mapper;
     // (The Game Boy: "11" is a place as well, the last pair of registers, and something else may have to stand beside it: Donkey Kong
-    // Land's levels have a number for their song and one for its instruments, which are copied into the cartridge's memory first.)
+    // Land's levels have a number for their song and one for its instruments, which are copied into the cartridge's memory first. The
+    // Game Gear the same.)
     if (r.in == 11 && m.handsPlaces()) {
       m.poke(uint16_t(registers[6] << 8 | registers[7]), uint8_t(number));
       if (mapper & ChipRecipe::kBeside) m.poke(uint16_t(mapper >> 8), uint8_t(mapper >> 24)), mapper &= ~(ChipRecipe::kBeside | 0xFFFFFF00ull);
@@ -669,6 +737,10 @@ struct Search {
     else m.place(registers, r.in, number);
     uint64_t most = uint64_t(patience * second);
     if (const auto l = lasted.find(r.where); l != lasted.end()) most = std::max(most, std::min(uint64_t(6 * second), l->second + l->second / 3 + uint64_t(0.3 * second)));
+    if (r.loaded) m.flags(number & 0xFF);
+    // (Part of the game's own course, not a function: it is stopped a moment later, and the game's interrupts play. Fairytale and
+    // Neunzehn on the Disk System.)
+    if (r.goes) return m.call(r.where, registers, mapper, uint64_t(4 * frame)) || (m.rest(), true);
     return m.call(r.where, registers, mapper, most);
   }
 
@@ -676,21 +748,22 @@ struct Search {
   std::vector<ChipWrite> before;  // the chip's registers then
   bool begin(const ChipRecipe& r, int number, uint64_t& from, int moment = -1) {
     m.still(false);
+    turns.clear();
     if (moment >= 0) {
       m.back(warm[size_t(moment)]);
     } else if (!ready(r)) {
       return false;
     }
-    m.still(r.still);
+    m.still(r.still), m.hold(r.holds);
     if (r.quiet >= 0) {
-      if (!ask(r, r.quiet)) return false;
+      if (!one(r, r.quiet)) return false;
       play(r, m.clock() + uint64_t(0.4 * second));
     }
     before = m.standing();
     m.writes().clear();
     from = m.clock();
     if (number < 0) return true;
-    const bool may = !r.poke && r.where && m.wideTables();
+    const bool may = !r.poke && !r.goes && r.where && m.wideTables();
     if (may) m.keep(asked);
     if (!ask(r, number)) return false;
     if (may && double(m.clock() - from) > frame * 6) hushed(r, from);
@@ -819,11 +892,31 @@ std::vector<Player> whoPlays(ChipMachine& m, Watch& watch, uint64_t& end, const 
     auto& nodes = watch.nodes;
     std::vector<uint64_t> under(nodes.size());
     std::vector<int> depth(nodes.size());
+    // (An interrupt that comes more than forty times a picture sends a recorded voice, sample by sample through the volume.)
+    std::vector<char> voice(nodes.size());
+    // (So does a loop that is gone through more than a hundred times in nearly every picture it runs in: Space Harrier's welcome.)
+    auto tight = [&](const Watch::Node& n) {
+      if (n.times.size() < 1000) return false;
+      std::vector<int> each;
+      int64_t now = -1;
+      for (const uint64_t t : n.times) {
+        const int64_t picture = int64_t(double(t) / frame);
+        if (picture != now) each.push_back(0), now = picture;
+        ++each.back();
+      }
+      std::nth_element(each.begin(), each.begin() + long(each.size() / 2), each.end());
+      return each[each.size() / 2] > 100;
+    };
+    // (What such an interrupt calls only now and then is no voice: a Master System's comes for every line and for every picture.)
+    for (size_t i = 1; i < nodes.size(); ++i) {
+      const bool often = double(nodes[i].times.size()) > 40 * double(end) / frame;
+      voice[i] = nodes[i].interrupt ? often : tight(nodes[i]) || (voice[size_t(nodes[i].parent)] && (often || nodes[i].jump));
+    }
     for (size_t i = nodes.size(); i-- > 0;) {
       // (Thousands of writes in one call are a recorded voice, not the player.)
       int call = int(i);
       while (call > 0 && nodes[size_t(call)].jump) call = nodes[size_t(call)].parent;
-      under[i] += call > 0 ? std::min<uint64_t>(nodes[i].own, 60 * (nodes[size_t(call)].times.size() + 1)) : nodes[i].own;
+      if (!voice[i]) under[i] += call > 0 ? std::min<uint64_t>(nodes[i].own, 60 * (nodes[size_t(call)].times.size() + 1)) : nodes[i].own;
       if (i) under[size_t(nodes[i].parent)] += under[i];
     }
     for (size_t i = 1; i < nodes.size(); ++i) depth[i] = depth[size_t(nodes[i].parent)] + 1;
@@ -887,8 +980,9 @@ std::vector<Player> whoPlays(ChipMachine& m, Watch& watch, uint64_t& end, const 
         std::sort(gaps.begin(), gaps.end());
         const double middle = double(gaps[gaps.size() / 2]), tenth = double(gaps[gaps.size() * 9 / 10]);
         if (say && std::getenv("CHIPEACH")) say("  share " + std::to_string(share).substr(0, 4) + ": " + hex(function) + " covers " + std::to_string(100 * x.covers / under[0]) + "%, " + std::to_string(x.times.size()) + " times, gaps " + std::to_string(middle / frame).substr(0, 5) + " and " + std::to_string(tenth / frame).substr(0, 5) + " pictures, deep " + std::to_string(double(x.deep) / double(x.covers)).substr(0, 4));
-        if (middle > frame * 8 || tenth > frame * 16 || mean < frame / 12) continue;
         const double deep = double(x.deep) / double(x.covers);
+        // (An interrupt's own function may count the time itself, in smaller steps than any other.)
+        if (middle > frame * 8 || tenth > frame * 16 || mean < frame / (x.interrupts * 2 > x.covers && deep < 2.5 ? 24 : 12)) continue;
         const bool game = beneath[function].size() > 150, known = std::any_of(players.begin(), players.end(), [&](const Player& p) { return p.function == function; });
         if (known || (game && !players.empty())) continue;
         // (Those called a few times in a row are likely one voice's part: last. After them, those that are the whole game.)
@@ -908,7 +1002,7 @@ std::vector<Player> whoPlays(ChipMachine& m, Watch& watch, uint64_t& end, const 
 
 // Is it a tune by its notes? A tune goes by small steps, in tune with itself; what a player makes of data that is no song
 // leaps about, and often past the end of its list of pitches. 1 = yes, -1 = no, 0 = cannot be told.
-static int sings(const ChipMachine& m, const Heard& h) {
+static int sings(const ChipMachine& m, const Heard& h, std::string* why = nullptr) {
   int steps = 0, leaps = 0;
   auto fits = [](const std::set<double>& heights) {
     double tuned = -1;
@@ -941,7 +1035,7 @@ static int sings(const ChipMachine& m, const Heard& h) {
     for (const uint16_t low : h.rows[c]) {
       bool fine = false;
       const double here = m.height(uint32_t(c) << 16 | low, fine);
-      if (here < 0) break;
+      if (here < 0) continue;  // (no pitch: many a voice begins with one, in Phantasy Star every one)
       if (resting && here < lowest + 2.1) continue;
       if (fine && here < 100) heights.insert(here), own.insert(here);
       if (before >= 0 && std::fabs(here - before) >= 0.4) ++steps, leaps += std::fabs(here - before) > 12.6;
@@ -952,11 +1046,29 @@ static int sings(const ChipMachine& m, const Heard& h) {
   double tuned = heights.size() >= 4 ? fits(heights) : -1;
   if (m.detunes() && voices) tuned = std::max(tuned, alone / voices);
   const double leapt = steps >= 6 ? double(leaps) / steps : -1;
+  if (why) {
+    // (for studies: how much of it lies in one scale)
+    std::array<double, 12> of{};
+    double all = 0, best = 0;
+    for (const auto& row : h.rows) for (const uint16_t low : row) {
+      bool fine = false;
+      const double here = m.height(uint32_t(&row - &h.rows[0]) << 16 | low, fine);
+      if (here >= 0 && fine) of[size_t(std::lround(here)) % 12] += 1, all += 1;
+    }
+    for (int key = 0; key < 12; ++key) {
+      double in = 0;
+      for (const int s : {0, 2, 4, 5, 7, 9, 11}) in += of[size_t((key + s) % 12)];
+      best = std::max(best, in);
+    }
+    char t[90];
+    std::snprintf(t, sizeof t, " [leaps %.2f of %d, tuned %.2f, scale %.2f]", leapt, steps, tuned, all > 0 ? best / all : 0.0);
+    *why = t;
+  }
   if (leapt > 0.45 || (tuned >= 0 && tuned < 0.6)) return -1;
   return leapt >= 0 && leapt <= 0.3 && (tuned < 0 || tuned >= 0.7) ? 1 : 0;
 }
 // Long lists: numbers past the end of the game's own make the player play whatever lies there. Those go.
-void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, ChipFinds& finds, std::string* kinds) {
+void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, ChipFinds& finds, std::string* kinds, const std::function<std::set<int>(const ChipRecipe&)>& asked) {
   if (kinds) kinds->assign(finds.recipes.size(), 's');
   Search search(m, more, say);
   struct Judged { int good = 0, bad = 0, unsure = 0; std::vector<int> sings; std::vector<Heard> heard; };
@@ -998,7 +1110,9 @@ void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::fun
     if (j.sings.empty()) continue;
     if (say && std::getenv("CHIPEACH")) {
       for (size_t k = 0; k < j.heard.size(); ++k) {
-        std::string line = "    song " + std::to_string(finds.songs[i][k].number) + (j.sings[k] == 2 ? " short" : j.sings[k] > 0 ? " sings" : j.sings[k] < 0 ? " does not" : " ?") + ", " + std::to_string(j.heard[k].notes) + " notes, last " + std::to_string(int(j.heard[k].last)) + " s:";
+        std::string why;
+        if (j.sings[k] != 2) sings(m, j.heard[k], &why);
+        std::string line = "    song " + std::to_string(finds.songs[i][k].number) + (j.sings[k] == 2 ? " short" : j.sings[k] > 0 ? " sings" : j.sings[k] < 0 ? " does not" : " ?") + ", " + std::to_string(j.heard[k].notes) + " notes, last " + std::to_string(int(j.heard[k].last)) + " s" + why + ":";
         for (size_t c = 0; c < 8; ++c) {
           for (size_t n = 0; n < j.heard[k].rows[c].size() && n < 8; ++n) {
             bool fine = false;
@@ -1014,6 +1128,20 @@ void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::fun
     std::vector<ChipSong> kept;
     std::vector<const Heard*> its;
     auto keep = [&](size_t k) { kept.push_back(songs[k]), its.push_back(&j.heard[k]); };
+    // Some of them the program itself asks for by their numbers. Up to the highest of those it is the game's own list, whatever
+    // the ear says of it: quick chords and vibrato sound like no tune (Prince of Persia, Road Rash on the Master System).
+    int sure = -1;
+    if (!proven[i] && !led[i]) {
+      std::set<int> names = asked ? asked(finds.recipes[i]) : std::set<int>(), tunes;
+      for (const int v : search.named(finds.recipes[i])) names.insert(v);
+      for (const ChipSong& s : finds.songs[i]) if (names.count(s.number)) sure = std::max(sure, s.number), s.music ? void(tunes.insert(s.number)) : void();
+      if (tunes.size() < 2) sure = -1;
+      if (say && std::getenv("CHIPEACH")) {
+        std::string line = "  the program names";
+        for (const int v : names) line += " " + std::to_string(v);
+        say(line + ", sure up to " + std::to_string(sure));
+      }
+    }
     // The list is at its best up to here.
     double score = 0, best = 2;
     size_t end = 0;
@@ -1030,6 +1158,7 @@ void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::fun
     } else if (!j.good && j.unsure >= 16) {
       kind = 'd';
       // (Not one among them that sings.)
+      for (size_t k = 0; k < songs.size(); ++k) if (songs[k].number <= sure) keep(k);
     } else if (j.bad >= 4 && j.bad * (m.detunes() ? 2 : 6) > j.good && !mixed) {      const bool places = finds.recipes[i].in >= 8;
       // (A few in between that leap are tunes with quick figures; and what follows goes only when it is worse than chance.)
       auto count = [&](size_t from, size_t to) {
@@ -1040,7 +1169,7 @@ void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::fun
       const auto [good, bad] = count(0, end);
       const auto [more, worse] = count(end, songs.size());
       const bool all = !places && bad * 5 <= good * 2 && good >= 8, rest = all && worse * 5 <= std::max(more * 3, 10);
-      for (size_t k = 0; k < (places || rest ? songs.size() : end); ++k) if (all || j.sings[k] >= 0) keep(k);
+      for (size_t k = 0; k < songs.size(); ++k) if (songs[k].number <= sure || ((places || rest || k < end) && (all || j.sings[k] >= 0))) keep(k);
     } else {
       for (size_t k = 0; k < songs.size(); ++k) {
         keep(k);
@@ -1060,7 +1189,8 @@ void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::fun
       for (size_t l = 0; l < k && !again[k]; ++l) again[k] = kept[l].music && !again[l] && kin(*its[l], *its[k]);
       known += again[k];
     }
-    const bool thin = known >= 8 && known * 2 > tunes && !proven[i];
+    // (In a list the program itself speaks for, the songs' whole rounds tell it better, once they are measured.)
+    const bool thin = known >= 8 && known * 2 > tunes && !proven[i] && sure < 0;
     if (kinds) (*kinds)[i] = thin ? 't' : kind == 'k' && kept.size() < songs.size() ? 'd' : kind;
     songs.clear();
     for (size_t k = 0; k < kept.size(); ++k) {
@@ -1077,7 +1207,7 @@ void chipWeigh(ChipMachine& m, const std::function<bool()>& more, const std::fun
   }
 }
 
-static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player, const bool byInterrupt, const uint64_t end, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, bool& rich, const std::function<double()>& left) {
+static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player, const bool byInterrupt, const uint64_t end, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, bool& rich, const std::function<double()>& left, const bool voices = false, const std::vector<uint32_t>& without = {}) {
   ChipFinds finds;
   const double second = m.clocksASecond(), frame = m.clocksAFrame();
   const bool pairs = m.registers() == 8 && !m.wideTables();  // (a Game Boy's registers come in pairs, a Famicom's do not, nor do a 68000's)
@@ -1129,6 +1259,31 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
   }
   else tell("played by " + hex(player) + (byInterrupt ? " from an interrupt" : " from the program") + ", " + std::to_string(calls.size()) + " times; " + std::to_string(watch.callers.size()) + " functions and " + std::to_string(watch.places.size()) + " places may tell it; " + std::to_string(heard.size()) + " notes");
 
+  // What the game itself was seen to ask this function for.
+  const std::function<std::set<int>(const ChipRecipe&)> asked = [&](const ChipRecipe& r) {
+    std::set<int> out;
+    if (r.poke || r.in >= 8 || told) return out;
+    const auto c = watch.callers.find(r.where);
+    if (c == watch.callers.end()) return out;
+    for (const CallFrame& f : c->second.frames) out.insert(int(f.registers[r.in]));
+    // (And what is asked of a function around it that only puts the bank in place and hands the number on: Alien 3.)
+    for (const auto& [function, w] : watch.callers) {
+      if (function == r.where || w.frames.empty()) continue;
+      for (int q = 0; q < std::min(m.registers(), 8); ++q) {
+        std::set<int> handedOn;
+        bool fits = true;
+        for (const CallFrame& f : c->second.frames) {
+          for (const CallFrame& x : w.frames) {
+            if (x.time > f.time || double(f.time - x.time) > frame * 0.01) continue;
+            if (x.registers[q] == f.registers[r.in]) handedOn.insert(int(f.registers[r.in]));
+            else fits = false;
+          }
+        }
+        if (fits && handedOn.size() >= 2) for (const int v : m.named(function, q)) out.insert(v);
+      }
+    }
+    return out;
+  };
   if (std::getenv("CHIPEACH")) {
     for (const auto& [function, c] : watch.callers) {
       std::string line = "  caller " + hex(function) + ": " + std::to_string(c.times) + " times" + (c.holds ? ", holds the player" : "") + ", first " + std::to_string(double(c.first) / second).substr(0, 5) + " s, registers";
@@ -1142,7 +1297,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     }
   }
   ChipRecipe base;
-  base.player = player;
+  base.player = player, base.hands = m.hands(), base.loaded = m.flags(-1);
   double gap = frame, sum = 0, usualOnes = 0, large = 0;
   if (!told) {
   const CallFrame& usual = calls[calls.size() / 2];
@@ -1420,7 +1575,11 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     const size_t before = good.size();
     double best = 0;
     bool plenty = false;  // enough was found to stop looking
-    auto weigh = [&](const Good& g) { rich = rich || g.score >= 10, best = std::max(best, g.score), plenty = plenty || (g.score >= 80 && g.music >= 4) || (g.native && g.music >= 8); };
+    // (On a 6502 a place where the player itself counts is no reason to stop looking: Doki Doki Panic.)
+    auto weigh = [&](const Good& g) {
+      const bool sure = !g.half || m.registers() != 3;
+      rich = rich || g.score >= 10, best = std::max(best, g.score), plenty = plenty || (sure && ((g.score >= 80 && g.music >= 4) || (g.native && g.music >= 8)));
+    };
     for (const bool single : {alone, !alone}) {
     // (Many numbers answer and none goes on: the game itself cut them off, before its own music began. The player alone
     // may play them on, though nothing sounded at that moment.)
@@ -1443,19 +1602,22 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     const ChipRecipe& now = single ? lone : base;
     const Heard hum = search.listen(now, -1, 1.5), longHum = search.listen(now, -1, 7);
     // Asks at every moment: the song has to begin at its beginning, whatever was played before it.
+    std::map<int, Heard> nearly;  // (one moment alone speaks against it: the game may have asked for something itself just then)
     auto song = [&](const ChipRecipe& r, int v, Heard& first) {
       first = search.listen(r, v, 1.5);
       static const int debugV = std::getenv("CHIPV") ? std::atoi(std::getenv("CHIPV")) : -2;
       if (v == debugV) tell("  try " + hex(r.where) + " r" + std::to_string(r.in) + " v" + std::to_string(v) + ": back " + std::to_string(first.back) + " lost " + std::to_string(first.lost) + " notes " + std::to_string(first.notes) + " like hum " + std::to_string(alike(first, hum)) + " hum notes " + std::to_string(hum.notes));
-      if (!first.back || first.lost || !first.notes || alike(first, hum)) return false;
-      int agree = 0;
+      if (!first.back || first.lost || !first.notes || goesOn(first, hum)) return false;
+      int agree = 0, against = 0;
       for (size_t i = 1; i < search.warm.size(); ++i) {
         const Heard again = search.listen(r, v, 1.5, int(i));
         if (v == debugV) tell("    at " + std::to_string(i) + ": back " + std::to_string(again.back) + " lost " + std::to_string(again.lost) + " notes " + std::to_string(again.notes) + " alike " + std::to_string(alike(again, first)));
         if (!again.back || again.lost || !again.notes) continue;
-        if (!alike(again, first)) return false;
-        ++agree;
+        if (alike(again, first)) ++agree;
+        else if (++against > 1 || r.poke) return false;
       }
+      if (against && agree > 1) nearly[v] = first;
+      if (against) return false;
       return agree > 0 || (only && search.warm.size() == 1);  // (called once only: nothing to compare with)
     };
     auto count = [&](Good& g) {
@@ -1502,9 +1664,10 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
         r.where = function, r.in = 0, r.mapper = f.mapper;
         std::memcpy(r.registers, f.registers, kRegisters);
         const Heard h = search.listen(r, r.registers[0], 1.2);
-        if (h.back && !h.lost && h.notes && !alike(h, hum)) hot.insert(function);
+        if (h.back && !h.lost && h.notes && !goesOn(h, hum)) hot.insert(function);
       }
     }
+    std::vector<std::pair<Good, std::map<int, Heard>>> doubted;
     std::vector<Try> order = all_;
     std::stable_partition(order.begin(), order.end(), [&](const Try& t) { return !t.recipe.poke && hot.count(t.recipe.where); });
     if (order.size() > 900) order.resize(900);
@@ -1515,7 +1678,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
       if ((best >= 600 || plenty) && t.named < 4 && (r0.poke || !hot.count(r0.where))) break;
       const bool stacked = !r0.poke && m.wideTables() && (r0.mapper >> 57 & 1);
       const uint32_t key = r0.where << 4 | uint32_t(r0.poke ? r0.once ? 14 : 15 : stacked ? 10 + r0.in : r0.in);
-      if (done.count(key)) continue;
+      if (done.count(key) || std::count(without.begin(), without.end(), key)) continue;
       if (only && (r0.poke || r0.where != only)) continue;
       ChipRecipe r = r0;
       r.warm = now.warm, r.still = now.still, r.every = now.every;
@@ -1564,7 +1727,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
           tell(line);
         }
         if (!h.back || h.lost) ++bad;
-        else if (h.notes && !alike(h, hum)) some.insert(h.print);
+        else if (h.notes && !goesOn(h, hum)) some.insert(h.print);
         if (bad > 5 || some.size() > 3) break;
       }
       if (some.size() < 2 || late) continue;
@@ -1572,6 +1735,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
       else answering[r.where] |= 1 << r.in;
       Good g;
       g.recipe = r;
+      nearly.clear();
       for (int v = 0; v < 256; ++v) {
         if (!more()) break;
         Heard h;
@@ -1587,6 +1751,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
         weigh(g);
         good.push_back(g);
       }
+      if (g.music < 3 && nearly.size() > 3 && nearly.size() * 2 > g.songs.size()) doubted.push_back({g, nearly});
       // Songs told by their place, in a pair of registers: those the program itself names.
       if (!r.poke && pairs && r.in >= 2 && paired.insert(r.where << 4 | uint32_t(r.in >> 1)).second) {
         Good p;
@@ -1599,6 +1764,17 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
           if (song(p.recipe, v, h) && p.prints.insert(h.print).second) p.songs[v] = h;
         }
         if (p.songs.size() >= 2) count(p), weigh(p), good.push_back(p);
+      }
+    }
+    // Next to no music? Then with those the game itself cut short at one moment (Parodius: its logo's silence came just then).
+    if (std::none_of(good.begin(), good.end(), [](const Good& g) { return g.music > 2; })) {
+      for (auto& [g, songs] : doubted) {
+        if (!more()) break;
+        const int had = g.music;
+        for (const auto& [v, h] : songs) if (g.prints.insert(h.print).second) g.songs[v] = h;
+        if (g.songs.size() > 3) count(g);
+        if (g.music > 2 && g.music > had * 2) weigh(g), good.push_back(g);
+        else if (g.songs.size() >= 12) good.push_back(g);  // (the player alone may play them on: Detana!! TwinBee)
       }
     }
     // Nothing takes a number? Then what the game was seen to call, just as it did: some have a function for every song.
@@ -1629,6 +1805,20 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
   struct Had { int number; Heard heard; bool plain = true; };  // plain: told by its number, not by its place
   std::vector<Had> had;
   std::map<uint32_t, int> ends;  // where the lists were seen to end
+  // Lists of places in one long list of patterns (see below): used when the others don't give as much.
+  struct Listed { ChipRecipe recipe; std::vector<ChipSong> songs; int music = 0; };
+  std::vector<Listed> listed;
+  auto withListed = [&]() -> ChipFinds& {
+    int had_ = 0;
+    for (const auto& songs : finds.songs) for (const ChipSong& s : songs) had_ += s.music;
+    for (Listed& l : listed) {
+      if (l.music <= had_) continue;
+      tell("  taken after all: " + hex(l.recipe.where) + ", " + std::to_string(l.songs.size()) + " songs");
+      finds.recipes.push_back(l.recipe), finds.songs.push_back(std::move(l.songs)), had_ = l.music, finds.spare = true;
+    }
+    listed.clear();
+    return finds;
+  };
   auto keepAll = [&](ChipRecipe recipe, const Good& g, bool extra) {
     if (!search.ready(recipe)) return true;
     search.warm.resize(1);
@@ -1693,6 +1883,8 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     if (std::getenv("CHIPEACH")) tell("  best way: silence " + std::to_string(recipe.quiet) + (recipe.still ? ", the player alone" : "") + ", the program names " + std::to_string(named.size()));
     int low = 1 << 20, high = -1, both = 0;
     for (const int v : named) if (g.songs.count(v)) low = std::min(low, v), high = std::max(high, v), ++both;
+    // (One bit a song: all eight, whichever of them the program was seen to name.)
+    const bool eight = m.registers() == 3 && both >= 3 && std::all_of(named.begin(), named.end(), [](int v) { return !v || bit(v); });
     // Songs past the last one the program names belong to it as long as they follow each other (some games count voices,
     // so that every third or fourth number is a song).
     if (both >= 3) {
@@ -1765,7 +1957,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     for (int v = 0; recipe.in < 8 && v < 256; ++v) numbers.push_back(v);
     for (const int v : numbers) {
       if (!more()) return false;
-      if (end < 256 ? v >= end : both >= 3 && (v < low || v > high) && !named.count(v)) continue;
+      if (end < 256 ? v >= end : both >= 3 && (v < low || v > high) && !named.count(v) && !(eight && bit(v))) continue;
       // Heard twice, after silence and after a song, or after two different songs: what it is made of has to be the same.
       ChipRecipe from = recipe;
       Heard h = search.listen(from, v, 3);
@@ -1914,10 +2106,30 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     std::vector<const Heard*> tunes;
     bool proven = false;
     for (size_t i = 0; i < mine.size(); ++i) {
+      if (hollow(mine[i])) continue;
       bool known = false;
       for (const Heard* t : tunes) known = known || kin(*t, mine[i]) || alike(*t, mine[i]);
       for (size_t k = i > 4 ? i - 4 : 0; k < i && !known; ++k) known = kin(mine[k], mine[i]);  // (a little further on in it every time)
       if (!known) tunes.push_back(&mine[i]);
+    }
+    if (voices && songs.size() > 12 && tunes.size() * 4 < songs.size()) {
+      std::vector<const Heard*> each;
+      for (size_t i = 0; i < mine.size(); ++i) {
+        if (hollow(mine[i])) continue;
+        bool known = false;
+        for (const Heard* t : each) known = known || kinIn(*t, mine[i]) || alike(*t, mine[i]);
+        for (size_t k = i > 4 ? i - 4 : 0; k < i && !known; ++k) known = kinIn(mine[k], mine[i]);
+        if (!known) each.push_back(&mine[i]);
+      }
+      if (std::getenv("CHIPROWS")) {
+        for (size_t i = 0; i < mine.size(); ++i) {
+          std::string line = "   " + std::to_string(songs[i].number) + ":";
+          for (size_t c = 0; c < mine[i].rows.size(); ++c) for (size_t k = 0; k < mine[i].rows[c].size() && k < 12; ++k) line += (k ? "," : " " + std::to_string(c) + "=") + std::to_string(mine[i].rows[c][k]);
+          tell(line);
+        }
+      }
+      tell("  voice by voice: " + std::to_string(each.size()) + " tunes in " + std::to_string(songs.size()));
+      if (each.size() * 2 >= songs.size()) tunes = std::move(each);
     }
     if (songs.size() > 12 && tunes.size() * 4 < songs.size()) {
       // (Unless the game looks them up in a table: then those before its end are the songs.)
@@ -1936,6 +2148,24 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
       if (proven) tell("  it is the game's own list, up to " + std::to_string(ends));
     }
     if (!proven && songs.size() > 12 && tunes.size() * 4 < songs.size()) {
+      // (Does the program itself ask for some of them? Then a number is a place in one long list of patterns: up to the highest
+      // of those the list is the game's own, and the first place of each tune is where the song begins.)
+      std::set<int> named = asked(recipe);
+      for (const int v : search.named(recipe)) named.insert(v);
+      int top = -1, asked = 0;
+      for (const ChipSong& s : songs) if (named.count(s.number)) top = std::max(top, s.number), asked += s.music;
+      if (asked >= 2) {
+        std::vector<uint8_t> first(songs.size());
+        for (const Heard* t : tunes) first[size_t(t - mine.data())] = 1;
+        Listed l;
+        l.recipe = recipe;
+        for (size_t i = 0; i < songs.size(); ++i) if (songs[i].number <= top) l.songs.push_back(songs[i]), l.music += first[i] && songs[i].music;
+        tell("  places in one long list of patterns, up to " + std::to_string(top) + ": " + std::to_string(l.songs.size()) + ", " + std::to_string(l.music) + " tunes, for the case that nothing else is found");
+        if (l.music >= 3) listed.push_back(std::move(l));
+      }
+    }
+    if (!proven && songs.size() > 12 && tunes.size() * 4 < songs.size()) {
+      if (recipe.in < 8) finds.refused.push_back(recipe.where << 4 | uint32_t(recipe.poke ? recipe.once ? 14 : 15 : recipe.in));
       tell(std::string(recipe.poke ? "place " : "function ") + hex(recipe.where) + ": " + std::to_string(songs.size()) + " numbers, but only " + std::to_string(tunes.size()) + " tunes");
       return true;
     }
@@ -1951,7 +2181,9 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
   };
   for (size_t i = 0; i < good.size() && finds.recipes.size() < 6; ++i) {
     if (good[i].score < 1) break;
-    if (!good[i].music && good[i].songs.size() > 12) continue;  // (always the music that was playing, from elsewhere)
+    // (On a disk the songs may all lie in files that are not in memory now: the program names their numbers all the same.)
+    const bool bare = !good[i].music && !m.portions().empty() && !good[i].recipe.poke && good[i].recipe.in < 8 && good[i].named >= 3 && good[i].songs.size() >= 5;
+    if (!good[i].music && good[i].songs.size() > 12 && !bare) continue;  // (always the music that was playing, from elsewhere)
     // (Places that take one bit for every song are worth a look in any case: some games have one for each kind.)
     const bool bits = good[i].recipe.poke && good[i].named >= 3 && byBits(good[i].songs, 3);
     if (!bits && !finds.recipes.empty() && (good[i].score < good[0].score * 0.1 || (good[0].native && !good[i].native))) continue;
@@ -1964,12 +2196,22 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
       int asked = 0, alike_ = 0;
       for (const Had& k : had) {
         if (!k.plain || !good[i].songs.count(k.number) || asked >= 6) continue;
-        if (!more()) return finds;
+        if (!more()) return withListed();
         ++asked, alike_ += same(search.listen(good[i].recipe, k.number, 12), k.heard);
       }
       if (alike_ >= 3 && alike_ * 3 >= asked * 2) continue;
     }
-    if (!keepAll(good[i].recipe, good[i], i > 0)) return finds;
+    const size_t before = finds.recipes.size();
+    if (!keepAll(good[i].recipe, good[i], i > 0)) return withListed();
+    if (bare) {
+      if (finds.recipes.size() == before) {
+        finds.recipes.push_back(good[i].recipe), finds.songs.emplace_back();
+        for (const auto& [v, h] : good[i].songs) { ChipSong s; s.number = v, s.seconds = h.last, s.print = h.print, s.notes = h.pitches >= 4, s.music = false; finds.songs.back().push_back(s); }
+      }
+      finds.bare.push_back(good[i].recipe.where);
+      tell("  " + hex(good[i].recipe.where) + " is asked for songs that are not in memory");
+      continue;
+    }
     // The same player lies in other banks, too, with other songs.
     for (const uint64_t other : m.twins(good[i].recipe.player, good[i].recipe.playerMapper)) {
       if (finds.recipes.size() >= 12) break;
@@ -1982,12 +2224,12 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
       search.warm = warm[g.recipe.warm];
       const Heard hum = search.listen(g.recipe, -1, 1.5);
       for (int v = 0; v < 256; ++v) {
-        if (!more()) return finds;
+        if (!more()) return withListed();
         const Heard h = search.listen(g.recipe, v, 1.5);
-        if (h.back && !h.lost && h.notes && !alike(h, hum) && search.warm.size() > 1 && alike(search.listen(g.recipe, v, 1.5, 1), h)) g.songs[v] = h;
+        if (h.back && !h.lost && h.notes && !goesOn(h, hum) && search.warm.size() > 1 && alike(search.listen(g.recipe, v, 1.5, 1), h)) g.songs[v] = h;
         if (v == 130 && g.songs.empty()) break;
       }
-      if (g.songs.size() >= 2 && !keepAll(g.recipe, g, true)) return finds;
+      if (g.songs.size() >= 2 && !keepAll(g.recipe, g, true)) return withListed();
     }
     if (good[i].recipe.poke || good[i].recipe.in >= 8 || (!pairs && !m.wideTables())) continue;
     // Another register may say in which bank the songs lie: what the program itself is seen to put there.
@@ -2008,15 +2250,16 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
         }
         if (else_ < 3) continue;
         for (int v = 0; v < 256; ++v) {
-          if (!more()) return finds;
+          if (!more()) return withListed();
           const Heard h = search.listen(g.recipe, v, 1.5);
           if (h.back && !h.lost && h.notes && search.warm.size() > 1 && alike(search.listen(g.recipe, v, 1.5, 1), h)) g.songs[v] = h;
         }
         g.music = 2;
-        if (g.songs.size() >= 2 && !keepAll(g.recipe, g, true)) return finds;
+        if (g.songs.size() >= 2 && !keepAll(g.recipe, g, true)) return withListed();
       }
     }
   }
+  withListed();
   size_t music = 0;
   for (const auto& songs : finds.songs) for (const ChipSong& s : songs) music += s.music;
   for (size_t i = 0; music < 3 && i < solos.size() && i < 12; ++i) {
@@ -2028,7 +2271,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     tell("function " + hex(solos[i].recipe.where) + ": one song");
     finds.recipes.push_back(solos[i].recipe), finds.songs.push_back({s});
   }
-  chipWeigh(m, more, say, finds);
+  chipWeigh(m, more, say, finds, nullptr, asked);
   // Nothing can be asked for: then the tunes the game begins by itself, each from the picture it begins in, with the
   // player left alone, so that the rest of the game does not break in.
   size_t tunes = 0;
@@ -2338,7 +2581,7 @@ ChipFinds chipTold(ChipMachine& m, const std::function<bool()>& more, const std:
 ChipFinds chipSearch(ChipMachine& m, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left) {
   Watch watch;
   uint64_t end = 0;
-  ChipFinds best;
+  ChipFinds best, bare;
   size_t most = 0;
   const std::vector<Player> players = whoPlays(m, watch, end, more, say);
   for (size_t i = 0; i < players.size(); ++i) {
@@ -2348,15 +2591,490 @@ ChipFinds chipSearch(ChipMachine& m, const std::function<bool()>& more, const st
     bool rich = false;
     const double floor = left && i + 1 < players.size() ? left() * (i + 2 < players.size() ? 0.6 : 0.5) : 0;
     const std::function<bool()> mine = [&] { return more() && (rich || !left || left() > floor); };
-    ChipFinds finds = chipSearchIn(m, watch, p.function, p.byInterrupt, end, mine, say, rich, left);
+    // (What is left of its own share: it has to stop looking while there is time to go through what it found.)
+    const double start = left ? left() : 0;
+    const std::function<double()> share = [&] { return rich ? left() : std::max(0.0, (left() - floor) / std::max(1e-6, start - floor)); };
+    ChipFinds finds = chipSearchIn(m, watch, p.function, p.byInterrupt, end, mine, say, rich, left ? share : left);
+    // (All it gave seemed to be one tune, whatever it was asked for? Songs may only share their drums, as in Battle Out Run: once
+    // more, the tunes told apart voice by voice. And if that says the same, without that way: it kept the search from others.)
+    if (const std::vector<uint32_t> refused = finds.refused; finds.recipes.empty() && !refused.empty()) {
+      for (const bool other : {false, true}) {
+        if (!mine() || !finds.recipes.empty()) break;
+        if (say) say(other ? "once more, without what gave one tune only" : "once more, the tunes told apart voice by voice");
+        finds = chipSearchIn(m, watch, p.function, p.byInterrupt, end, mine, say, rich, left ? share : left, true, other ? refused : std::vector<uint32_t>());
+      }
+    }
     size_t music = 0;
     for (const auto& songs : finds.songs) for (const ChipSong& s : songs) music += s.music;
+    for (size_t k = 0; k < finds.recipes.size(); ++k) {
+      const ChipRecipe& r = finds.recipes[k];
+      if (r.still && std::count(finds.bare.begin(), finds.bare.end(), r.where) && !std::count(bare.bare.begin(), bare.bare.end(), r.where)) bare.recipes.push_back(r), bare.songs.push_back(finds.songs[k]), bare.bare.push_back(r.where);
+    }
     if (best.songs.empty() || music > most) best = std::move(finds), most = music;
     // (The innermost one may not be all of it: what reads the song's number may stand beside it.)
     // (Only tunes the game began by itself? Then the next one may know how to ask for all of them.)
-    if ((most >= 3 && rich) || most >= 12 || !more()) break;
+    if ((!best.spare && ((most >= 3 && rich) || most >= 12)) || !more()) break;
   }
+  // (On a disk: the player alone, asked for songs that are not in memory, goes before what others heard by the same way.)
+  for (size_t k = 0; k < best.recipes.size() && !bare.recipes.empty();) {
+    if (!std::count(bare.bare.begin(), bare.bare.end(), best.recipes[k].where)) { ++k; continue; }
+    best.recipes.erase(best.recipes.begin() + long(k)), best.songs.erase(best.songs.begin() + long(k));
+  }
+  best.recipes.insert(best.recipes.begin(), bare.recipes.begin(), bare.recipes.end());
+  best.songs.insert(best.songs.begin(), bare.songs.begin(), bare.songs.end());
+  for (const uint32_t f : bare.bare) if (!std::count(best.bare.begin(), best.bare.end(), f)) best.bare.push_back(f);
+  for (const Player& p : players) best.players.push_back(p.function);
   return best;
+}
+
+// The function around a recipe's player that plays all by itself, nothing else of the game running: then nothing disturbs a
+// song, and other files may stand where the game's own were.
+static bool wholePlayer(ChipMachine& m, ChipRecipe& r, const std::vector<int>& songs, const std::vector<uint32_t>& others, const std::function<bool()>& more, const std::function<void(const std::string&)>& say) {
+  const double second = m.clocksASecond(), frame = m.clocksAFrame();
+  auto there = [&] {
+    m.still(false), m.sit(r.hands, 0), m.power(), m.run(r.warm, nullptr);
+    m.writes().clear();
+    return !m.lost();
+  };
+  if (!there()) return false;
+  Watch w;
+  w.twin = [&m](uint32_t function) { return m.twin(function); };
+  m.run(m.clock() + uint64_t(6 * second), &w);
+  std::vector<uint32_t> around;  // from the inside out
+  for (size_t i = 1; i < w.nodes.size(); ++i) {
+    if (w.nodes[i].function != r.player) continue;
+    for (int p = int(i); p > 0; p = w.nodes[size_t(p)].parent) {
+      const Watch::Node& n = w.nodes[size_t(p)];
+      if (!n.jump && !n.interrupt && std::find(around.begin(), around.end(), n.function) == around.end()) around.push_back(n.function);
+    }
+  }
+  // (Or inside: the player it was found by may be the whole interrupt.)
+  for (const uint32_t f : others) if (f != r.player && std::find(around.begin(), around.end(), f) == around.end()) around.push_back(f);
+  Search search(m, more, say);
+  search.patience = 1;
+  if (!search.ready(r)) return false;
+  search.warm.resize(1);
+  m.keep(search.warm[0]);
+  std::vector<std::pair<int, Heard>> with;
+  for (const int v : songs) if (with.size() < 5) if (Heard h = search.listen(r, v, 7); h.back && !h.lost && h.notes > 3) with.push_back({v, std::move(h)});
+  if (with.empty()) return false;
+  for (const uint32_t f : around) {
+    if (!more()) return false;
+    Watch c;
+    c.twin = w.twin, c.look = Watch::Look::Memory, c.player = f;
+    if (!there()) return false;
+    m.run(m.clock() + uint64_t(4 * second), &c);
+    if (c.calls.size() < 60) continue;
+    const CallFrame& usual = c.calls[c.calls.size() / 2];
+    std::vector<double> gaps;
+    for (size_t i = 1; i < c.calls.size(); ++i) gaps.push_back(double(c.calls[i].time - c.calls[i - 1].time));
+    std::nth_element(gaps.begin(), gaps.begin() + long(gaps.size() / 2), gaps.end());
+    ChipRecipe a = r;
+    a.player = usual.function, a.playerMapper = usual.mapper, a.still = true;
+    a.every = std::fabs(gaps[gaps.size() / 2] - frame) < frame * 0.05 ? frame : std::round(gaps[gaps.size() / 2] * 64) / 64;
+    std::memcpy(a.playerRegisters, usual.registers, kRegisters);
+    if (a.every < frame / 6 || !search.ready(a)) continue;
+    m.keep(search.warm[0]);
+    size_t good = 0;
+    for (const auto& [v, h] : with) {
+      const Heard x = search.listen(a, v, 7);
+      const double p = pace(h, x);
+      good += x.back && !x.lost && x.notes && covers(x, h) && covers(h, x) && (p == 0 || std::fabs(p - 1) < 0.02);
+    }
+    if (say) say("  " + hex(f) + " alone: " + std::to_string(good) + " of " + std::to_string(with.size()) + " songs as they were");
+    if (good * 3 < with.size() * 2) continue;
+    r = a;
+    return true;
+  }
+  return false;
+}
+
+// How a number sounds with one of a disk's files in memory.
+struct FilePair {
+  int file, number, quiet;
+  Heard heard;         // its first minute
+  ChipSong song;       // how long it is, where it goes back to
+  int voices = 0;      // that play more than a few notes
+  double dense = 0;    // notes a second, while it plays
+  std::array<std::map<uint32_t, int>, 8> round;  // each voice's notes in one round, how many of each
+  std::vector<uint16_t> reads;  // what the player reads of the file, in order (without one: of all memory, but for what most songs read)
+  double cover() const { return reads.empty() ? 0 : double(reads.size()) / (reads.back() - reads.front() + 1); }  // 1: one piece
+  double length() const { return song.seconds - song.loop; }
+  bool late() const { return song.loop >= 0 && ((song.loop > 45 && song.loop > length() * 2) || (song.loop > 20 && song.loop > length() * 8) || (file && song.loop > 4 && song.loop > length() * 4 && cover() < 0.95)); }
+  bool whole = false;          // it was told by its block
+  const char* gone = nullptr;  // why it is none
+  // It goes round, it ends, or neither (what chipMeasure says of those: 180 seconds, or 140 where it was to listen no longer).
+  int way() const { return song.loop >= 0 ? 0 : song.seconds == 180 || (song.seconds > 139.9 && song.seconds < 142.1) ? 2 : 1; }
+};
+
+// Which of them are songs. A number whose song is not in that file makes the player stumble through whatever lies there, until
+// it falls into one of the songs that are: it goes round like that one, but begins later, or has fewer voices. What never goes
+// round nor ends is no song at all.
+static void chooseFiles(std::vector<FilePair>& pairs, const std::vector<Heard>& known) {
+  // Going round with the same notes in one voice at least.
+  auto sameRound = [](const FilePair& p, const FilePair& q) {
+    const double a = p.song.seconds - p.song.loop, b = q.song.seconds - q.song.loop;
+    if (std::fabs(a - b) > 0.01 + b * 0.0015) return false;
+    for (size_t c = 0; c < p.round.size(); ++c) {
+      int all = 0, off = 0;
+      for (const auto& [note, n] : p.round[c]) { const auto k = q.round[c].find(note); all += n, off += std::abs(n - (k == q.round[c].end() ? 0 : k->second)); }
+      for (const auto& [note, n] : q.round[c]) if (all += n; !p.round[c].count(note)) off += n;
+      if (p.round[c].size() >= 3 && q.round[c].size() >= 3 && off * 10 <= all) return true;
+    }
+    return false;
+  };
+  auto less = [](const FilePair& p, const FilePair& q) { return p.number != q.number ? p.number > q.number : p.file > q.file; };
+  const bool rounds = std::any_of(pairs.begin(), pairs.end(), [](const FilePair& p) { return p.way() < 2; });
+  std::vector<double> dense;
+  std::vector<int> voices;
+  for (const FilePair& p : pairs) if (p.way() == 0 && p.voices > 1) dense.push_back(p.dense), voices.push_back(p.voices);
+  std::sort(dense.begin(), dense.end()), std::sort(voices.begin(), voices.end());
+  const double usual = dense.empty() ? 0 : dense[dense.size() / 2];
+  const int full = voices.empty() ? 0 : voices[voices.size() / 2];
+  for (FilePair& p : pairs) {
+    if (full > 3 && p.voices < 2 && p.way() == 0) p.gone = "one voice";
+    if (!p.file || p.gone) continue;
+    if (rounds && p.way() == 2) p.gone = "never comes round";
+    else if (p.late()) p.gone = "comes round too late";
+    else if (full && p.voices < 2) p.gone = "one voice";
+    else if (p.way() == 1 && p.voices * 2 <= full) p.gone = "too few voices";
+    else if (p.way() == 1 && p.dense < usual * 0.25) p.gone = "too few notes";
+  }
+  // A song's notes lie in its file in one piece. A wrong number enters somewhere in the middle and jumps about in another's.
+  std::set<int> files;
+  for (const FilePair& p : pairs) if (p.file) files.insert(p.file);
+  const auto blocks = std::count_if(pairs.begin(), pairs.end(), [&](const FilePair& p) { return p.file && !p.gone && p.reads.size() >= 16 && p.cover() >= 0.95 && p.voices >= full; });
+  for (FilePair& p : pairs) if (blocks >= 3 && p.file && !p.gone && p.reads.size() >= 16 && p.cover() < 0.9 && (p.voices < full || p.late())) p.gone = "thin, and in pieces";
+  for (const int file : files) {
+    std::vector<FilePair*> whole, torn;
+    for (FilePair& p : pairs) if (p.file == file && !p.gone && p.reads.size() >= 16) (p.cover() >= 0.95 ? whole : torn).push_back(&p);
+    if (whole.empty()) continue;
+    auto shared = [](const FilePair& p, const std::vector<uint16_t>& with) {
+      size_t n = 0;
+      for (const uint16_t a : p.reads) n += std::binary_search(with.begin(), with.end(), a);
+      return double(n) / double(p.reads.size());
+    };
+    // (One that runs on through several songs has the most of all.)
+    for (FilePair* p : whole) {
+      std::vector<const FilePair*> in;
+      for (const FilePair* q : whole) {
+        if (q == p || q->song.loop > p->song.loop + 0.25 || shared(*q, p->reads) < 0.9 || q->reads.size() * 10 > p->reads.size() * 9) continue;
+        if (std::none_of(in.begin(), in.end(), [&](const FilePair* o) { return shared(*q, o->reads) > 0.1; })) in.push_back(q);
+      }
+      if (in.size() > 1) p->gone = "runs through several songs";
+    }
+    std::stable_sort(whole.begin(), whole.end(), [](const FilePair* a, const FilePair* b) { return a->reads.size() > b->reads.size(); });
+    std::vector<uint16_t> taken;
+    for (FilePair* p : whole) {
+      if (p->gone) continue;
+      if (shared(*p, taken) > 0.25) { p->gone = "reads another's notes"; continue; }
+      p->whole = true;
+      taken.insert(taken.end(), p->reads.begin(), p->reads.end());
+      std::sort(taken.begin(), taken.end());
+    }
+    for (FilePair* p : torn) if (p->cover() < 0.8 || shared(*p, taken) > 0.25) p->gone = "jumps about in the file";
+  }
+  // The same round, or the same end, in one file: one song. The game's own files need no other; else those with most of the
+  // voices, of them the one that is there first.
+  for (const int way : {0, 1}) {
+    auto alike = [&](const FilePair& p, const FilePair& q) {
+      if (p.gone || q.gone || p.way() != way || q.way() != way || (p.file != q.file && p.file && q.file)) return false;
+      return way ? std::fabs(p.song.seconds - q.song.seconds) < 0.35 && (p.file || q.file || covers(p.heard, q.heard) || covers(q.heard, p.heard)) : sameRound(p, q);
+    };
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      if (pairs[i].gone || pairs[i].way() != way) continue;
+      std::vector<FilePair*> group{&pairs[i]};
+      for (FilePair& q : pairs) if (&q != &pairs[i] && alike(pairs[i], q)) group.push_back(&q);
+      if (group.size() < 2) continue;
+      int most = 0;
+      for (const FilePair* p : group) most = std::max(most, p->heard.notes);
+      FilePair* best = nullptr;
+      for (FilePair* p : group) {
+        if (p->heard.notes * 4 < most * 3) continue;
+        const bool sooner = best && !way && p->song.loop < best->song.loop - 0.25, later = best && !way && p->song.loop > best->song.loop + 0.25;
+        const bool fuller = best && p->heard.notes * 50 > best->heard.notes * 51, thinner = best && p->heard.notes * 51 < best->heard.notes * 50;
+        if (!best || (best->file && !p->file) || (!best->file == !p->file && (sooner || (!later && (fuller || (!thinner && less(*best, *p))))))) best = p;
+      }
+      for (FilePair* p : group) if (p != best) p->gone = way ? "ends like another" : "goes round like another";
+    }
+  }
+  // What the game's own files make of a number whose song is in another.
+  const bool elsewhere = std::any_of(pairs.begin(), pairs.end(), [](const FilePair& p) { return p.file && !p.gone; });
+  for (FilePair& p : pairs) {
+    if (p.file || p.gone || (p.way() < 2 && !p.late() && p.song.loop < 60 && (!p.way() || p.song.seconds < 142))) continue;
+    if (std::any_of(pairs.begin(), pairs.end(), [&](const FilePair& q) { return q.file && !q.gone && q.number == p.number && q.way() < 2; })) p.gone = "is in another file";
+    else if (elsewhere && (p.way() == 1 ? p.song.seconds >= 142 : p.way() == 2 || p.late())) p.gone = "never comes round";
+  }
+  if (elsewhere) for (FilePair& p : pairs) if (!p.file && !p.gone && (p.way() == 1 ? p.voices * 2 <= full || p.dense < usual * 0.25 : p.dense < usual * 0.2)) p.gone = "too few notes";
+  // Of each number the version with the most notes. (A number every stage has for a song of its own goes round in each.)
+  std::map<int, int> most;
+  for (const FilePair& p : pairs) if (!p.gone) most[p.number] = std::max(most[p.number], p.heard.notes);
+  for (FilePair& p : pairs) {
+    if (p.gone || (p.file && p.way() == 0)) continue;
+    const bool whole = std::any_of(pairs.begin(), pairs.end(), [&](const FilePair& q) { return !q.file && !q.gone && q.number == p.number && q.way() < 2 && q.voices > 1; });
+    if (p.heard.notes * 2 < most[p.number]) p.gone = "another file has more of it";
+    else if (p.file && whole) p.gone = "whole without a file";
+  }
+  // The same song asked for by several numbers (each begins with another voice, or somewhere inside): the one with most of it.
+  std::vector<FilePair*> order;
+  for (FilePair& p : pairs) order.push_back(&p);
+  std::stable_sort(order.begin(), order.end(), [&](const FilePair* a, const FilePair* b) { return a->way() != b->way() ? a->way() < b->way() : a->heard.notes > b->heard.notes; });
+  for (size_t a = 0; a < order.size(); ++a) {
+    FilePair& p = *order[a];
+    for (const Heard& k : known) if (!p.gone && (same(k, p.heard) || kin(k, p.heard))) p.gone = "in another list";
+    for (size_t b = 0; b < a && !p.gone; ++b) {
+      const FilePair& q = *order[b];
+      if (q.gone) continue;
+      if (!p.file && !q.file && !same(q.heard, p.heard)) continue;  // (those have been compared before)
+      if (p.whole && q.whole && p.file == q.file && !same(q.heard, p.heard)) continue;  // (each has its own block: they may begin alike)
+      const bool near = std::abs(q.number - p.number) <= 6 && p.heard.notes * 10 < q.heard.notes * 9;
+      if (same(q.heard, p.heard) || ((q.file == p.file || !p.file || !q.file || near) && kin(q.heard, p.heard)) || (near && covers(q.heard, p.heard)) || (covers(q.heard, p.heard) && covers(p.heard, q.heard))) p.gone = "part of another";
+    }
+  }
+}
+
+static std::string spelt(const ChipRecipe& r) {
+  auto packed = [](const uint8_t* from) { unsigned long long v = 0; for (int i = 0; i < kRegisters; ++i) v |= (unsigned long long)from[i] << (8 * i); return v; };
+  char text[260];
+  const unsigned long long flags = uint64_t(r.poke) | uint64_t(r.once) << 1 | uint64_t(r.still) << 2 | uint64_t(r.pal) << 3 | uint64_t(r.paced & 31) << 4 | uint64_t(r.hands & 255) << 9 | uint64_t(r.with & 255) << 17 | uint64_t(r.loaded) << 25 | uint64_t(r.exact && r.every > 0) << 26 | uint64_t(r.late) << 27 | uint64_t(r.goes) << 28 | uint64_t(r.holds) << 29;
+  std::snprintf(text, sizeof text, "%llx.%x.%llx.%llx.%llx.%llx.%x.%llx.%llx.%x.%x", (unsigned long long)r.warm, r.player, (unsigned long long)r.playerMapper, packed(r.playerRegisters),
+                (unsigned long long)(r.every * 64), flags, r.where, (unsigned long long)r.mapper, packed(r.registers), r.in, r.quiet + 1);
+  return text;
+}
+
+// A disk's other stages have their music in files of their own, which are not in memory: those that go to the same place are
+// put there one after the other, and all numbers asked for again.
+static void chipFiles(ChipMachine& m, ChipFinds& finds, std::vector<Heard>& known, const std::function<bool()>& more, const std::function<void(const std::string&)>& say) {
+  Search search(m, more, say);
+  search.patience = 1;
+  static const bool each = std::getenv("CHIPEACH") != nullptr;
+  const size_t lists = finds.recipes.size();
+  for (size_t i = 0; i < lists && more(); ++i) {
+    ChipRecipe r = finds.recipes[i];
+    if (r.free() || r.here() || r.in >= 8) continue;
+    std::vector<int> songs;
+    for (const bool music : {true, false}) for (const ChipSong& s : finds.songs[i]) if (s.music == music && s.notes) songs.push_back(s.number);
+    if (songs.empty() && !m.portions().empty()) for (const ChipSong& s : finds.songs[i]) songs.push_back(s.number);
+    if (songs.empty()) continue;
+    if (each && say) {
+      std::string line = "  list " + std::to_string(i) + " is " + spelt(r) + ":";
+      for (const ChipSong& s : finds.songs[i]) line += (s.music ? " " : " s") + std::to_string(s.number);
+      say(line);
+    }
+    if (!search.ready(r)) continue;
+    if (!r.still && !m.portions().empty() && wholePlayer(m, r, songs, finds.players, more, say)) finds.recipes[i] = r;
+    if (!search.ready(r)) continue;
+    const bool bare = std::count(finds.bare.begin(), finds.bare.end(), r.where) > 0;
+    const std::vector<int> files = m.portions(bare);
+    search.warm.resize(1);
+    m.keep(search.warm[0]);
+    std::vector<FilePair> pairs;
+    // All numbers with the game's own files: how they begin, and those that stop the music.
+    std::map<int, uint64_t> before;
+    std::vector<int> stops, asked;
+    int low = 255, high = 0;
+    for (const ChipSong& s : finds.songs[i]) low = std::min(low, s.number), high = std::max(high, s.number);
+    // (Nintendo's players: a bit for each song.)
+    const bool bits = songs.size() > 1 && std::all_of(songs.begin(), songs.end(), [](int v) { return bit(v); });
+    if (bits) for (int v = 1; v < 256; v *= 2) asked.push_back(v);
+    else for (int v = std::max(0, low - 8); v <= std::min(255, high + 8); ++v) asked.push_back(v);
+    if (!bits) {
+      // (No song in memory at all: then anything up to the highest number the program names may be one.)
+      const std::vector<int> named = search.handed(r);
+      const int top = bare && !named.empty() ? std::min(255, named.back() + 8) : 0;
+      std::set<int> more_(asked.begin(), asked.end());
+      for (int v = 0; v <= top && top; ++v) more_.insert(v);
+      for (const int v : named) if (v >= 0 && v < 256) more_.insert(v);
+      asked.assign(more_.begin(), more_.end());
+    }
+    if (files.empty()) asked.clear();
+    for (const int v : asked) if (more()) if (const Heard h = search.listen(r, v, 3); h.back && !h.lost) before[v] = h.print;
+    if (r.quiet >= 0 && !files.empty()) {
+      ChipRecipe plain = r;
+      plain.quiet = -1;
+      for (int k = -1; k < 256 && stops.size() < 40 && more(); ++k) {
+        const int v = k < 0 ? r.quiet : k;
+        if (k == r.quiet) continue;
+        if (const Heard h = search.listen(plain, v, 1.5); h.back && !h.lost && h.notes <= 1 && h.last <= 0.2) stops.push_back(v);
+      }
+    }
+    const int probe = *std::min_element(songs.begin(), songs.end());
+    const Heard sample = search.listen(r, probe, 3);
+    std::vector<int> all{0};
+    all.insert(all.end(), files.begin(), files.end());
+    for (const int file : all) {
+      if (!more()) break;
+      ChipRecipe n = r;
+      n.with = file;
+      if (file) {
+        if (!search.ready(n)) continue;
+        search.warm.resize(1);
+        m.keep(search.warm[0]);
+        // The number that stopped the music may be a song now: another one that stops it here as well, and lets others begin.
+        if (r.quiet >= 0) {
+          ChipRecipe plain = n;
+          plain.quiet = -1;
+          const bool sounds = alike(search.listen(plain, probe, 3), sample);
+          for (const int v : stops) {
+            const Heard h = search.listen(plain, v, 4);
+            if (!h.back || h.lost || h.notes > 1) continue;
+            n.quiet = v;
+            if (!sounds || alike(search.listen(n, probe, 3), sample)) break;
+            n.quiet = r.quiet;
+          }
+        }
+      }
+      std::vector<int> mine;
+      if (file) mine = asked;
+      else for (const ChipSong& s : finds.songs[i]) if (s.music) mine.push_back(s.number);
+      for (const int v : mine) {
+        if (!more()) break;
+        Heard h = search.listen(n, v, 3);
+        if (file) {
+          if (!h.back || h.lost || h.notes < 3) continue;
+          if (const auto b = before.find(v); b != before.end() && b->second == h.print) continue;
+          h = search.listen(n, v, 12);
+          if (h.notes < 12 || h.pitches < 4 || h.last < 6 || sings(m, h) < 0) continue;
+        }
+        h = search.listen(n, v, 60);
+        if (file && (h.lost || h.notes < 24 || h.notes < h.last * 0.8)) continue;
+        if (file && std::any_of(pairs.begin(), pairs.end(), [&](const FilePair& p) { return p.file == file && same(p.heard, h); })) continue;
+        FilePair p{file, v, n.quiet, std::move(h), {}};
+        for (const auto& row : p.heard.rows) p.voices += row.size() >= 8;
+        p.song.number = v, p.song.after = n.quiet, p.song.notes = p.song.music = true, p.song.print = p.heard.print;
+        std::vector<std::pair<double, uint32_t>> notes;
+        chipMeasure(m, n, p.song, more, 140, &notes);
+        for (const auto& [at, note] : notes) if (p.song.loop >= 0 && at > notes.back().first - (p.song.seconds - p.song.loop) + 0.001) ++p.round[(note >> 16) & 7][note];
+        p.dense = p.heard.notes / std::max(1.0, std::min(60.0, p.song.loop < 0 ? p.song.seconds - 1.5 : 60.0));
+        pairs.push_back(std::move(p));
+      }
+    }
+    // (A long one may need more time to come round. Not those that do in another file.)
+    int again = 0;
+    for (FilePair& p : pairs) {
+      if (p.way() != 2 || p.voices < 2 || again >= 16 || std::any_of(pairs.begin(), pairs.end(), [&](const FilePair& q) { return q.number == p.number && q.way() == 0; })) continue;
+      ChipRecipe n = r;
+      n.with = p.file, n.quiet = p.quiet, ++again;
+      std::vector<std::pair<double, uint32_t>> notes;
+      chipMeasure(m, n, p.song, more, 420, &notes);
+      for (const auto& [at, note] : notes) if (p.song.loop >= 0 && at > notes.back().first - (p.song.seconds - p.song.loop) + 0.001) ++p.round[(note >> 16) & 7][note];
+    }
+    // What is read of the files, and of all memory without one.
+    std::map<uint16_t, int> often;
+    int without = 0;
+    for (FilePair& p : pairs) {
+      if (!more()) break;
+      ChipRecipe n = r;
+      n.with = p.file, n.quiet = p.quiet;
+      const auto [low_, high_] = m.spot(p.file);
+      uint64_t from = 0;
+      if (n.every <= 0 || (p.file && p.way() == 2) || !search.begin(n, -1, from)) continue;
+      Watch eyes;
+      eyes.look = Watch::Look::Data, eyes.most = 6000000;
+      m.tracing = &eyes;
+      if (search.ask(n, p.number)) search.play(n, m.clock() + uint64_t(std::min(140.0, p.song.seconds + 1) * m.clocksASecond()));
+      m.tracing = nullptr;
+      std::vector<bool> seen(0x10000);
+      for (const uint32_t a : eyes.data) if ((a & 0xFFFF) >= low_ && (a & 0xFFFF) < high_) seen[a & 0xFFFF] = true;
+      for (uint32_t a = low_; a < high_; ++a) if (seen[a]) p.reads.push_back(uint16_t(a));
+      if (!p.file) { ++without; for (const uint16_t a : p.reads) ++often[a]; }
+    }
+    for (FilePair& p : pairs) if (!p.file && without > 1) p.reads.erase(std::remove_if(p.reads.begin(), p.reads.end(), [&](uint16_t a) { return often[a] * 2 > without; }), p.reads.end());
+    chooseFiles(pairs, known);
+    if (each && say) {
+      for (const FilePair& p : pairs) {
+        char line[200];
+        std::snprintf(line, sizeof line, "    file %d, number %d after %d: %d notes, %d voices, %.1f a second, %.3f to %.3f, reads %d of %d%s%s", p.file, p.number, p.quiet, p.heard.notes, p.voices, p.dense, p.song.loop, p.song.seconds, int(p.reads.size()), p.reads.empty() ? 0 : p.reads.back() - p.reads.front() + 1, p.gone ? ": " : "", p.gone ? p.gone : "");
+        say(line);
+      }
+    }
+    auto& own = finds.songs[i];
+    if (std::any_of(pairs.begin(), pairs.end(), [](const FilePair& p) { return p.file && !p.gone; })) {
+      own.erase(std::remove_if(own.begin(), own.end(), [&](const ChipSong& s) {
+        if (s.music || !more()) return false;
+        ChipSong x = s;
+        chipMeasure(m, r, x, more, 60, nullptr);
+        return x.loop < 0 && x.seconds > 59;
+      }), own.end());
+    }
+    for (const int file : all) {
+      std::vector<ChipSong> mine;
+      std::string which, less;
+      int quiet = r.quiet;
+      for (const FilePair& p : pairs) {
+        if (p.file != file) continue;
+        if (p.gone) { less += " " + std::to_string(p.number); if (!file) own.erase(std::remove_if(own.begin(), own.end(), [&](const ChipSong& s) { return s.number == p.number; }), own.end()); continue; }
+        known.push_back(p.heard);
+        which += " " + std::to_string(p.number);
+        quiet = p.quiet;
+        ChipSong s;
+        s.number = p.number, s.after = p.quiet, s.seconds = p.heard.last, s.print = p.heard.print, s.notes = s.music = true;
+        mine.push_back(s);
+      }
+      if (say) say("  list " + std::to_string(i) + (file ? ", file " + std::to_string(file) : ", as it was") + ":" + which + (less.empty() ? "" : "; not:" + less));
+      if (!file || mine.empty() || finds.recipes.size() >= 64) continue;
+      finds.recipes.push_back(r), finds.recipes.back().with = file, finds.recipes.back().quiet = quiet;
+      finds.songs.push_back(std::move(mine));
+    }
+  }
+}
+
+ChipFinds chipDisk(ChipMachine& m, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left) {
+  auto music = [](const std::vector<ChipSong>& songs) { return size_t(std::count_if(songs.begin(), songs.end(), [](const ChipSong& s) { return s.music; })); };
+  // Many people sit down for a moment each (that takes no time): those that get to hear the most different music go first.
+  struct Sitter { int hands; size_t tunes; };
+  std::vector<Sitter> sitters;
+  for (int hands = 0; hands < 24 && more(); ++hands) {
+    m.still(false), m.sit(hands, 0), m.power();
+    std::array<std::vector<uint16_t>, 8> rows;
+    uint8_t registers[64] = {};
+    for (int s = 0; s < 100 && !m.lost(); ++s) {
+      m.run(m.clock() + uint64_t(m.clocksASecond()), nullptr);
+      for (const ChipWrite& w : m.writes()) if (const uint32_t n = m.note(w, registers); n && !m.silent(registers)) rows[(n >> 16) & 7].push_back(uint16_t(n));
+      m.writes().clear();
+    }
+    std::set<uint64_t> runs;  // six notes in a row, three different ones among them
+    for (const auto& row : rows) {
+      for (size_t i = 0; i + 6 <= row.size(); ++i) {
+        if (std::set<uint16_t>(row.begin() + long(i), row.begin() + long(i) + 6).size() < 3) continue;
+        uint64_t print = 1469598103934665603u;
+        for (size_t k = i; k < i + 6; ++k) print = (print ^ row[k]) * 1099511628211u;
+        runs.insert(print);
+      }
+    }
+    // (The usual one unless somebody else hears a good deal more.)
+    sitters.push_back({hands, hands ? runs.size() : runs.size() + runs.size() / 3 + 10});
+  }
+  std::stable_sort(sitters.begin(), sitters.end(), [](const Sitter& a, const Sitter& b) { return a.tunes > b.tunes; });
+  if (say) {
+    std::string line = "who hears how much:";
+    for (const Sitter& s : sitters) line += " " + std::to_string(s.hands) + "=" + std::to_string(s.tunes);
+    say(line);
+  }
+  // What the first one finds, and what others find besides: another side's songs, or those of the title.
+  ChipFinds all;
+  std::vector<Heard> known;
+  size_t most = 0, idle = 0;
+  for (size_t i = 0; i < sitters.size() && i < 5 && idle < 2 && more(); ++i) {
+    const double floor = left ? left() * (i ? 0.7 : 0.5) : 0;
+    const std::function<bool()> mine = [&] { return more() && (!left || left() > floor); };
+    const std::function<double()> its = [&] { return std::max(0.0, (left() - floor) / (1 - floor)); };
+    if (say) say("hands " + std::to_string(sitters[i].hands));
+    m.still(false), m.sit(sitters[i].hands, 0), m.power();  // (the last one's songs may have been asked of the player alone)
+    ChipFinds finds = chipSearch(m, mine, say, left ? its : left);
+    chipFiles(m, finds, known, more, say);
+    if (i && !more()) break;  // (not all of it was looked at)
+    size_t n = 0;
+    for (size_t k = 0; k < finds.recipes.size() && k < finds.songs.size(); ++k) {
+      const size_t mine = music(finds.songs[k]);
+      // (Sounds alone only when there is nothing else.)
+      if (!mine && (most || !all.songs.empty() || std::count(finds.bare.begin(), finds.bare.end(), finds.recipes[k].where))) continue;
+      n += mine, all.recipes.push_back(finds.recipes[k]), all.songs.push_back(std::move(finds.songs[k]));
+    }
+    most += n, idle = n ? 0 : idle + (most > 0);
+    if (say) say("  so far " + std::to_string(most) + " songs");
+  }
+  return all;
 }
 
 // Where a row of notes begins to go round, though a few of them may be a little off or missing (echoes, trills).
@@ -2436,9 +3154,10 @@ std::vector<int> chipBeyond(ChipMachine& m, const ChipRecipe& r, const std::vect
     eyes.look = others.look = Watch::Look::Data, eyes.most = others.most = 200000, eyes.wide = true;
     m.still(false);
     m.back(hushed);
-    m.still(r.still);
+    m.still(r.still), m.hold(r.holds);
     m.writes().clear();
     m.tracing = &eyes, m.tracingOther = &others;
+    search.turns.clear();
     bool back = search.ask(r, number);
     const uint64_t until = m.clock() + uint64_t(0.06 * search.second);
     double next = double(m.clock());
@@ -2448,7 +3167,7 @@ std::vector<int> chipBeyond(ChipMachine& m, const ChipRecipe& r, const std::vect
         break;
       }
       next += r.every;
-      if (!m.call(r.player, r.playerRegisters, r.playerMapper, uint64_t(search.frame * 3))) break;
+      if (!search.turn(r) || !m.call(r.player, r.playerRegisters, r.playerMapper, uint64_t(search.frame * 3))) break;
       if (double(m.clock()) < next) m.run(std::min(until, uint64_t(next)), &eyes);
       else next = double(m.clock());
     }
@@ -2638,7 +3357,7 @@ std::vector<int> chipBeyond(ChipMachine& m, const ChipRecipe& r, const std::vect
 }
 
 // How long a song is and where it goes back to.
-void chipMeasure(ChipMachine& m, const ChipRecipe& recipe, ChipSong& song, const std::function<bool()>& more) {
+void chipMeasure(ChipMachine& m, const ChipRecipe& recipe, ChipSong& song, const std::function<bool()>& more, double most, std::vector<std::pair<double, uint32_t>>* told) {
   if (recipe.free()) return;  // (known from the search: the game goes on to something else)
   Search search(m, more, nullptr);
   ChipRecipe r = recipe;
@@ -2647,16 +3366,19 @@ void chipMeasure(ChipMachine& m, const ChipRecipe& recipe, ChipSong& song, const
   if (!search.begin(r, song.number, from)) return;
   const double second = m.clocksASecond();
   struct Row { std::vector<uint64_t> values, times; } all, voices[8];
-  std::vector<std::pair<double, uint32_t>> notes;
+  std::vector<std::pair<double, uint32_t>> here, &notes = told ? *told : here;
+  notes.clear();
   uint8_t registers[64] = {};
   for (const ChipWrite& w : search.before) if (w.where < 64) registers[w.where] = w.value;
   uint64_t last = from;
   size_t next = 0;
+  bool going = false;
   // False: it ended.
   auto on = [&](double upto) {
     while (m.clock() < from + uint64_t(upto * second) && !m.lost() && m.writes().size() < 3000000) {
       if (!more()) return false;
-      search.play(r, m.clock() + uint64_t(2 * second));
+      search.play(r, m.clock() + uint64_t(2 * second), going);
+      going = true;
       const auto& w = m.writes();
       for (; next < w.size(); ++next) {
         if (w[next].where >= 0x100 && !m.chip(w[next])) continue;  // (not the chip's)
@@ -2707,6 +3429,7 @@ void chipMeasure(ChipMachine& m, const ChipRecipe& recipe, ChipSong& song, const
     return false;
   };
   for (const double upto : {40.0, 75.0, 140.0, 260.0, 420.0}) {
+    if (upto > most) break;
     if (double(m.clock() - from) / second > upto) continue;
     const bool goes = on(upto);
     double start = 0, length = 0;
@@ -2726,6 +3449,14 @@ void chipMeasure(ChipMachine& m, const ChipRecipe& recipe, ChipSong& song, const
     }
   }
   song.seconds = std::min(180.0, double(m.clock() - from) / second), song.loop = -1;
+}
+
+void chipRight(const ChipRecipe& r, double clocksASecond, ChipSong& s) {
+  if (r.exact || r.every <= 0 || r.free()) return;
+  const double turn = r.every / clocksASecond, more = std::ceil(2 / turn - 1e-6) * turn - 2;  // (what a stretch is too short by)
+  const auto right = [&](double t) { return t + std::floor((t + 0.0035) / 2) * more; };
+  s.seconds = std::round(right(s.seconds) * 1000) / 1000;
+  if (s.loop >= 0) s.loop = std::round(right(s.loop) * 1000) / 1000;
 }
 
 double chipPace(ChipMachine& m, const ChipRecipe& recipe, const ChipSong& song) {

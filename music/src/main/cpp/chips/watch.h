@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -130,6 +131,14 @@ private:
   struct { uint64_t at = 0; uint16_t place = 0; uint8_t value = 0; bool any = false; } last_;  // the write before
 };
 
+// Some players take several questions for one song, a number for each of its voices: all are asked before the player's next turn.
+struct ChipAsk {
+  uint64_t number = 0;
+  char way = 0;     // 0: as the recipe asks; '@': written to the place `at`; '^': the function `at` is called with it (its bytes: the registers, in the recipe's order); '!': written to the place before every turn of the player; '_': the function is called before every turn
+  uint32_t at = 0;
+};
+using ChipLists = std::map<int, std::vector<ChipAsk>>;
+
 // How a game's songs are asked for.
 struct ChipRecipe {
   uint64_t warm = 0;        // run the game this long first
@@ -154,11 +163,27 @@ struct ChipRecipe {
   uint8_t registers[kRegisters] = {};
   int quiet = -1;           // asking for this number first makes it silent
   int in = 0;               // the register; 8 and up: a pair of them holds the place of the song (8 = the first two)
-  bool pal = false;         // on a European console (the Genesis says so in its mode)
+  bool pal = false;         // on a European console (the Genesis says so in its mode; the Disk System: somebody sits beside the drive)
+  int hands = 0;            // who presses the buttons meanwhile: 0 = Start and A in turn, else a row of buttons of its own
+  int with = 0;             // this file of a disk is put into memory then, counted from 1: another stage's music
+  bool loaded = false;      // the processor's flags stand as if the number had just been loaded: a 6502's functions look at them
+  bool goes = false;        // the function belongs to the game's own course: nothing comes back from it, and it is stopped
+  // The cartridge's pages stay as the recipe sets them for as long as one of its functions runs. A game remembers in memory which
+  // pages are in, and its functions put those back: asked for before the game has done anything, they would put in the wrong ones.
+  bool holds = false;
+  // Its songs' lengths are exact. Until 29 December 2026 a song was measured in stretches of two seconds, each of which began
+  // with a turn of the player's own: 121 turns where a NES has 120.2. What goes round was cut short by that much (chipRight).
+  bool exact = true;
+  // (Sega's 8-bit machines.) The picture's interrupt comes one line after the picture's last one, as in the console, and not with it.
+  // A few games stand still without it (Spider-Man, Bartman); everything found before was found, and is played, the old way.
+  // On a Game Boy: a machine truer in several small things (gb.cpp, late_), for games that stand still on the old one.
+  bool late = false;
+  std::shared_ptr<const ChipLists> lists;  // the numbers that stand for several questions (ChipSong::asks)
 };
 
 struct ChipSong {
   int number = 0;
+  std::string asks;         // what the number stands for when it is not asked for itself: "14+27+3@90", see ChipAsk
   int after = -1;           // what to ask for before it, so that it begins; -1 = nothing
   bool music = false;
   bool notes = false;       // a few different ones: not one tone or a noise
@@ -180,11 +205,22 @@ public:
   virtual void back(const std::vector<uint8_t>& state) = 0;
   // Leaves what the game was doing (waiting between two pictures from now on; interrupts still come).
   virtual void rest() = 0;
+  // From the next power() on: who presses the buttons, and which of a disk's files is put into memory at the first rest().
+  virtual void sit(int hands, int with) { (void)hands, (void)with; }
+  virtual int hands() const { return 0; }
+  // Loading a value leaves its mark in the flags (6502): sets them, or with -1 only says whether that is so here.
+  virtual bool flags(int value) { (void)value; return false; }
+  struct Load { uint64_t from, to; };
+  virtual std::vector<Load> loads() const { return {}; }      // when something was read from a disk, since power()
+  virtual std::vector<int> present() const { return {}; }     // which of its files lie in memory now
+  virtual std::vector<int> portions(bool all = false) const { return {}; }  // and which others there are (all: those as well)
+  virtual std::pair<uint32_t, uint32_t> spot(int file) const { (void)file; return {0, 0}; }  // from where to where a file goes; 0: all that can be loaded to
   virtual bool resting() const = 0;
   // Runs until the game calls this function and stays right there, its return address taken off. False when it does not in time.
   virtual bool arrive(uint32_t function, uint64_t most) { (void)function, (void)most; return false; }
   virtual void whole(bool on) { (void)on; }        // write down everything that sounds, not only what the search looks at
   virtual void still(bool on) = 0;                 // no interrupts from now on (or again)
+  virtual void hold(bool on) { (void)on; }         // the cartridge's pages stay as they are while a function is called (ChipRecipe::holds)
   virtual std::vector<double> chipTimers() const { return {}; }  // (the sound chip's own timers, those that run: clocks between two of their turns)
   virtual double pace() const { return 0; }        // clocks between two interrupts of the timer as the game has set it now; 0: none
   // Calls a function out of that rest; false when it did not come back in time.
@@ -203,6 +239,8 @@ public:
   // What the program is seen to hand to a function in this register or pair (or to write to this place, in = -1):
   // the constants right before its calls.
   virtual std::vector<int> handed(uint32_t where, int in) const = 0;
+  // The same, with what the part of the cartridge that is always there hands to a function in another bank.
+  virtual std::vector<int> named(uint32_t where, int in) const { return handed(where, in); }
   // The first bank that has the very same function at this address.
   virtual uint32_t twin(uint32_t function) const = 0;
   // The other banks with the same function: how the cartridge has to stand for each of them.
@@ -247,13 +285,14 @@ public:
   virtual std::vector<uint8_t> vgm(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop) const = 0;
 };
 
-std::unique_ptr<ChipMachine> gameBoy(std::shared_ptr<const std::vector<uint8_t>> rom);
+std::unique_ptr<ChipMachine> gameBoy(std::shared_ptr<const std::vector<uint8_t>> rom, bool late = false);
 std::unique_ptr<ChipMachine> famicom(std::shared_ptr<const std::vector<uint8_t>> rom, bool pal = false);
 bool famicomPal(const std::vector<uint8_t>& rom);  // made for the European console, as its head says
-// A Famicom Disk System disk, run by the Disk System's own BIOS (8 KB).
-std::unique_ptr<ChipMachine> famicomDisk(std::shared_ptr<const std::vector<uint8_t>> disk, const std::vector<uint8_t>& bios);
+// A Famicom Disk System disk, run by the Disk System's own BIOS (8 KB). turns: the disk is turned over when the game asks for
+// it; recipes from before that was possible have side A in for ever.
+std::unique_ptr<ChipMachine> famicomDisk(std::shared_ptr<const std::vector<uint8_t>> disk, const std::vector<uint8_t>& bios, bool turns = false);
 // kind: 0 Master System, 1 Game Gear, 2 SG-1000 (sms.cpp).
-std::unique_ptr<ChipMachine> segaMasterSystem(std::shared_ptr<const std::vector<uint8_t>> rom, int kind, bool pal = false);
+std::unique_ptr<ChipMachine> segaMasterSystem(std::shared_ptr<const std::vector<uint8_t>> rom, int kind, bool pal = false, bool late = false);
 // mode: 0 = which processor plays is found by listening, 1 = the 68000 is watched, 2 = the Z80; genesisMode(): which it is.
 // 4 on top: a European console; 8: with a 32X.
 std::unique_ptr<ChipMachine> genesis(std::shared_ptr<const std::vector<uint8_t>> rom, int mode = 0);  // genesis.cpp
@@ -272,11 +311,16 @@ int neoGeoPocketMode(const ChipMachine& m);
 struct ChipFinds {
   std::vector<ChipRecipe> recipes;
   std::vector<std::vector<ChipSong>> songs;  // of each recipe
+  std::vector<uint32_t> bare;                // functions that are asked for songs, though none is in memory (a disk's lie in its files)
+  std::vector<uint32_t> players;             // what may be the player
+  std::vector<uint32_t> refused;             // (function or place, and where the number goes) what answered, though only with one tune whatever it was asked for
+  bool spare = false;                        // only a list of places in one long list of patterns: another player may know the songs themselves
 };
 // Takes out what is no song: numbers behind the end of the game's own list, lists that do not sing, the same tunes again.
 // `kinds`: a letter for each list: p = proven by a table of the game's, l = looked up in one, its end not seen, e = all of it lay
 // behind the end, d = did not sing (its best part may be left), t = the same tunes thinned out, k = sings, s = short.
-void chipWeigh(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, ChipFinds& finds, std::string* kinds = nullptr);
+void chipWeigh(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, ChipFinds& finds, std::string* kinds = nullptr,
+  const std::function<std::set<int>(const ChipRecipe&)>& asked = nullptr);  // asked: which of its numbers the game itself was seen to ask for
 // The songs of a game whose sound program takes orders: all there are, without a search. Nothing: it has no such program.
 ChipFinds chipNumbers(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say);  // (an arcade board's)
 ChipFinds chipOrders(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say);
@@ -284,17 +328,22 @@ ChipFinds chipOrders(ChipMachine& machine, const std::function<bool()>& more, co
 ChipFinds chipTold(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left = nullptr);
 // `left`: how much of the time there is remains, 1 to 0.
 ChipFinds chipSearch(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left = nullptr);
+// A disk's game: with whoever gets furthest at the buttons, and once more with every file that goes where its songs' data lies.
+ChipFinds chipDisk(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left = nullptr);
 // Which numbers of a known way lie behind the end of the game's list: what they start is no song. `songs`: the numbers known, sounds too;
 // `seen`: how many of the others are in a table of the game's whose end is known, and how many in one without.
 struct ChipTables { int inside = 0, led = 0; std::vector<int> ends = {}; };  // ends: where each of them seems to end, sure or not
 std::vector<int> chipBeyond(ChipMachine& machine, const ChipRecipe& recipe, const std::vector<int>& songs, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, ChipTables* seen = nullptr);
 // How long the song is and where it goes back to (fills in seconds and loop).
-void chipMeasure(ChipMachine& machine, const ChipRecipe& recipe, ChipSong& song, const std::function<bool()>& more);
+void chipMeasure(ChipMachine& machine, const ChipRecipe& recipe, ChipSong& song, const std::function<bool()>& more, double most = 420, std::vector<std::pair<double, uint32_t>>* told = nullptr);  // told: its notes
 // The song as a VGM file; `seconds` and `loop` as found.
 std::vector<uint8_t> chipSong(ChipMachine& machine, const ChipRecipe& recipe, const ChipSong& song);
 
 // How long the timer's steps are while this song plays (0: there is none), and how many of them a recipe's `every` is.
 double chipPace(ChipMachine& machine, const ChipRecipe& recipe, const ChipSong& song);
+
+// The lengths of a song that was measured the old way (ChipRecipe::exact), put right.
+void chipRight(const ChipRecipe& recipe, double clocksASecond, ChipSong& song);
 // With the timer, or at every second, third... of its interrupts; 0: neither. (Some games change it a little all the time.)
 inline int withTimer(double every, double pace) {
   const int times = pace > 0 ? int(every / pace + 0.5) : 0;

@@ -82,7 +82,11 @@ bool sound(const std::vector<std::string>& parts) {
       // What calls the song, then the songs: "m12..50781.1596" (kind and number . after . how long . where it goes round).
       if (in.size() != 3 || in[1].size() > 200 || in[2].size() > 12000 || (split(in[1], '.').size() != 11 && !(in[0] == "rom.md" && in[1] == "xgm") && !(in[0] == "rom.sfc" && (split(in[1], '.').size() == 5 || split(in[1], '.').size() == 7 || split(in[1], '.').size() == 10)) && !((in[0] == "rom.sfc" || in[0] == "rom.gba") && split(in[1], '.').size() == 8)) || (in[1] != "xgm" && in[1].find_first_not_of("0123456789abcdef.") != std::string::npos)) return false;
       for (const std::string& song : split(in[2], ',')) {
-        if (song.size() < 4 || song.size() > 60 || (song[0] != 'm' && song[0] != 's') || song.find_first_not_of("0123456789.-", 1) != std::string::npos || split(song, '.').size() < 3) return false;
+        // ("m12=14+27@90..50781.1596": a number that stands for several questions.)
+        const size_t from = song.find('='), to = from == std::string::npos ? from : song.find('.', from);
+        if (from != std::string::npos && (to == std::string::npos || to - from > 900 || song.find_first_not_of("0123456789abcdef+@^!_", from + 1) < to)) return false;
+        const std::string plain = from == std::string::npos ? song : song.substr(0, from) + song.substr(to);
+        if (plain.size() < 4 || plain.size() > 60 || (plain[0] != 'm' && plain[0] != 's') || plain.find_first_not_of("0123456789.-", 1) != std::string::npos || split(plain, '.').size() < 3) return false;
       }
     } else if (kind == "raw") {
       if (in.size() != 3) return false;
@@ -302,7 +306,7 @@ bool useDatabase(const std::string& path) {
   return true;
 }
 
-int addSolutions(const std::string& text, std::vector<std::string>* taken) {
+int addSolutions(const std::string& text, std::vector<std::string>* taken, bool anyway) {
   std::lock_guard lock(gAddedLock);
   int count = 0;
   std::vector<std::string> all;
@@ -318,7 +322,7 @@ int addSolutions(const std::string& text, std::vector<std::string>* taken) {
     }
     // (What this build knows just as well is not news.)
     const auto was = base.lines.find(line.substr(0, 16));
-    if (was != base.lines.end() && std::atoi(split(was->second, '\t')[4].c_str()) >= std::atoi(split(line, '\t')[4].c_str())) {
+    if (!anyway && was != base.lines.end() && std::atoi(split(was->second, '\t')[4].c_str()) >= std::atoi(split(line, '\t')[4].c_str())) {
       added().lines.erase(line.substr(0, 16));
       continue;
     }
@@ -532,10 +536,25 @@ bool followSolution(Container& container, const Solution& solution, std::vector<
       if (said == 6) shape.period = period, shape.skip = skip;
       for (const std::string& place : split(parts[2], ',')) {
         unsigned long long at = 0, size = 0;
-        int number = 0;
-        if (std::sscanf(place.c_str(), "%llx+%llx#%d", &at, &size, &number) < 2 || !size || at > uint64_t(entry->size) || size > uint64_t(entry->size) - at) return false;
+        int number = 0, used = 0;
+        if (std::sscanf(place.c_str(), "%llx+%llx%n", &at, &size, &used) < 2 || !size || at > uint64_t(entry->size) || size > uint64_t(entry->size) - at) return false;
         RawSound sound = shape;
-        sound.offset = int64_t(at), sound.size = int64_t(size), sound.guessed = sound.codec != 'q';
+        // (Where it goes round, how many samples it has, "=" its speed is known; "s" a song and "t" speech, heard when it was found.)
+        bool known = false;
+        const char* about = "";
+        for (const char* p = place.c_str() + used; *p;) {
+          long long from = 0, to = 0;
+          int n = 0;
+          if (*p == 'l' && std::sscanf(p, "l%llx-%llx%n", (unsigned long long*)&from, (unsigned long long*)&to, &n) == 2 && n) sound.loopStart = from, sound.loopEnd = to, p += n;
+          else if (*p == 'n' && std::sscanf(p, "n%llx%n", (unsigned long long*)&to, &n) == 1 && n) sound.count = to, p += n;
+          else if (*p == '#') number = std::atoi(p + 1), p += std::strlen(p);
+          else if (*p == '=') known = true, ++p;
+          else if (*p == 's' || *p == 't') about = *p == 's' ? "music/film" : "speech/film", ++p;
+          else return false;
+        }
+        if (sound.loopStart > sound.loopEnd || sound.count < 0) return false;
+        sound.offset = int64_t(at), sound.size = int64_t(size), sound.guessed = !known && sound.codec != 'q' && sound.codec != 'u';
+        if (sound.codec == 'u' && (sound.channels != 1 || sound.period < 1 || sound.period > sound.size || sound.block > 255)) return false;
         if (sound.codec == 'q' && (sound.channels != 2 || sound.period < 4096 || sound.period % 2048 || sound.skip + std::max(sound.block, 1840 * !sound.block) > 2048 || sound.block % 16)) return false;
         // (A film without a picture says itself how long it is: its samples may have 8 bits.)
         if (sound.codec == 'f') {
@@ -543,6 +562,7 @@ bool followSolution(Container& container, const Solution& solution, std::vector<
           if (!film || !filmSound(*film, sound)) return false;
         }
         tracks.push_back(rawTrack(file, sound, (sound.codec == 'q' ? std::string("Film") : file == kWholeDisc ? std::string("Disc") : titled(file, sound.codec == 'y' || sound.codec == 't')) + (number ? " " + std::to_string(number) : "")));
+        tracks.back().about = about;
       }
     }
   }
@@ -639,10 +659,18 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
       key += ":";
       const size_t space = t.title.rfind(' ');
       const int number = space == std::string::npos || titled(file) == t.title || titled(file, true) == t.title ? 0 : std::atoi(t.title.c_str() + space + 1);
-      std::snprintf(text, sizeof text, number ? "%llx+%llx#%d" : "%llx+%llx", static_cast<unsigned long long>(sound.offset), static_cast<unsigned long long>(sound.size), number);
+      std::string place;
+      std::snprintf(text, sizeof text, "%llx+%llx", static_cast<unsigned long long>(sound.offset), static_cast<unsigned long long>(sound.size)), place = text;
+      if (sound.codec == 'm') {
+        if (sound.loopStart >= 0) std::snprintf(text, sizeof text, "l%llx-%llx", static_cast<unsigned long long>(sound.loopStart), static_cast<unsigned long long>(sound.loopEnd)), place += text;
+        if (sound.count > 0) std::snprintf(text, sizeof text, "n%llx", static_cast<unsigned long long>(sound.count)), place += text;
+        if (!sound.guessed) place += "=";
+      }
+      if (t.about == "music/film" || t.about == "speech/film") place += t.about[0] == 'm' ? "s" : "t";
+      if (number) place += "#" + std::to_string(number);
       way(key);
       std::string& list = places[key];
-      list += (list.empty() ? "" : ",") + std::string(text);
+      list += (list.empty() ? "" : ",") + place;
     } else if (hasSuffix(file, ".bytes") && rest.rfind("000000000000-", 0) == 0) {
       // (A Unity file read whole under the name it had, Melody of Memory's .sab.bytes: the file itself, named as the
       // game names it.)

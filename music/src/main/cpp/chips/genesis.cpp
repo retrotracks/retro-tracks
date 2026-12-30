@@ -93,7 +93,7 @@ struct State {
   uint8_t vdp[32];
   uint8_t code;
   bool pending, fill, vint, hint, zint, vblank;
-  int hcount;
+  int hcount, asked;
   // The sound chips.
   uint8_t ym[2][256], latch[2], dac, ymStatus, keys[6];
   uint64_t timerA, timerB;         // when they run out next; 0 = stopped
@@ -105,6 +105,8 @@ struct State {
   // The pads, the cartridge.
   uint8_t ioData[3], ioCtrl[3], pad, sramOn, banks[8];
   uint8_t ram[0x10000], zram[0x2000], sram[0x10000];
+  // Acclaim's memory for scores: its two wires (the console's end and its own), and how far a byte has come.
+  struct { bool on, clock, wire, says, busy, asked, reads; uint8_t bits, byte, stage; uint16_t at; } save;
 };
 
 class Genesis;
@@ -137,19 +139,24 @@ struct ZHost {
 class Genesis final : public ChipMachine {
 public:
   // mode: 0 = by listening first, 1 = the 68000 is watched, 2 = the Z80; and 4: a European console (50 pictures a second),
-  // which cartridges for Europe only ask for before they begin; and 8: with a 32X.
+  // which cartridges for Europe only ask for before they begin; and 8: with a 32X; and 16: the finer points of the console,
+  // for games that never sound without them (ChipRecipe::late): what no 68000 knows (lines A and F, and other instructions
+  // there are none of) calls the program's own function for it, by which some games do their work and others are guarded;
+  // boards with a memory for scores that is asked bit by bit (Acclaim's), without which they stop; programs written for the
+  // Mega-CD's memory; a Japanese console for what was not sold in America; the picture's interrupt a moment after its mark
+  // is seen (Pac-Man 2 waits for the mark); and somebody with every button at hand.
   explicit Genesis(std::shared_ptr<const std::vector<uint8_t>> rom, int mode = 0)
-      : rom_(std::move(rom)), pal_(mode & 4), lines_(mode & 4 ? 313 : kLines), clock_(mode & 4 ? kClockPal : kClock) {
+      : rom_(std::move(rom)), late_(mode & 16), pal_(mode & 4), lines_(mode & 4 ? 313 : kLines), clock_(mode & 4 ? kClockPal : kClock) {
     if (mode & 8) mars_ = std::make_unique<Mars>(rom_, writes_, pal_);
     mode &= 3;
     const auto& b = *rom_;
     big_ = b.size() > 0x400000;
     // Where it was sold: what the version register says (abroad / at home).
-    bool japan = false, abroad = false;
+    bool japan = false, abroad = false, america = false;
     if (b.size() >= 0x200) {
       for (int i = 0x1F0; i < 0x1F3; ++i) {
         const char c = char(b[size_t(i)]);
-        japan = japan || c == 'J', abroad = abroad || c == 'U' || c == 'E';
+        japan = japan || c == 'J', abroad = abroad || c == 'U' || c == 'E', america = america || c == 'U';
       }
       if (!japan && !abroad) {
         const char c = char(b[0x1F0]);
@@ -163,7 +170,16 @@ public:
         if (from < to && to - from < 0x20000 && from >= 0x100000) sramStart_ = from & ~1u, sramEnd_ = to | 1u, sramOver_ = from < b.size() && !(mars_ && b[0x1B2] == 0xE8);  // (E8: a memory chip on two wires, always there)
       }
     }
-    version_ = pal_ ? 0xE0 : abroad || !japan ? 0xA0 : 0x20;
+    version_ = pal_ ? 0xE0 : late_ && japan && !america ? 0x20 : abroad || !japan ? 0xA0 : 0x20;
+    if (late_ && b.size() >= 0x200) {
+      const std::string number(b.begin() + 0x180, b.begin() + 0x18E);
+      for (const char* it : {"81406", "081276", "081586", "81476", "81576"}) if (number.find(it) != std::string::npos) board_ = number.find("81476") != std::string::npos || number.find("81576") != std::string::npos ? 2 : 1;
+      const uint32_t start = uint32_t(b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7]);
+      if (b.size() <= 0x40000 && start >= 0x200000 && start < 0x240000) board_ = 3;
+      if (number.find("4076") != std::string::npos) board_ = 4;
+      // (A memory for saved games the head says nothing of: Buck Rogers.)
+      if (!board_ && !sramEnd_ && !mars_ && b.size() <= 0x200000) sramStart_ = 0x200000, sramEnd_ = 0x20FFFF;
+    }
     power();
     zWatch_ = mode == 2 || (mode == 0 && z80Plays());
   }
@@ -180,6 +196,9 @@ public:
     // (After a reset the YM2612's voices are heard on both sides: some games never say so themselves.)
     for (auto& half : s.ym) for (int c = 0; c < 3; ++c) half[0xB4 + c] = 0xC0;
     std::memset(s.sram, 0xFF, sizeof s.sram);
+    s.save.says = true;
+    if (board_ == 3 && cd_.empty()) cd_.resize(0x40000);
+    if (board_ == 3) std::copy(rom_->begin(), rom_->end(), cd_.begin());
     s.hcount = 0;
     writes_.clear();
     keys68_ = keysZ_ = 0;
@@ -189,14 +208,16 @@ public:
   double clocksASecond() const override { return clock_; }
   double clocksAFrame() const override { return 3420.0 * double(lines_) / 7; }
   void keep(std::vector<uint8_t>& state) const override {
-    state.resize(sizeof s + (mars_ ? mars_->stateSize() : 0));
+    state.resize(sizeof s + (mars_ ? mars_->stateSize() : cd_.size()));
     std::memcpy(state.data(), &s, sizeof s);
     if (mars_) mars_->keep(state.data() + sizeof s);
+    else std::copy(cd_.begin(), cd_.end(), state.begin() + sizeof s);
   }
   void back(const std::vector<uint8_t>& state) override {
-    if (state.size() == sizeof s + (mars_ ? mars_->stateSize() : 0)) {
+    if (state.size() == sizeof s + (mars_ ? mars_->stateSize() : cd_.size())) {
       std::memcpy(&s, state.data(), sizeof s);
       if (mars_) mars_->back(state.data() + sizeof s);
+      else std::copy(state.begin() + sizeof s, state.end(), cd_.begin());
     }
     writes_.clear();
   }
@@ -391,6 +412,10 @@ private:
   Watch* watch_ = nullptr;  // the one given to run()
   Watch* see_ = nullptr;    // the 68000's (none when the Z80 is watched)
   bool still_ = false, big_ = false, sramOver_ = false, zWatch_ = false, fromZ_ = false;
+  const bool late_;         // the finer points
+  int board_ = 0;           // 1 and 2: Acclaim's, whose memory for scores is asked bit by bit (2: a bigger one); 3: in the Mega-CD's memory; 4: Sega's small one
+  std::vector<uint8_t> cd_;
+  uint32_t wrong_ = 0;      // instructions there are none of
   uint32_t spare_ = 0;  // (what the Z80 reads counts only when it is the one watched)
   bool tells_ = false;  // the 68000 put something into the Z80's RAM
   std::map<uint16_t, std::set<uint8_t>> told_;  // what the 68000 wrote into the Z80's RAM while it ran (more than 16: no number)
@@ -588,6 +613,47 @@ private:
       default: return 0;
     }
   }
+  // A memory on two wires (I2C, 24C02 and its bigger sisters): begins when the data wire falls while the clock stands high,
+  // ends when it rises; a bit goes with each rise of the clock, and every ninth is the answer "heard".
+  void saveWires(bool clock, bool wire) {
+    auto& e = s.save;
+    if (e.clock && clock && e.wire != wire) {
+      e.busy = !wire, e.bits = e.byte = e.stage = 0, e.says = true, e.asked = e.reads = false;
+    } else if (e.busy && clock && !e.clock) {
+      if (e.bits < 8) {
+        if (!e.reads) e.byte = uint8_t(e.byte << 1 | (wire && e.says));
+        ++e.bits;
+      } else if (e.reads) {
+        if (wire) e.busy = false, e.says = true;  // (no more)
+        else ++e.at;
+      }
+    } else if (e.busy && !clock && e.clock) {
+      if (e.bits == 8 && !e.asked) {
+        e.asked = true;
+        if (e.reads) {
+          e.says = true;  // (the console answers)
+        } else {
+          e.says = false;
+          if (e.stage == 0 && board_ == 4) {  // (24C01, Sega's: the place at once)
+            e.at = e.byte >> 1, e.stage = e.byte & 1 ? 9 : 3;
+          } else if (e.stage == 0) {
+            if ((e.byte & 0xF0) != 0xA0) { e.busy = false, e.says = true; }
+            else if (e.byte & 1) e.stage = 9;
+            else e.stage = 1, e.at = uint16_t(board_ == 2 ? 0 : (e.byte >> 1 & 7) << 8);
+          } else if (e.stage == 1 && board_ == 2) e.at = uint16_t((e.byte & 0x1F) << 8), e.stage = 2;
+          else if (e.stage <= 2) e.at = uint16_t((e.at & 0xFF00) | e.byte), e.stage = 3;
+          else s.sram[e.at] = e.byte, e.at = uint16_t((e.at & ~31) | ((e.at + 1) & 31));
+        }
+      } else if (e.bits == 8) {
+        e.bits = 0, e.asked = false, e.says = true;
+        if (e.stage == 9) e.reads = true, e.stage = 10;
+        if (e.reads) e.byte = s.sram[e.at], e.says = e.byte >> 7;
+      } else if (e.reads) {
+        e.says = (e.byte >> (7 - e.bits)) & 1;
+      }
+    }
+    e.clock = clock, e.wire = wire;
+  }
   void ioWrite(uint32_t a, uint8_t v) {
     if (!(a & 1)) return;
     const int reg = int((a & 0x1F) >> 1);
@@ -598,7 +664,10 @@ private:
     // Nobody is there at first; then somebody presses Start, then A, now and then.
     const uint64_t frame = s.lines / lines_;
     uint8_t pad = 0;
-    if (frame > 700) {
+    if (late_) {  // (somebody who is in more of a hurry, and tries every button)
+      static constexpr uint8_t kTurns[] = {0x80, 0x40, 0x20, 0x10, 0x80, 0x02, 0x40, 0x08};  // Start A C B Start down A right
+      if (frame > 300 && (frame - 300) % 60 < 8) pad = kTurns[(frame - 300) / 60 % 8];
+    } else if (frame > 700) {
       const uint64_t t = (frame - 700) % 240;
       if (t < 8) pad = 0x80;
       else if (t >= 120 && t < 128) pad = 0x40;
@@ -656,6 +725,8 @@ private:
   uint8_t read8(uint32_t a) {
     a &= 0xFFFFFF;
     if (slot(a)) return mars_->read8(a, s.clock);
+    if (board_ && a >= 0x200000 && a < 0x400000 && (board_ == 3 || s.save.on)) return board_ == 3 ? cd_[a & 0x3FFFF] : a & 1 ? uint8_t(s.save.wire && s.save.says) : s.save.clock;
+    if (board_ == 4 && a == 0x200001) return uint8_t(s.save.clock << 1 | (s.save.wire && s.save.says));
     if (a < 0x400000) return sramAt(a) ? s.sram[(a - sramStart_) & 0xFFFF] : romAt(a);
     if (a >= 0xE00000) return s.ram[a & 0xFFFF];
     if ((a & 0xE00000) == 0xC00000) {
@@ -672,6 +743,7 @@ private:
   uint16_t read16(uint32_t a) {
     a &= 0xFFFFFE;
     if (slot(a)) return mars_->read16(a, s.clock);
+    if (board_ && a >= 0x200000 && a < 0x400000 && (board_ == 3 || board_ == 4 || s.save.on)) return uint16_t(read8(a) << 8 | read8(a + 1));
     if (a < 0x400000 && !sramAt(a)) return uint16_t(romAt(a) << 8 | romAt(a + 1));
     if (a >= 0xE00000) return uint16_t(s.ram[a & 0xFFFF] << 8 | s.ram[(a + 1) & 0xFFFF]);
     if ((a & 0xE00000) == 0xC00000) return (a & 0x1F) < 0x10 ? vdpRead(a) : 0xFFFF;
@@ -693,6 +765,11 @@ private:
       s.ram[a & 0xFFFF] = v;
     } else if (slot(a)) {
       mars_->write8(a, v, s.clock);
+    } else if (board_ && a >= 0x200000 && a < 0x400000) {
+      if (board_ == 3) cd_[a & 0x3FFFF] = v;
+      else if (board_ == 4) { if (a & 1) saveWires(v & 2, v & 1); }
+      else if (a & 1) saveWires(s.save.clock, v & 1);
+      else saveWires(v & 1, s.save.wire);
     } else if (a < 0x400000) {
       if (sramAt(a)) s.sram[(a - sramStart_) & 0xFFFF] = v;
     } else if ((a & 0xE00000) == 0xC00000) {
@@ -734,6 +811,8 @@ private:
       bus(s.busreq, !((v >> 8) & 1));
     } else if (slot(a)) {
       mars_->write16(a, v, s.clock);
+    } else if ((board_ == 1 || board_ == 2) && a >= 0x200000 && a < 0x400000) {
+      s.save.on = !(v & 1);  // (a whole word says which of the two is there: the memory, or the rest of the cartridge)
     } else {
       write8(a, uint8_t(v >> 8)), write8(a + 1, uint8_t(v));
     }
@@ -1043,7 +1122,19 @@ private:
       while (s.clock >= lineStart(s.lines + 1)) newLine();
       if (!still_ || zWatch_) {
         const int mask = (s.sr >> 8) & 7;
-        if (s.vint && (s.vdp[1] & 0x20) && mask < 6) interruptAt(6);
+        if (late_) {
+          // The processor asks for interrupts while it still does the last instruction but one, and the picture's chip, told
+          // that one is taken, takes back its highest, whichever the processor meant (Fatal Rewind counts on both).
+          const bool v = s.vint && (s.vdp[1] & 0x20) && !(s.lines % lines_ == 224 && s.clock - lineStart(s.lines) < 32), h = s.hint && (s.vdp[0] & 0x10);
+          const int asked = s.asked;
+          s.asked = v ? 6 : h ? 4 : 0;
+          if (asked > mask && s.asked >= asked) {
+            const bool both = v && asked == 4;
+            interruptAt(asked);
+            if (both) s.vint = false, s.hint = true;
+            s.asked = 0;
+          }
+        } else if (s.vint && (s.vdp[1] & 0x20) && mask < 6) interruptAt(6);
         else if (s.hint && (s.vdp[0] & 0x10) && mask < 4) interruptAt(4);
       }
       if (s.stopped || s.pc == kRest) {
@@ -1081,10 +1172,12 @@ private:
       case 0xD: addSub(op, false); break;
       case 0xE: shift(op); break;
       default:  // (line A and line F: no Genesis game asks for them, but Zaxxon's Motherbase does)
-        if (mars_) exception(op >> 12 == 10 ? 10 : 11, opAt_, false);
+        if (mars_ || late_) exception(op >> 12 == 10 ? 10 : 11, opAt_, false);
         else s.lost = true;
         break;
     }
+    // (An instruction there is none of: the program's own function for it.)
+    if (s.lost && late_ && read32(0x10) < 0x400000 && !(read32(0x10) & 1) && ++wrong_ < 100000) s.lost = false, exception(4, opAt_, false);
     s.clock += cyc;
   }
 

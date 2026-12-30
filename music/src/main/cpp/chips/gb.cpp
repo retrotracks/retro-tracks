@@ -9,7 +9,7 @@ namespace gamemusic {
 namespace {
 
 constexpr uint16_t kRest = 0xFEA0;  // an address no program lies at: here the machine waits for interrupts
-constexpr uint64_t kLine = 456, kFrame = 70224;
+constexpr uint64_t kLine = 456, kFrame = 70224, kSooner = 12;  // kSooner: line 144 is seen before its interrupt comes
 
 struct Core {
   uint8_t a, f, b, c, d, e, h, l;
@@ -24,23 +24,33 @@ struct Core {
   uint16_t rom;         // bank at 4000
   uint16_t ram;         // bank at A000
   uint8_t low, high, way, ramOn;
-  uint8_t pad, spare;
+  uint8_t pad;
+  uint8_t blocks;       // so much is left of a copy that goes on line by line (late_)
   uint8_t work[0x8000], video[0x4000], zero[0x80], io[0x80], oam[0xA0];
+  uint8_t twice;        // the next byte of the program is read twice
+  uint8_t tama[17];     // the Tamagotchi cartridge's registers, and what it answers
 };
 
 class GameBoy final : public ChipMachine {
 public:
-  explicit GameBoy(std::shared_ptr<const std::vector<uint8_t>> rom) : rom_(std::move(rom)) {
+  // late: ChipRecipe::late.
+  explicit GameBoy(std::shared_ptr<const std::vector<uint8_t>> rom, bool late = false) : rom_(std::move(rom)), late_(late) {
     const uint8_t type = (*rom_)[0x147];
     kind_ = type >= 1 && type <= 3 ? 1 : type == 5 || type == 6 ? 2 : (type >= 0x0F && type <= 0x13) || type >= 0xFC ? 3 : type >= 0x19 && type <= 0x22 ? 5 : type >= 0x0B && type <= 0x0D ? 1 : type ? 5 : 0;
     if (type == 0xFF) kind_ = 1;
     banks_ = std::max<size_t>(2, rom_->size() >> 14);
     if (type == 0xFF && banks_ > 32) kind_ = 6;  // Hudson's HuC1: as the MBC1, but six bits for the bank in one go (Pokemon Card GB)
     tilt_ = type == 0x22;
+    special_ = late_ && type >= 0xFC && type != 0xFF ? type : 0;
+    // Several games in one cartridge (Mortal Kombat I & II): the higher bits of the bank come one lower, and move the first bank too.
+    multi_ = late_ && type >= 1 && type <= 3 && banks_ == 64 && !std::memcmp(&(*rom_)[0x104], &(*rom_)[0x40104], 48);
     static const int sizes[] = {0x2000, 0x2000, 0x2000, 0x8000, 0x20000, 0x10000};
     sram_.resize(size_t(sizes[std::min<int>(5, (*rom_)[0x149])]));
     power();
   }
+
+  void sit(int hands, int) override { hands_ = hands; }
+  int hands() const override { return hands_; }
 
   void power() override {
     std::memset(&s, 0, sizeof s);
@@ -54,6 +64,7 @@ public:
     // (Memory is never clean when a Game Boy is switched on; some games draw lots from it.)
     uint32_t seed = 12345;
     for (int i = 0; i < 0x80; ++i) s.zero[i] = uint8_t((seed = seed * 1103515245 + 12345) >> 16) & (i & 1 ? 0xFF : 0);
+    if (late_) s.zero[0x7F] = 0;  // (but no interrupt is switched on)
     map();
     plan();
     writes_.clear();
@@ -74,17 +85,21 @@ public:
     writes_.clear();
   }
   void rest() override {
+    // (Nothing of the game has run yet: clean memory, as an original set of its songs starts with.)
+    if (!s.clock) std::memset(s.zero, 0, 0x7F), std::fill(sram_.begin(), sram_.end(), 0);
     s.pc = kRest, s.ime = true, s.halt = true, s.soon = 0;
     if (!(s.io[0x40] & 0x80)) put(0xFF40, s.io[0x40] | 0x80);
     s.zero[0x7F] |= 1;
   }
   bool resting() const override { return s.pc == kRest; }
   void still(bool on) override { still_ = on; }
+  void hold(bool on) override { hold_ = on; }
   double pace() const override { return s.io[7] & 4 ? double(256 - s.io[6]) * double(period()) : 0; }
   bool call(uint32_t function, const uint8_t* r, uint64_t mapper, uint64_t most) override {
     const uint64_t was = mapperNow();
     s.a = r[0], s.f = r[1] & 0xF0, s.b = r[2], s.c = r[3], s.d = r[4], s.e = r[5], s.h = r[6], s.l = r[7];
     mapperTo(mapper);
+    held_ = hold_;
     s.halt = false;
     push(kRest);
     const uint16_t sp = s.sp;
@@ -94,17 +109,38 @@ public:
       tracing ? go(s.clock + 1, tracing) : go(s.clock + 1, static_cast<Watch*>(nullptr));
       if (s.pc == kRest && s.sp >= uint16_t(sp + 2)) {
         // (An interrupt may have come in between; the banks are put back as they were before.)
+        held_ = false;
         mapperTo(was);
         s.halt = true, s.ime = true;
         return true;
       }
     }
+    held_ = false;
     return false;
   }
-  void poke(uint16_t address, uint8_t value) override { put(address, value); }
+  void poke(uint16_t address, uint8_t value) override {
+    // (The game's own start would have switched the Color to its double speed by now, and the timer with it.)
+    if (address == 0xFF4D && s.colour) count(), s.fast = value >> 7, plan();
+    else put(address, value);
+  }
   uint8_t peek(uint16_t address) const override { return const_cast<GameBoy*>(this)->get(address); }
   int registers() const override { return 8; }
   bool handsPlaces() const override { return true; }
+  std::vector<int> named(uint32_t where, int in) const override {
+    std::vector<int> all = handed(where, in);
+    const size_t bank = where >> 16;
+    // (Not the first few places of a bank: many banks have a list of jumps there.)
+    if (in < 0 || in > 7 || (where & 0xFFFF) < 0x4010 || bank < 1 || bank >= banks_) return all;
+    const auto& rom = *rom_;
+    static const uint8_t one[] = {0x3E, 0, 0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E};
+    for (size_t i = 8; i + 3 < std::min<size_t>(rom.size(), 0x4000); ++i) {
+      if ((rom[i] != 0xCD && rom[i] != 0xC3) || rom[i + 1] != uint8_t(where) || rom[i + 2] != uint8_t(where >> 8)) continue;
+      for (size_t back = 2; back <= 8; ++back) if (rom[i - back] == one[in]) { all.push_back(rom[i - back + 1]); break; }
+    }
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+    return all;
+  }
   std::vector<int> handed(uint32_t where, int in) const override {
     // Two bytes of address after "call" or "jump"; a place in memory follows "write A to".
     const auto& rom = *rom_;
@@ -193,13 +229,17 @@ private:
   std::vector<ChipWrite> writes_;
   Core s;
   int kind_ = 0;
+  int hands_ = 0;
+  int special_ = 0;     // Game Boy Camera, Tamagotchi, HuC3: the cartridge's type (late_)
   bool tilt_ = false;
+  bool multi_ = false;
+  bool late_ = false;
   size_t banks_ = 2;
   const uint8_t* home_ = nullptr;
   const uint8_t* away_ = nullptr;
 
   void map() {
-    home_ = rom_->data();
+    home_ = rom_->data() + (late_ && kind_ == 1 && s.way ? (size_t(s.high) << (multi_ ? 4 : 5)) % banks_ << 14 : 0);
     const size_t at = (size_t(s.rom) % banks_) << 14;
     away_ = rom_->data() + (at + 0x4000 <= rom_->size() ? at : 0);
   }
@@ -223,6 +263,9 @@ private:
     if (a < 0x8000) return away_[a & 0x3FFF];
     if (a < 0xA000) return s.video[(a & 0x1FFF) | (s.io[0x4F] & 1) << 13];
     if (a < 0xC000) {
+      if (special_ == 0xFC && s.ram & 16) return 0;                        // the camera: ready
+      if (special_ == 0xFD) return a & 1 ? 0xFF : s.tama[0] == 10 ? 0xF1 : s.tama[0] == 12 ? uint8_t(0xF0 | (s.tama[16] & 15)) : s.tama[0] == 13 ? uint8_t(0xF0 | s.tama[16] >> 4) : 0xF0;
+      if (special_ == 0xFE && s.low >= 11) return s.low == 12 ? s.high >> 4 == 6 : s.low == 13;  // Hudson's HuC3: its clock is ready
       if (kind_ == 3 && s.ram >= 8 && s.ram <= 12) return 0;  // the clock
       if (kind_ == 2) return sram_[a & 0x1FF] | 0xF0;
       // The MBC7: held level, and its little memory says that it is ready (Kirby - Tilt 'n' Tumble waits for that).
@@ -241,7 +284,12 @@ private:
     // Nobody is there at first; then somebody presses Start and A, and waits a moment in between.
     const uint64_t frame = s.clock / kFrame;
     uint8_t pad = 0;
-    if (frame > 700) {
+    if (hands_ && frame > 240) {
+      // Others who press: B as well, and then the directions too. (Gex goes on from its first page with B only.)
+      static const uint8_t few[] = {0x10, 0x20, 0x80, 0x10}, many[] = {0x10, 0x08, 0x80, 0x01, 0x10, 0x20, 0x04, 0x80, 0x10, 0x02, 0x10, 0x01, 0x80, 0x08, 0x10, 0x20};
+      const uint64_t every = hands_ & 1 ? 60 : 45, t = frame - 240, turn = t / every;
+      if (t % every < 8) pad = hands_ == 1 ? few[turn % 4] : many[(uint32_t(turn) * 2654435761u ^ uint32_t(hands_) * 2246822519u) >> 13 & 15];
+    } else if (!hands_ && frame > 700) {
       const uint64_t t = (frame - 700) % 240;
       if (t < 8) pad = 0x80;                       // Start
       else if (t >= 120 && t < 128) pad = 0x10;    // A
@@ -276,11 +324,13 @@ private:
       case 0x41: {
         const uint64_t in = s.clock - s.line;
         const int mode = !(s.io[0x40] & 0x80) ? 0 : s.ly >= 144 ? 1 : in < 80 ? 2 : in < 252 ? 3 : 0;
+        // (With the picture off it says what it said last: Mr. Do! waits for a line right after switching it off there.)
+        if (late_ && !(s.io[0x40] & 0x80)) return uint8_t((s.io[0x41] & 0x7C) | 0x80);
         return uint8_t((s.io[0x41] & 0x78) | 0x80 | (s.ly == s.io[0x45] ? 4 : 0) | mode);
       }
       case 0x44: return s.ly;
       case 0x4D: return uint8_t((s.fast ? 0x80 : 0) | (s.io[0x4D] & 1) | 0x7E);
-      case 0x55: return 0xFF;
+      case 0x55: return !late_ ? 0xFF : s.blocks ? uint8_t(s.blocks - 1) : uint8_t(s.io[0x55] | 0x80);
       case 0x56: return 0x02;
       case 0x70: return s.io[r] | 0xF8;
       case 0x4F: return s.io[r] | 0xFE;
@@ -307,7 +357,7 @@ private:
   }
   void plan() {
     uint64_t next = s.clock + kFrame;
-    if (s.io[0x40] & 0x80) next = s.line + (s.part ? kLine : s.ly < 144 ? 252 : kLine);
+    if (s.io[0x40] & 0x80) next = s.line + (s.part ? kLine : s.ly < 144 ? 252 : late_ && s.ly == 144 ? kSooner : kLine);
     if (s.io[7] & 4) next = std::min(next, s.timer + uint64_t(256 - s.io[5]) * period());
     if (s.serial) next = std::min(next, s.serial);
     s.event = next;
@@ -320,13 +370,21 @@ private:
         if (!s.part && s.ly < 144) {
           if (s.clock < s.line + 252) break;
           s.part = 1;
+          if (s.blocks) block(), --s.blocks;
           if (s.io[0x41] & 8) s.io[0x0F] |= 2;
+          continue;
+        }
+        if (late_ && !s.part && s.ly == 144) {
+          if (s.clock < s.line + kSooner) break;
+          s.part = 1;
+          s.io[0x0F] |= s.io[0x41] & 0x10 ? 3 : 1;
+          press();
           continue;
         }
         if (s.clock < s.line + kLine) break;
         s.line += kLine, s.part = 0;
         s.ly = s.ly == 153 ? 0 : uint8_t(s.ly + 1);
-        if (s.ly == 144) {
+        if (s.ly == 144 && !late_) {
           s.io[0x0F] |= 1;
           if (s.io[0x41] & 0x10) s.io[0x0F] |= 2;
           press();
@@ -340,10 +398,20 @@ private:
     plan();
   }
 
+  // One block of a copy into the picture's memory, as a Game Boy Color does it: the places go on by themselves.
+  void block() {
+    const uint16_t from = uint16_t((s.io[0x51] << 8 | s.io[0x52]) & 0xFFF0), to = uint16_t((s.io[0x53] << 8 | s.io[0x54]) & 0x1FF0);
+    for (int i = 0; i < 16; ++i) put(uint16_t(0x8000 | ((to + i) & 0x1FFF)), get(uint16_t(from + i)));
+    s.io[0x51] = uint8_t((from + 16) >> 8), s.io[0x52] = uint8_t(from + 16), s.io[0x53] = uint8_t((to + 16) >> 8), s.io[0x54] = uint8_t(to + 16);
+  }
+
   void put(uint16_t a, uint8_t v) {
-    if (a < 0x8000) return bank(a, v);
+    if (a < 0x8000) { if (!held_) bank(a, v); return; }
     if (a < 0xA000) { s.video[(a & 0x1FFF) | (s.io[0x4F] & 1) << 13] = v; return; }
     if (a < 0xC000) {
+      if (special_ == 0xFC && s.ram & 16) return;
+      if (special_ == 0xFD) return tamagotchi(a, v);
+      if (special_ == 0xFE && s.low >= 11) { if (s.low == 11) s.high = v; return; }
       if (kind_ == 3 && s.ram >= 8 && s.ram <= 12) return;
       if (kind_ == 2) sram_[a & 0x1FF] = v;
       else sram_[((size_t(s.ram) << 13) | (a & 0x1FFF)) % sram_.size()] = v;
@@ -357,6 +425,20 @@ private:
     out(uint8_t(a), v);
   }
 
+  // Bandai's TAMA5 (one game): registers of four bits, among them the bank's, and a memory of 32 places behind them.
+  void tamagotchi(uint16_t a, uint8_t v) {
+    if (a & 1) { s.tama[0] = v & 15; return; }
+    if (!s.tama[0]) s.rom = uint16_t((s.rom & 0x10) | (v & 15));
+    else s.tama[s.tama[0]] = v & 15;
+    if (s.tama[0] == 1) s.rom = uint16_t((s.rom & 15) | (v & 1) << 4);
+    if (s.tama[0] == 7) {
+      const size_t at = size_t((s.tama[6] & 1) << 4 | (v & 15));
+      if (s.tama[6] >> 1 == 0) sram_[at] = uint8_t(s.tama[5] << 4 | s.tama[4]);
+      s.tama[16] = s.tama[6] >> 1 == 1 ? sram_[at] : 0;
+    }
+    map();
+  }
+
   void bank(uint16_t a, uint8_t v) {
     switch (kind_) {
       case 0: return;
@@ -366,13 +448,15 @@ private:
         else if (a < 0x6000) s.high = v & 3;
         else s.way = v & 1;
         s.rom = uint16_t(s.low | (banks_ > 32 ? s.high << 5 : 0)), s.ram = s.way ? s.high : 0;
+        if (multi_) s.rom = uint16_t((s.low & 15) | s.high << 4), s.ram = 0;
         break;
       case 2:
         if (a < 0x4000 && (a & 0x100)) s.rom = v & 15 ? v & 15 : 1;
         break;
       case 3:
         if (a >= 0x2000 && a < 0x4000) s.rom = v ? v & (banks_ > 128 ? 0xFF : 0x7F) : 1;
-        else if (a >= 0x4000 && a < 0x6000) s.ram = v & 15;
+        else if (a >= 0x4000 && a < 0x6000) s.ram = v & (special_ == 0xFC ? 31 : 15);
+        else if (a < 0x2000 && special_ == 0xFE) s.low = v & 15;
         break;
       case 6:
         if (a >= 0x2000 && a < 0x4000) s.rom = v & 0x3F ? v & 0x3F : 1;
@@ -417,10 +501,12 @@ private:
       case 0x0F: s.io[0x0F] = v & 0x1F; return;
       case 0x40: {
         const bool was = s.io[0x40] & 0x80;
+        if (late_ && was && !(v & 0x80)) s.io[0x41] = uint8_t((s.io[0x41] & ~4) | (s.ly == s.io[0x45] ? 4 : 0));
         s.io[0x40] = v;
         if (was != bool(v & 0x80)) s.ly = 0, s.part = 0, s.line = s.clock, plan();
         return;
       }
+      case 0x41: s.io[0x41] = late_ ? uint8_t((v & 0x78) | (s.io[0x41] & 4)) : v; return;
       case 0x44: return;
       case 0x46:
         s.io[0x46] = v;
@@ -429,6 +515,13 @@ private:
       case 0x4D: s.io[0x4D] = uint8_t((s.io[0x4D] & 0x80) | (v & 1)); return;
       case 0x55: {
         if (!s.colour) return;
+        if (late_) {
+          s.io[0x55] = 0xFF;
+          if (s.blocks && !(v & 0x80)) s.io[0x55] = uint8_t(0x80 | (s.blocks - 1)), s.blocks = 0;
+          else if (v & 0x80 && s.io[0x40] & 0x80) s.blocks = uint8_t((v & 0x7F) + 1);
+          else for (int i = 0; i <= (v & 0x7F); ++i) block();
+          return;
+        }
         const uint16_t from = uint16_t((s.io[0x51] << 8 | s.io[0x52]) & 0xFFF0), to = uint16_t((s.io[0x53] << 8 | s.io[0x54]) & 0x1FF0);
         for (int i = 0; i < ((v & 0x7F) + 1) * 16; ++i) put(uint16_t(0x8000 | ((to + i) & 0x1FFF)), get(uint16_t(from + i)));
         return;
@@ -444,6 +537,7 @@ private:
 
   template <class W> void go(uint64_t until, W* watch);
   bool still_ = false;
+  bool hold_ = false, held_ = false;  // the banks stay while a function of the recipe runs; one runs now
 };
 
 // --- The processor -------------------------------------------------------------------------------------------------
@@ -575,6 +669,7 @@ void GameBoy::go(uint64_t until, W* watch) {
     }
     if (s.pc >= 0x8000 && s.pc < 0xA000) { s.lost = true; break; }
     const uint8_t op = fetch();
+    if (s.twice) s.twice = 0, s.pc = uint16_t(s.pc - 1);
     int cycles = 4;
     switch (op) {
       case 0x00: break;
@@ -654,7 +749,11 @@ void GameBoy::go(uint64_t until, W* watch) {
       case 0x2F: s.a = uint8_t(~s.a), s.f |= 0x60; break;
       case 0x37: s.f = uint8_t((s.f & 0x80) | 0x10); break;
       case 0x3F: s.f = uint8_t((s.f & 0x90) ^ 0x10); break;
-      case 0x76: s.halt = true; break;
+      case 0x76:
+        // (With no interrupt let in, but one waiting, the console does not stop, and reads the next byte twice: The Smurfs.)
+        if (late_ && !s.ime && !s.soon && s.io[0x0F] & s.zero[0x7F] & 0x1F) s.twice = 1;
+        else s.halt = true;
+        break;
       case 0xC0: case 0xC8: case 0xD0: case 0xD8:
         cycles = 8;
         if (cond((op >> 3) & 3)) {
@@ -788,9 +887,9 @@ std::vector<uint8_t> GameBoy::vgm(const std::vector<ChipWrite>& standing, const 
 
 } // namespace
 
-std::unique_ptr<ChipMachine> gameBoy(std::shared_ptr<const std::vector<uint8_t>> rom) {
+std::unique_ptr<ChipMachine> gameBoy(std::shared_ptr<const std::vector<uint8_t>> rom, bool late) {
   if (!rom || rom->size() < 0x8000) return nullptr;
-  return std::make_unique<GameBoy>(std::move(rom));
+  return std::make_unique<GameBoy>(std::move(rom), late);
 }
 
 } // namespace gamemusic

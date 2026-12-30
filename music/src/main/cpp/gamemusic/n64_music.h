@@ -60,4 +60,7 @@ private:
   std::unique_ptr<State> state_;
 };
 
+// LZO1X, unpacked; empty when the bytes are no such stream or don't give `size` bytes.
+std::vector<uint8_t> unpackLzo(const uint8_t* packed, size_t available, size_t size);
+
 } // namespace gamemusic

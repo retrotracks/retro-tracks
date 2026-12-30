@@ -40,6 +40,7 @@ struct Core {
   int counter;          // the line counter: an interrupt when it runs out
   bool lineIrq;
   uint8_t slot[3], control, io, pad;
+  uint8_t cable[7];     // the Game Gear's link: 1 its lines, 2 which of them listen, 3 to send, 5 how it works
   uint8_t psg[0x40];    // as the search sees it (above; 0x20 on: the tones last heard)
   uint8_t ram[0x2000], sram[0x8000];
 };
@@ -47,7 +48,8 @@ struct Core {
 class SegaMachine final : public ChipMachine {
 public:
   // pal: the European console, which draws 50 pictures a second.
-  SegaMachine(std::shared_ptr<const std::vector<uint8_t>> rom, int kind, bool pal) : rom_(std::move(rom)), kind_(kind), lines_(pal ? 313 : kLines), clock_(pal ? 3546893.0 : kClock) {
+  // late: ChipRecipe::late.
+  SegaMachine(std::shared_ptr<const std::vector<uint8_t>> rom, int kind, bool pal, bool late) : rom_(std::move(rom)), kind_(kind), lines_(pal ? 313 : kLines), clock_(pal ? 3546893.0 : kClock), late_(late) {
     banks_ = std::max<size_t>(1, (rom_->size() + 0x3FFF) >> 14);
     // Codemasters' own cartridges: a checksum and its complement at 7FE6 / 7FE8; banks are named by writing to 0000,
     // 4000 and 8000.
@@ -64,6 +66,8 @@ public:
     s.sp = 0xDFF0, s.im = 1, s.a = 0xFF, s.f = 0xFF;
     s.slot[0] = 0, s.slot[1] = 1, s.slot[2] = codemasters_ ? 0 : 2;
     s.io = 0xFF;
+    s.cable[1] = 0x7F, s.cable[2] = 0xFF;
+    s.line = late_ ? 1 : 0;  // (the picture's interrupts come at the same moments either way)
     s.psg[0x18] = s.psg[0x19] = s.psg[0x1A] = s.psg[0x1B] = 15, s.psg[0x1D] = 0xFF;
     std::memset(s.sram, 0xFF, sizeof s.sram);
     writes_.clear();
@@ -86,10 +90,12 @@ public:
   }
   bool resting() const override { return s.pc == kRest; }
   void still(bool on) override { still_ = on; }
+  void hold(bool on) override { hold_ = on; }
   bool call(uint32_t function, const uint8_t* r, uint64_t mapper, uint64_t most) override {
     const uint64_t was = mapperNow();
     s.a = r[0], s.f = r[1], s.b = r[2], s.c = r[3], s.d = r[4], s.e = r[5], s.h = r[6], s.l = r[7];
     mapperTo(mapper);
+    held_ = hold_;
     s.halt = false;
     push(kRest);
     const uint16_t sp = s.sp;
@@ -98,16 +104,34 @@ public:
     while (s.clock < until && !s.lost) {
       tracing ? go(s.clock + 1, tracing) : go(s.clock + 1, static_cast<Watch*>(nullptr));
       if (s.pc == kRest && s.sp >= uint16_t(sp + 2)) {
+        held_ = false;
         mapperTo(was);
         s.halt = true, s.iff1 = s.iff2 = true;
         return true;
       }
     }
+    held_ = false;
     return false;
   }
   void poke(uint16_t address, uint8_t value) override { put(address, value); }
+  bool handsPlaces() const override { return true; }
   uint8_t peek(uint16_t address) const override { return const_cast<SegaMachine*>(this)->get(address); }
   int registers() const override { return 8; }
+  std::vector<int> named(uint32_t where, int in) const override {
+    std::vector<int> all = handed(where, in);
+    const size_t bank = where >> 16;
+    // (Not the first few places of a bank: many banks have a list of jumps there.)
+    if (in < 0 || in > 7 || (where & 0xFFFF) < 0x8010 || bank < 2 || bank >= banks_) return all;
+    const auto& rom = *rom_;
+    static const uint8_t one[] = {0x3E, 0, 0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E};
+    for (size_t i = 8; i + 3 < std::min<size_t>(rom.size(), 0x8000); ++i) {
+      if ((rom[i] != 0xCD && rom[i] != 0xC3) || rom[i + 1] != uint8_t(where) || rom[i + 2] != uint8_t(where >> 8)) continue;
+      for (size_t back = 2; back <= 8; ++back) if (rom[i - back] == one[in]) { all.push_back(rom[i - back + 1]); break; }
+    }
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+    return all;
+  }
   std::vector<int> handed(uint32_t where, int in) const override {
     // Two bytes of address after "call" or "jump"; a place in memory follows "write A to".
     const auto& rom = *rom_;
@@ -232,9 +256,11 @@ private:
   int kind_;
   const uint64_t lines_;
   const double clock_;
+  const bool late_;
   size_t banks_ = 1;
   bool codemasters_ = false;
   bool still_ = false;
+  bool hold_ = false, held_ = false;  // the banks stay while a function of the recipe runs; one runs now
 
   bool banked(uint32_t function) const {
     const uint16_t a = uint16_t(function);
@@ -269,13 +295,14 @@ private:
     if (a >= 0xC000) {
       s.ram[ramAt(a) & 0x1FFF] = v;
       // Sega's bank registers lie under the last four bytes of RAM's mirror.
-      if (a >= 0xFFFC && kind_ != kSg && !codemasters_) {
+      if (a >= 0xFFFC && kind_ != kSg && !codemasters_ && !held_) {
         if (a == 0xFFFC) s.control = v;
         else s.slot[a - 0xFFFD] = v;
       }
       return;
     }
     if (kind_ == kSg) return;
+    if (held_ && !(a >= 0x8000 && (s.control & 8))) return;
     if (a >= 0x8000 && (s.control & 8)) {
       s.sram[((s.control >> 2) & 1) << 14 | (a & 0x3FFF)] = v;
       return;
@@ -311,14 +338,19 @@ private:
       } else {
         s.counter = s.vdp[10];
       }
-      if (s.line == 192) s.status |= 0x80, press();
+      // (Late: a line's interrupt may come right before the picture's, and Spider-Man counts its pictures by that one; the beam's
+      // place is seen at 192, and Bartman waits for it.)
+      if (s.line == (late_ ? 193 : 192)) s.status |= 0x80, press();
     }
   }
 
   uint8_t in(uint8_t port) {
     if (kind_ == kGg && port < 7) {
-      static const uint8_t link[] = {0, 0x7F, 0xFF, 0x00, 0xFF, 0x00, 0xFF};
-      return port == 0 ? uint8_t((s.pad & 1 ? 0 : 0x80) | 0x40) : link[port];
+      // Nobody at the other end of the link: lines that listen are up, the others stand as the game put them (Mortal Kombat II
+      // looks for that), and the way it was told to work can be read back (Pac-Attack waits for it).
+      if (port == 0) return uint8_t((s.pad & 1 ? 0 : 0x80) | 0x40);
+      if (port == 1) return uint8_t((s.cable[1] & ~(s.cable[2] & 0x7F)) | (s.cable[2] & 0x7F));
+      return port == 4 || port == 6 ? 0xFF : s.cable[port];
     }
     switch (port & 0xC1) {
       case 0x40: return uint8_t(lines_ == kLines ? s.line <= 0xDA ? s.line : s.line - 6 : s.line <= 0xF2 ? s.line : s.line - 57);
@@ -346,6 +378,8 @@ private:
   void out(uint8_t port, uint8_t v) {
     if (kind_ == kGg && port < 7) {
       if (port == 6) writes_.push_back({s.clock, 1, v}), s.psg[0x1D] = v;
+      else if (port == 5) s.cable[5] = v & 0xF8;
+      else if (port && port != 4) s.cable[port] = v;
       return;
     }
     switch (port & 0xC1) {
@@ -420,9 +454,9 @@ std::vector<uint8_t> SegaMachine::vgm(const std::vector<ChipWrite>& standing, co
 
 } // namespace
 
-std::unique_ptr<ChipMachine> segaMasterSystem(std::shared_ptr<const std::vector<uint8_t>> rom, int kind, bool pal) {
+std::unique_ptr<ChipMachine> segaMasterSystem(std::shared_ptr<const std::vector<uint8_t>> rom, int kind, bool pal, bool late) {
   if (!rom || rom->size() < 0x2000 || rom->size() > (8 << 20)) return nullptr;
-  return std::make_unique<SegaMachine>(std::move(rom), kind, pal);
+  return std::make_unique<SegaMachine>(std::move(rom), kind, pal, late);
 }
 
 } // namespace gamemusic

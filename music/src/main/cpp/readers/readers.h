@@ -194,7 +194,9 @@ struct RawSound {
                                  // FILM, a file of its own (filmSound); g = b, going on in the files beside this one
                                  // that end in the next numbers (openParts); j = s, going on in those that end in the next
                                  // letters; v = the Nintendo 64's packed samples (coefAt: where their code book is);
-                                 // q = the sound of Square's films on the PlayStation (block 0: at 48,000 Hz)
+                                 // q = the sound of Square's films on the PlayStation (block 0: at 48,000 Hz);
+                                 // m = 8-bit samples as the Sega CD's sound chip takes them: a sign and a size;
+                                 // u = the same out of Digital Pictures' films (block: the voice's number, period: its samples)
   int rate = 44100, channels = 1;
   int block = 0;                 // bytes of one channel before the next one's turn
   int64_t period = 0, skip = 0;  // of every `period` bytes the first `skip` are something else
@@ -216,6 +218,14 @@ bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& t
 bool isDreamcast(Container& container);
 // The same for the Saturn; and the ending a file there should have, when its name does not say what it is ("aiff").
 bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool isSegaCd(Container& container);  // segacd.cpp
+// The same for the Sega CD: samples as its own sound chip takes them. False: not such a file.
+bool segaCdStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool chipHead(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool packetFilm(Container& disc, const Entry& entry, std::vector<Track>& tracks);  // (Digital Pictures' films)
+std::shared_ptr<Source> openPacketFilm(const std::shared_ptr<Source>& file, const RawSound& sound);
+int chipSpeed(const std::string& path);
+void segaCdProbe(Container& disc, const std::function<void(const std::string&)>& say);
 const char* saturnDisguise(Container& disc, const Entry& entry);
 // A song in several files, from the first of them on.
 std::shared_ptr<Source> openParts(Container& disc, const std::string& path, const RawSound& sound);

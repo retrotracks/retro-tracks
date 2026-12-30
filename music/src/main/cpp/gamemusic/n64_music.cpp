@@ -4904,4 +4904,10 @@ void N64Player::seek(int64_t sample) {
   }
 }
 
+std::vector<uint8_t> unpackLzo(const uint8_t* packed, size_t available, size_t size) {
+  std::vector<uint8_t> whole{'L', 'Z', 'O', '0', uint8_t(size >> 24), uint8_t(size >> 16), uint8_t(size >> 8), uint8_t(size)};
+  whole.insert(whole.end(), packed, packed + available);
+  return lzo(whole.data(), whole.size());
+}
+
 } // namespace gamemusic

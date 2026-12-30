@@ -300,6 +300,7 @@ private:
 int64_t RawSound::samples() const {
   if (count > 0) return count;
   if (codec == 'q') return SquareFilmSource::first(*this, SquareFilmSource::pictures(*this)) * 28;
+  if (codec == 'u') return period;
   if (codec == 'w') return period > skip && skip > 0 && channels > 0 ? size / period * (skip / (channels * 2)) : 0;
   int64_t data = size;
   if (period > skip && period > 0 && skip >= 0) data = size / period * (period - skip) + std::max<int64_t>(0, size % period - skip);
@@ -312,7 +313,7 @@ int64_t RawSound::samples() const {
   }
   if (codec == 'a') return channels > 1 && !block ? data : data * 2;
   if (codec == 's' && channels > 1 && block <= 0) return data / 2 / channels;
-  if (codec == 'e') return channels > 1 && block <= 1 ? data / channels : data;
+  if (codec == 'e' || codec == 'm') return channels > 1 && block <= 1 ? data / channels : data;
   if (codec == 'v') return data / 9 * 16;
   return codec == 'p' ? data / 16 * 28 : codec == 'd' ? data / 8 * 14 : data / 2;
 }
@@ -338,7 +339,7 @@ Track rawTrack(const std::string& file, const RawSound& sound, const std::string
   track.loops = sound.loopStart >= 0 && sound.loopEnd > sound.loopStart;
   track.loopStart = std::max<int64_t>(0, sound.loopStart);
   track.loopEnd = sound.loopEnd;
-  track.codec = sound.codec == 'p' || sound.codec == 'q' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' ? "Nintendo DSP 4-bit ADPCM" : sound.codec == 'a' || sound.codec == 'y' ? "Yamaha AICA 4-bit ADPCM" : sound.codec == 'v' ? "Nintendo 64 4-bit ADPCM" : sound.codec == 'e' ? "8-bit PCM" : "16-bit PCM";
+  track.codec = sound.codec == 'p' || sound.codec == 'q' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' ? "Nintendo DSP 4-bit ADPCM" : sound.codec == 'a' || sound.codec == 'y' ? "Yamaha AICA 4-bit ADPCM" : sound.codec == 'v' ? "Nintendo 64 4-bit ADPCM" : sound.codec == 'e' || sound.codec == 'm' || sound.codec == 'u' ? "8-bit PCM" : "16-bit PCM";
   return track;
 }
 
@@ -359,6 +360,7 @@ bool rawFrom(const std::string& name, RawSound& s) {
   if (s.codec == 'd' && (s.coefAt < 0 || s.channels > 4)) return false;
   if (s.codec == 'q' && (s.channels != 2 || (s.block && (s.block < 16 || s.block % 16 || s.block + skip > 2048)) || (!s.block && skip + 1840 > 2048) || period < 4096 || period % 2048 || period > 65536 || size < 4096)) return false;
   if (s.codec == 'v' && (s.coefAt < 0 || s.channels != 1)) return false;
+  if (s.codec == 'u' && (s.channels != 1 || period < 1 || period > size || s.block > 255)) return false;
   s.offset = at, s.size = size, s.period = period, s.skip = skip, s.loopStart = from, s.loopEnd = to;
   return at >= 0 && size > 0 && s.rate >= 1000 && s.rate <= 192000 && s.channels >= 1 && s.channels <= 16 && s.block >= 0;
 }
@@ -494,6 +496,22 @@ public:
 private:
   std::shared_ptr<Source> file_;
   int64_t offset_, size_;
+};
+
+// The Sega CD's samples, a sign and a size, as plain signed ones. (0xFF is no sample but the chip's mark for going back.)
+class SignSource : public Source {
+public:
+  explicit SignSource(std::shared_ptr<Source> file) : file_(std::move(file)) {}
+  int64_t size() const override { return file_->size(); }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!file_->read(offset, destination, length)) return false;
+    auto* b = static_cast<uint8_t*>(destination);
+    for (size_t i = 0; i < length; ++i) b[i] = b[i] == 0xFF ? 0 : b[i] & 0x80 ? uint8_t(-(b[i] & 0x7F)) : b[i];
+    return true;
+  }
+
+private:
+  std::shared_ptr<Source> file_;
 };
 
 // The Nintendo 64's packed samples: nine bytes hold sixteen values, foretold from the ones before by a code book. Given
@@ -656,6 +674,16 @@ std::shared_ptr<Source> openRaw(const std::shared_ptr<Source>& file, const RawSo
     auto film = std::make_shared<SquareFilmSource>(file, sound);
     plain.codec = 'p', plain.offset = 0, plain.size = film->size(), plain.block = 16, plain.period = plain.skip = 0;
     return plain.size > 0 ? std::make_shared<RawSource>(std::move(film), plain) : nullptr;
+  }
+  if (sound.codec == 'm') {
+    RawSound plain = sound;
+    plain.codec = 'e';
+    return std::make_shared<RawSource>(std::make_shared<SignSource>(file), plain);
+  }
+  if (sound.codec == 'u') {
+    RawSound plain = sound;
+    plain.codec = 'e', plain.offset = 0, plain.size = sound.period, plain.block = 0, plain.period = plain.skip = 0;
+    return std::make_shared<RawSource>(openPacketFilm(file, sound), plain);
   }
   if (sound.codec == 'w') return std::make_shared<WovenSource>(file, sound);
   if (sound.codec == 'f') {

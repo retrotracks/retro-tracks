@@ -113,6 +113,10 @@ public:
   bool resting() const override { return s.pc == kRest; }
   void still(bool on) override { still_ = on; }
   double pace() const override { return timerPace(); }
+  bool flags(int value) override {
+    if (value >= 0) s.p = uint8_t((s.p & ~0x82) | (value & 0x80) | (value & 0xFF ? 0 : 2));
+    return true;
+  }
   bool call(uint32_t function, const uint8_t* r, uint64_t mapper, uint64_t most) override {
     const uint64_t was = mapperNow();
     s.a = r[0], s.x = r[1], s.y = r[2];
@@ -446,7 +450,9 @@ private:
     } else if (a < 0x1400) {
       s.port = v & 3;
     } else if (a < 0x1800) {
-      if ((a & 3) == 2) s.mask = v & 7;
+      // (What is let through now waits for one more instruction: many handlers let the timer in again and only then say
+      // that its call was heard. After Burner II.)
+      if ((a & 3) == 2) s.soon = s.soon || (s.pending & s.mask & ~v), s.mask = v & 7;
       else if ((a & 3) == 3) s.pending &= uint8_t(~4);
     }
   }

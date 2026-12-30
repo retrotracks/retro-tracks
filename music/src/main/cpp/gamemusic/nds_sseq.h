@@ -11,6 +11,7 @@ namespace gamemusic {
 struct SdatSequence {
   int index = 0;  // in the SDAT's SEQ record
   std::string name;
+  std::string shelf;     // what the sequence archive it lies in is called, with its number there (when it has a name of its own)
   int volume = 127;
   bool archive = false;  // in a sequence archive: mostly effects
   int file = -1, bank = -1;  // two entries naming the same sequence through the same bank play the same thing

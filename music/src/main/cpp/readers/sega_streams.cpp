@@ -589,9 +589,15 @@ bool isSaturn(Container& container) {
 }
 
 // How the samples are written.
-enum class Way { High, Low, Eight };  // 16 bits, high byte first or low byte first; 8 bits
+enum class Way { High, Low, Eight, Sign };  // 16 bits, high byte first or low byte first; 8 bits; 8 bits, a sign and a size
+bool byteWide(Way way) { return way == Way::Eight || way == Way::Sign; }
 
 std::vector<float> samplesOf(const std::vector<uint8_t>& b, Way way) {
+  if (way == Way::Sign) {
+    std::vector<float> out(b.size());
+    for (size_t i = 0; i < out.size(); ++i) out[i] = b[i] == 0xFF ? 0.0f : b[i] & 0x80 ? -float(b[i] & 0x7F) : float(b[i]);
+    return out;
+  }
   if (way == Way::Eight) {
     std::vector<float> out(b.size());
     for (size_t i = 0; i < out.size(); ++i) out[i] = float(int8_t(b[i]));
@@ -636,7 +642,7 @@ constexpr size_t kPcmTake = 0x10000;
 
 // Whether this file is such a sound: in most places that are not silent.
 bool isPcm(Source& file, int64_t size, Way way) {
-  const bool eight = way == Way::Eight;
+  const bool eight = byteWide(way);
   std::vector<uint8_t> b(0x4000);
   int sung = 0, places = 0;
   for (const double part : {0.06, 0.2, 0.35, 0.5, 0.65, 0.8, 0.93}) {
@@ -646,6 +652,14 @@ bool isPcm(Source& file, int64_t size, Way way) {
     const Pcm p = pcmOf(s);
     if (p.loud < (eight ? 2 : 40)) continue;
     ++places;
+    if (way == Way::Sign) {
+      // (Read as plain bytes it leaps from one end to the other wherever the sound changes sides; and the chip's mark never stands in it.)
+      if (std::count(b.begin(), b.end(), uint8_t(0xFF)) > 2 || std::fabs(p.middle) > 0.3 * p.loud || p.above < 0.25 || p.above > 0.75) continue;
+      auto high = std::vector<float>(b.begin(), b.end());
+      const double own = 1 - std::max(p.near, p.far), other = 1 - std::max(pcmOf(samplesOf(b, Way::Eight)).near, pcmOf(high).near);
+      sung += own < 0.62 * other && own < 0.6;
+      continue;
+    }
     if (std::max(p.near, p.far) < (eight ? 0.75 : 0.6) || std::fabs(p.middle) > 0.3 * p.loud || p.above < 0.25 || p.above > 0.75) continue;
     if (eight) {
       // (A picture's bytes: smoother read as 0 to 255, jumping from one end to the other, or not gathered around nothing.)
@@ -671,7 +685,7 @@ bool isPcm(Source& file, int64_t size, Way way) {
 PcmKind kindOf(Container& disc, const std::vector<Entry>& all, Way way, const char* said) {
   PcmKind k;
   k.way = way;
-  const size_t wide = way == Way::Eight ? 1 : 2;
+  const size_t wide = byteWide(way) ? 1 : 2;
   constexpr int kJumps[] = {0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000};
   constexpr int kPhase = 0x200;
   std::array<std::vector<double>, std::size(kJumps)> jumps, joins;
@@ -884,19 +898,8 @@ const char* saturnDisguise(Container& disc, const Entry& entry) {
   return !std::memcmp(h, "FORM", 4) && (!std::memcmp(h + 8, "AIFF", 4) || !std::memcmp(h + 8, "AIFC", 4)) ? "aiff" : nullptr;
 }
 
-bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
-  if (entry.size < 0x8000 || madeUp(entry.path) != std::string::npos || !isSaturn(disc)) return false;
-  const std::string kind = extensionOf(entry.path);
-  if (const auto film = disc.open(entry)) {
-    RawSound sound;
-    if (filmSound(*film, sound)) {
-      tracks.push_back(rawTrack(entry.path, sound, titled(entry.path)));
-      return true;
-    }
-    if (konamiSong(disc, entry, *film, tracks)) return true;
-    char first[4] = {};
-    if (film->read(0, first, 4) && (!std::memcmp(first, "FORM", 4) || !std::memcmp(first, "RIFF", 4))) return false;
-  }
+// Files of plain samples without a header, written in one of these ways.
+static bool plainStreams(Container& disc, const Entry& entry, const std::string& kind, const std::vector<Way>& ways, std::vector<Track>& tracks) {
   if (entry.size < 0x10000) return false;
   for (const char* no : {"cpk", "avi", "sfd", "adx", "aif", "aiff", "aifc", "wav", "mpg", "mov", "ton", "tsk", "exb", "dsp", "seq", "xa", "adp", "vag"}) if (kind == no) return false;
   // (A disc's files without an ending: those of one folder go together.)
@@ -920,7 +923,7 @@ bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& trac
     std::vector<Entry> some;
     for (size_t i = 0, n = std::min<size_t>(16, all.size()); i < n; ++i) some.push_back(all[i * all.size() / n]);
     its = std::make_shared<PcmKind>();
-    for (const Way way : {Way::High, Way::Low, Way::Eight}) if (!its->sound) *its = kindOf(disc, some, way, key.c_str());
+    for (const Way way : ways) if (!its->sound) *its = kindOf(disc, some, way, key.c_str());
     std::lock_guard lock(disc.noteLock);
     disc.notes[key] = its;
   }
@@ -928,15 +931,37 @@ bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& trac
   const auto file = disc.open(entry);
   if (!file || !isPcm(*file, entry.size, its->way)) return false;
   RawSound sound;
-  const int wide = its->way == Way::Eight ? 1 : 2;
-  sound.codec = its->way == Way::High ? 'b' : its->way == Way::Low ? 's' : 'e', sound.channels = its->channels, sound.block = its->channels > 1 ? (its->block ? its->block : wide) : 0;
-  sound.rate = its->slower ? 11025 : its->slow ? 22050 : 44100, sound.guessed = true;
+  const int wide = byteWide(its->way) ? 1 : 2;
+  sound.codec = its->way == Way::High ? 'b' : its->way == Way::Low ? 's' : its->way == Way::Sign ? 'm' : 'e', sound.channels = its->channels, sound.block = its->channels > 1 ? (its->block ? its->block : wide) : 0;
+  sound.rate = its->way == Way::Sign ? chipSpeed(entry.path) : its->slower ? 11025 : its->slow ? 22050 : 44100, sound.guessed = true;
   sound.offset = its->start;
   sound.size = trimmed(*file, sound.offset, entry.size - sound.offset);
   const int64_t round = sound.block > wide ? 2 * sound.block : 4;
   sound.size = std::min(entry.size - sound.offset, (sound.size + round - 1) / round * round);
   tracks.push_back(rawTrack(entry.path, sound, titled(entry.path)));
   return true;
+}
+
+bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  if (entry.size < 0x8000 || madeUp(entry.path) != std::string::npos || !isSaturn(disc)) return false;
+  const std::string kind = extensionOf(entry.path);
+  if (const auto film = disc.open(entry)) {
+    RawSound sound;
+    if (filmSound(*film, sound)) {
+      tracks.push_back(rawTrack(entry.path, sound, titled(entry.path)));
+      return true;
+    }
+    if (konamiSong(disc, entry, *film, tracks)) return true;
+    char first[4] = {};
+    if (film->read(0, first, 4) && (!std::memcmp(first, "FORM", 4) || !std::memcmp(first, "RIFF", 4))) return false;
+  }
+  return plainStreams(disc, entry, kind, {Way::High, Way::Low, Way::Eight}, tracks);
+}
+
+// The Sega CD: samples as its sound chip takes them (segacd.cpp), plain or with a small header.
+bool segaCdStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  if (entry.size < 0x8000 || madeUp(entry.path) != std::string::npos || entry.path.rfind("CD-DA/", 0) == 0 || !isSegaCd(disc)) return false;
+  return packetFilm(disc, entry, tracks) || chipHead(disc, entry, tracks) || plainStreams(disc, entry, extensionOf(entry.path), {Way::Sign}, tracks);
 }
 
 } // namespace gamemusic

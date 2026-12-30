@@ -13,15 +13,20 @@
 #include "readers.h"
 
 #include <algorithm>
-#include <ctime>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace gamemusic {
 
@@ -33,8 +38,11 @@ constexpr double kSteps = 64;  // of a clock: what the pace is written in
 constexpr int kModeShift = 60;  // where a recipe keeps the Genesis's mode (its player's mapper is never used there)
 // (4 on top: a European console.)
 // (Two processors, either of which may play.)
+// (And 8 on top, ChipRecipe::late: for Sega's 8-bit machines the picture's interrupt a line later, for the Game Boy and the
+// Genesis the finer points of the console.)
+constexpr int kLate = 8;
 bool twoMinds(const std::string& rom) { return hasSuffix(rom, ".md") || hasSuffix(rom, ".32x") || hasSuffix(rom, ".ngp"); }
-int modeOf(const std::string& rom, const ChipRecipe& r) { return twoMinds(rom) ? int(r.playerMapper >> kModeShift) & 7 : r.pal ? 4 : 0; }
+int modeOf(const std::string& rom, const ChipRecipe& r) { return (twoMinds(rom) ? int(r.playerMapper >> kModeShift) & 7 : r.pal ? 4 : 0) | (r.late ? kLate : 0); }
 // Is this cartridge for a European console only (which draws 50 pictures a second, and plays that much slower)?
 int palOf(Container& container, const std::string& rom, const std::vector<uint8_t>& bytes) {
   bool pal = ((hasSuffix(rom, ".md") || hasSuffix(rom, ".32x")) && genesisPal(bytes)) || (hasSuffix(rom, ".nes") && famicomPal(bytes));
@@ -45,6 +53,7 @@ int palOf(Container& container, const std::string& rom, const std::vector<uint8_
     const std::string name = path == container.notes.end() || !path->second ? "" : *static_cast<const std::string*>(path->second.get());
     for (const char* place : {"(Europe)", "(Europe, Australia)", "(Germany)", "(France)", "(Spain)", "(UK)", "(Australia)"}) pal = pal || name.find(place) != std::string::npos;
   }
+  if (hasSuffix(rom, ".fds")) pal = true;  // (the disk is turned over when the game asks for it, and what it writes is kept)
   return pal ? 4 : 0;
 }
 
@@ -62,17 +71,16 @@ std::vector<uint8_t> colecoBios;  // the ColecoVision's
 // (mode: for the Genesis, which processor is watched; a song's recipe keeps it in its top bits, `modeOf`.)
 std::unique_ptr<ChipMachine> machineFor(const std::string& rom, std::shared_ptr<const std::vector<uint8_t>> bytes, int mode = 0) {
   if (!bytes) return nullptr;
-  if (hasSuffix(rom, ".gb")) return gameBoy(std::move(bytes));
+  if (hasSuffix(rom, ".gb")) return gameBoy(std::move(bytes), mode & kLate);
   if (hasSuffix(rom, ".nes")) return famicom(std::move(bytes), mode & 4);
   if (hasSuffix(rom, ".fds")) {
     std::lock_guard<std::mutex> hold(biosLock);
-    return famicomDisk(std::move(bytes), fdsBios);
+    return famicomDisk(std::move(bytes), fdsBios, mode & 4);  // (the mark for a European console: here for a drive with somebody beside it)
   }
-  if (hasSuffix(rom, ".sms")) return segaMasterSystem(std::move(bytes), 0, mode & 4);
-  if (hasSuffix(rom, ".gg")) return segaMasterSystem(std::move(bytes), 1);
-  if (hasSuffix(rom, ".sg")) return segaMasterSystem(std::move(bytes), 2);
-  if (hasSuffix(rom, ".md")) return genesis(std::move(bytes), mode);
-  if (hasSuffix(rom, ".32x")) return genesis(std::move(bytes), mode | 8);
+  if (hasSuffix(rom, ".sms")) return segaMasterSystem(std::move(bytes), 0, mode & 4, mode & kLate);
+  if (hasSuffix(rom, ".gg")) return segaMasterSystem(std::move(bytes), 1, false, mode & kLate);
+  if (hasSuffix(rom, ".sg")) return segaMasterSystem(std::move(bytes), 2, false, mode & kLate);
+  if (hasSuffix(rom, ".md") || hasSuffix(rom, ".32x")) return genesis(std::move(bytes), (mode & 7) | (hasSuffix(rom, ".32x") ? 8 : 0) | (mode & kLate ? 16 : 0));
   if (hasSuffix(rom, ".vb")) return virtualBoy(std::move(bytes));
   if (hasSuffix(rom, ".ws")) return wonderSwan(std::move(bytes));
   if (hasSuffix(rom, ".ngp")) return neoGeoPocket(std::move(bytes), mode);
@@ -103,24 +111,60 @@ void unpack(uint64_t v, uint8_t* registers) {
 // warm.player.its banks.its registers.every.flags.where.banks.registers.in.quiet
 std::string recipeText(const ChipRecipe& r) {
   return hexOf(r.warm) + "." + hexOf(r.player) + "." + hexOf(r.playerMapper) + "." + hexOf(packed(r.playerRegisters)) + "." + hexOf(uint64_t(std::llround(r.every * kSteps))) + "." +
-         hexOf(uint64_t(r.poke) | uint64_t(r.once) << 1 | uint64_t(r.still) << 2 | uint64_t(r.pal) << 3 | uint64_t(r.paced & 31) << 4) + "." + hexOf(r.where) + "." + hexOf(r.mapper) + "." + hexOf(packed(r.registers)) + "." + hexOf(uint64_t(r.in)) + "." + hexOf(uint64_t(r.quiet + 1));
+         hexOf(uint64_t(r.poke) | uint64_t(r.once) << 1 | uint64_t(r.still) << 2 | uint64_t(r.pal) << 3 | uint64_t(r.paced & 31) << 4 | uint64_t(r.hands & 255) << 9 | uint64_t(r.with & 255) << 17 | uint64_t(r.loaded) << 25 | uint64_t(r.exact && r.every > 0) << 26 | uint64_t(r.late) << 27 | uint64_t(r.goes) << 28 | uint64_t(r.holds) << 29) + "." + hexOf(r.where) + "." + hexOf(r.mapper) + "." + hexOf(packed(r.registers)) + "." + hexOf(uint64_t(r.in)) + "." + hexOf(uint64_t(r.quiet + 1));
 }
 bool recipeFrom(const std::string& text, ChipRecipe& r) {
   unsigned long long v[11];
   if (std::sscanf(text.c_str(), "%llx.%llx.%llx.%llx.%llx.%llx.%llx.%llx.%llx.%llx.%llx", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10) != 11) return false;
   r.warm = v[0], r.player = uint32_t(v[1]), r.playerMapper = v[2], unpack(v[3], r.playerRegisters), r.every = double(v[4]) / kSteps;
-  r.poke = v[5] & 1, r.once = v[5] & 2, r.still = v[5] & 4, r.pal = v[5] & 8, r.paced = int(v[5] >> 4 & 31);
+  r.poke = v[5] & 1, r.once = v[5] & 2, r.still = v[5] & 4, r.pal = v[5] & 8, r.paced = int(v[5] >> 4 & 31), r.hands = int(v[5] >> 9 & 255), r.with = int(v[5] >> 17 & 255), r.loaded = v[5] >> 25 & 1, r.exact = (v[5] >> 26 & 1) || !v[4], r.late = v[5] >> 27 & 1, r.goes = v[5] >> 28 & 1, r.holds = v[5] >> 29 & 1;
   r.where = uint32_t(v[6]), r.mapper = v[7], unpack(v[8], r.registers), r.in = int(v[9]), r.quiet = int(v[10]) - 1;
   // (A line of the database may come from anyone: nothing in it may take forever.)
   return r.in >= 0 && r.in < 12 && r.warm < (uint64_t(1) << 30);
 }
+// "14+27+3@90+513^1f478": what a number stands for, see ChipAsk.
+bool asksFrom(const std::string& text, std::vector<ChipAsk>& out) {
+  for (size_t at = 0; at <= text.size();) {
+    const size_t end = std::min(text.size(), text.find('+', at)), mark = text.find_first_of("@^!_", at);
+    ChipAsk a;
+    const size_t digits = std::min(end, mark);
+    if (digits == at || digits - at > 20 || text.find_first_not_of("0123456789", at) < digits) return false;
+    a.number = std::strtoull(text.substr(at, digits - at).c_str(), nullptr, 10);
+    if (digits < end) {
+      if (end - mark < 2 || end - mark > 9 || text.find_first_not_of("0123456789abcdef", mark + 1) < end) return false;
+      a.way = text[mark], a.at = uint32_t(std::strtoul(text.substr(mark + 1, end - mark - 1).c_str(), nullptr, 16));
+    }
+    out.push_back(a);
+    at = end + 1;
+  }
+  return !out.empty() && out.size() <= 64;
+}
+// The recipe learns what the numbers of its songs stand for.
+void listed(ChipRecipe& r, const ChipSong& s) {
+  std::vector<ChipAsk> asks;
+  if (s.asks.empty() || !asksFrom(s.asks, asks)) return;
+  auto lists = r.lists ? std::make_shared<ChipLists>(*r.lists) : std::make_shared<ChipLists>();
+  (*lists)[s.number] = std::move(asks);
+  r.lists = std::move(lists);
+}
+
 // m12.5.38400.0: music (s: a sound), its number, asked for after 5 (nothing: it is the recipe's), 38.4 s, goes round from 0.
+// m12=14+27.5.38400.0: the number stands for several questions.
 std::string songText(const ChipSong& s) {
-  std::string text = (s.music ? "m" : "s") + std::to_string(s.number) + "." + (s.after >= 0 ? std::to_string(s.after) : "") + "." + std::to_string(std::llround(s.seconds * 1000));
+  std::string text = (s.music ? "m" : "s") + std::to_string(s.number) + (s.asks.empty() ? "" : "=" + s.asks) + "." + (s.after >= 0 ? std::to_string(s.after) : "") + "." + std::to_string(std::llround(s.seconds * 1000));
   return s.loop >= 0 ? text + "." + std::to_string(std::llround(s.loop * 1000)) : text;
 }
-bool songFrom(const std::string& text, ChipSong& s) {
+bool songFrom(const std::string& whole, ChipSong& s) {
+  std::string text = whole;
   if (text.size() < 4 || (text[0] != 'm' && text[0] != 's')) return false;
+  s.asks.clear();
+  if (const size_t from = text.find('='); from != std::string::npos) {
+    const size_t end = text.find('.', from);
+    std::vector<ChipAsk> asks;
+    if (end == std::string::npos) return false;
+    s.asks = text.substr(from + 1, end - from - 1), text.erase(from, end - from);
+    if (!asksFrom(s.asks, asks)) return false;
+  }
   std::vector<std::string> parts(1);
   for (size_t i = 1; i < text.size(); ++i) {
     if (text[i] == '.') parts.emplace_back();
@@ -419,6 +463,8 @@ std::shared_ptr<Source> openChipSong(const std::shared_ptr<Source>& image, const
     ChipRecipe r;
     auto machine = recipeFrom(recipe, r) ? machineFor(rom, wholeOf(image), modeOf(rom, r)) : nullptr;
     if (!machine) return nullptr;
+    chipRight(r, machine->clocksASecond(), s);  // (a name from an older list: it went round a little too early)
+    listed(r, s);
     bytes = std::make_shared<const std::vector<uint8_t>>(chipSong(*machine, r, s));
   }
   if (bytes->empty()) return nullptr;
@@ -572,9 +618,34 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
       return;
     }
   }
-  const int pal = bytes ? palOf(container, rom, *bytes) : 0;
+  int pal = bytes ? palOf(container, rom, *bytes) : 0;
   auto machine = machineFor(rom, bytes, pal);
   if (!machine) return;
+  const auto sounds = [&](ChipMachine& m, int hands) {
+    size_t n = 0;
+    m.sit(hands, 0);
+    m.power();
+    while (m.clock() < uint64_t(45 * m.clocksASecond()) && n < 400 && !m.lost() && !scanStopped()) {
+      m.run(m.clock() + uint64_t(60 * m.clocksAFrame()), nullptr);
+      n += m.writes().size();
+      m.writes().clear();
+    }
+    return n >= 400;
+  };
+  // A Genesis game that never sounds: some want the finer points of the console, or a European one though their head does not
+  // say so.
+  bool late = false;
+  if (hasSuffix(rom, ".md") || hasSuffix(rom, ".32x")) {
+    const auto plain = machineFor(rom, bytes, 1 | pal);
+    if (plain && !sounds(*plain, 0)) {
+      for (int more : {kLate, kLate | 4}) {
+        if (late || scanStopped()) break;
+        const auto other = machineFor(rom, bytes, 1 | pal | more);
+        if (other && sounds(*other, 0)) late = true, pal |= more;
+      }
+      if (late) machine = machineFor(rom, bytes, pal);
+    }
+  }
   // (CHIPTIME=<seconds>: a longer search, for the study on a computer; the Genesis's are slow.)
   static const double budget = std::getenv("CHIPTIME") ? std::clamp(std::atof(std::getenv("CHIPTIME")), 30.0, 1200.0) : 120.0;
   double until = worked() + budget;
@@ -607,7 +678,21 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
   }
   const bool board = boardFile(rom);
   if (board) finds = chipNumbers(*machine, more, tell ? say : nullptr);
-  if (!mode && !board) finds = chipSearch(*machine, more, tell ? say : nullptr, left);
+  if (hasSuffix(rom, ".fds")) finds = chipDisk(*machine, more, tell ? say : nullptr, left);
+  else if (!mode && !board) finds = chipSearch(*machine, more, tell ? say : nullptr, left);
+  // A game that never sounds. On Sega's 8-bit machines it may wait for the beam or for a line's interrupt right before the
+  // picture's; on a Game Boy for one of the finer points of the console, or for another button.
+  const bool boy = hasSuffix(rom, ".gb");
+  if (finds.recipes.empty() && (boy || hasSuffix(rom, ".sms") || hasSuffix(rom, ".gg") || hasSuffix(rom, ".sg")) && !scanStopped()) {
+    auto other = sounds(*machine, 0) ? nullptr : machineFor(rom, bytes, pal | kLate);
+    for (int hands = 0; other && hands < (boy ? 4 : 1) && !scanStopped(); ++hands) {
+      if (!sounds(*other, hands)) continue;
+      until = worked() + budget;
+      if (tell) say(boy ? "and now with the truer machine, hands " + std::to_string(hands) : std::string("and now with the picture's interrupt a line later"));
+      finds = chipSearch(*other, more, tell ? say : nullptr, left);
+      if (!finds.recipes.empty()) machine = std::move(other), late = true;
+    }
+  }
   if (!mode && twoMinds(rom)) {
     // The Genesis (and the Neo Geo Pocket): when watching the processor that seemed to play finds little, the other one.
     const auto& musicIn = musicOf;
@@ -625,18 +710,80 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
   for (size_t i = 0; i < finds.recipes.size(); ++i) {
     // (As it will be read back from the name.)
     ChipRecipe& recipe = finds.recipes[i];
-    if (mode) recipe.playerMapper |= uint64_t(mode | pal) << kModeShift;
+    if (mode) recipe.playerMapper |= uint64_t((mode | pal) & 7) << kModeShift;
     else recipe.pal = pal;
+    recipe.late = late;
     std::string said = recipeText(recipe);
     if (!recipeFrom(said, recipe)) continue;
+    std::vector<std::pair<double, uint32_t>> notes;
     const auto measure = [&](const ChipRecipe& how, ChipSong& s) {
-      if (s.seconds > 1.5) chipMeasure(*machine, how, s, more);
+      notes.clear();
+      if (s.seconds > 1.5) chipMeasure(*machine, how, s, more, 420, &notes);
       else s.seconds += 1.5;
     };
     std::vector<ChipSong> plain = finds.songs[i];
-    for (ChipSong& s : plain) {
+    std::vector<std::map<uint32_t, int>> rounds(plain.size());  // how many of each note, voice by voice, in one round
+    std::vector<std::vector<std::pair<double, uint32_t>>> ends(plain.size()), heard(plain.size());  // the notes of those that come to an end; of all
+    for (size_t k = 0; k < plain.size(); ++k) {
       if (scanStopped()) return;
-      measure(recipe, s);
+      measure(recipe, plain[k]);
+      const double turn = plain[k].loop < 0 ? 0 : plain[k].seconds - plain[k].loop;
+      if (turn >= 3) for (const auto& [at, note] : notes) if (at > notes.back().first - turn + 0.001) ++rounds[k][note];
+      if (plain[k].loop < 0 && plain[k].seconds >= 5 && plain[k].seconds < 170) ends[k] = notes;
+      if (turn >= 3) heard[k] = notes;
+    }
+    // One long list of patterns, where a number is only the place to begin at (many games by Probe and Krisalis): what goes round
+    // with the same notes as an earlier one is that tune, begun further on.
+    {
+      const auto same = [&](size_t a, size_t b) {
+        const double x = plain[a].seconds - plain[a].loop, y = plain[b].seconds - plain[b].loop;
+        if (rounds[a].size() < 4 || rounds[b].size() < 4 || std::fabs(x - y) > 0.01 + y * 0.0015) return false;
+        int all = 0, off = 0;
+        for (const auto& [note, n] : rounds[a]) { const auto k = rounds[b].find(note); all += n, off += std::abs(n - (k == rounds[b].end() ? 0 : k->second)); }
+        for (const auto& [note, n] : rounds[b]) if (all += n; !rounds[a].count(note)) off += n;
+        return all >= 24 && off * 25 <= all;
+      };
+      // (Those that end: the later one is the last part of the earlier one, but for its first second.)
+      const auto tail = [&](size_t a, size_t b) {
+        if (ends[a].size() < 16 || ends[b].size() < 16) return false;
+        const double long_ = ends[b].back().first - ends[b].front().first - 1;
+        if (long_ < 3 || long_ > ends[a].back().first - ends[a].front().first + 0.1) return false;
+        std::map<uint32_t, int> count;
+        int all = 0, off = 0;
+        for (const auto& [at, note] : ends[a]) if (at > ends[a].back().first - long_) ++count[note], ++all;
+        for (const auto& [at, note] : ends[b]) if (at > ends[b].back().first - long_) --count[note], ++all;
+        for (const auto& [note, n] : count) off += std::abs(n);
+        return all >= 24 && off * 20 <= all;
+      };
+      // (The later one may be the whole tune, and the earlier one the same without its beginning: Rockman World's. What stands
+      // before its round is then not what the round ends with.)
+      const auto opens = [&](size_t a, size_t b) {
+        const double head = plain[a].loop, end = plain[a].seconds;
+        if (head < plain[b].loop + 1.5) return false;
+        std::map<uint32_t, int> count;
+        int all = 0, off = 0;
+        for (const auto& [at, note] : heard[a]) {
+          if (at < head - 0.05) ++count[note], ++all;
+          else if (at >= end - head && at < end - 0.05) --count[note], ++all;
+        }
+        for (const auto& [note, n] : count) off += std::abs(n);
+        return all >= 24 && off * 4 > all;
+      };
+      std::vector<uint8_t> again(plain.size());
+      size_t round = 0, known = 0;
+      for (size_t k = 0; k < plain.size(); ++k) {
+        round += !rounds[k].empty() || !ends[k].empty();
+        for (size_t l = 0; l < k && !again[k]; ++l) {
+          if (again[l]) continue;
+          if (same(l, k)) again[opens(k, l) ? l : k] = 1;
+          else again[k] = tail(l, k);
+        }
+      }
+      for (const uint8_t a : again) known += a;
+      if (known >= 4 && known * 4 >= round) {
+        if (tell) say("  " + std::to_string(known) + " of " + std::to_string(plain.size()) + " are an earlier one begun further on");
+        for (size_t k = plain.size(); k-- > 0;) if (again[k]) plain.erase(plain.begin() + long(k)), finds.songs[i].erase(finds.songs[i].begin() + long(k));
+      }
     }
     // A function written in C is often told beside the number whether the song goes round (Koei's). When every song of a list
     // comes to an end, it is asked the other way.
@@ -713,11 +860,22 @@ bool followChips(Container& container, const std::string& way, std::vector<Track
   if (!container.find(rom) || !(hasSuffix(rom, ".sfc") ? recipeFrom(recipe, snes) : hasSuffix(rom, ".gba") ? recipeFrom(recipe, gba) : recipeFrom(recipe, r))) return false;
   size_t place = 0;
   std::shared_ptr<const std::vector<uint8_t>> cartridge;
+  std::string said = recipe;
+  double second = 0;
+  if (!r.exact) {
+    cartridge = wholeOf(container.open(*container.find(rom)));
+    const auto machine = cartridge ? machineFor(rom, cartridge, modeOf(rom, r)) : nullptr;
+    if (!machine) return false;
+    second = machine->clocksASecond();
+    ChipRecipe right = r;
+    right.exact = true, said = recipeText(right);
+  }
   for (size_t at = two + 1; at < way.size(); ++place) {
     const size_t end = std::min(way.size(), way.find(',', at));
     ChipSong s;
     if (!songFrom(way.substr(at, end - at), s)) return false;
-    tracks.push_back(trackOf(rom, recipe, s, place));
+    if (second) chipRight(r, second, s);
+    tracks.push_back(trackOf(rom, said, s, place));
     if (!r.poke && r.in == 8 && hasSuffix(rom, ".md")) {
       if (!cartridge) cartridge = wholeOf(container.open(*container.find(rom)));
       if (std::string name = cartridge ? filedName(*cartridge, size_t(s.number)) : std::string(); !name.empty()) tracks.back().title = name;

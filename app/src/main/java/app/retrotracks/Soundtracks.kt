@@ -86,6 +86,9 @@ const val JINGLE_UNDER = 10
 
 class SongList(val id: Long, val name: String, val count: Int, val seconds: Double)
 
+/** Is a song of the same name as long as it was? (Measured better, it can be up to 1 % longer.) */
+private fun asLong(a: Double, b: Double) = kotlin.math.abs(a - b) < maxOf(1.5, b * 0.015)
+
 /** The orders a list of songs can be in: the newest first, by name, by game, the most played first. */
 const val SORT_NEW = 0
 const val SORT_NAME = 1
@@ -325,9 +328,9 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
         }
         val entries = r.rawQuery("""SELECT a.id, a.system, a.game, a.own, a.path, a.title, COALESCE(a.family, ''), a.release, a.relative, a.called,
             (SELECT COUNT(*) FROM songs s WHERE s.album = a.id AND s.gone = 0),
-            (SELECT COUNT(*) FROM songs s WHERE s.album = a.id AND s.gone = 0 AND (s.name IS NOT NULL OR s.known IS NOT NULL)), a.hidden FROM albums a WHERE a.state = 1""", null).all {
+            (SELECT COUNT(*) FROM songs s WHERE s.album = a.id AND s.gone = 0 AND (s.name IS NOT NULL OR s.known IS NOT NULL)), a.hidden, a.away FROM albums a WHERE a.state = 1""", null).all {
             (getInt(12) == 1) to SoundGroups.Entry(getLong(0), getString(1), getString(2), getInt(3) == 1, getString(4), getString(5), getString(6), getInt(7), getInt(8) == 1, getString(9), getInt(10), getInt(11),
-                there = File(getString(4)).exists())
+                there = getInt(13) == 0 && File(getString(4)).exists())
         }.filter { (_, e) -> e.songs > 0 }
         // (Hidden games are grouped among themselves.) (Of a game's own music and a ready-made soundtrack of it, the pages show one; that one is grouped.)
         val places = entries.groupBy({ it.first }, { it.second }).values.map { all ->
@@ -362,6 +365,8 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
             for (id in was - now) writableDatabase.execSQL("UPDATE albums SET away = 0 WHERE id = ?", arrayOf<Any>(id))
             for (id in now - was) writableDatabase.execSQL("UPDATE albums SET away = 1 WHERE id = ?", arrayOf<Any>(id))
         }
+        // (A hack whose game is gone has to show all of its music again.)
+        SoundGroups.stale(context)
         Soundtracks.changed()
     }
 
@@ -496,7 +501,7 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
         val places = rows.associateBy { "${it.part}\t${it.file}\t${it.sub}" }
         val titles = rows.filter { !it.gone }.groupBy { it.title }
         fun exact(m: SongMark) = places["${m.part}\t${m.file}\t${m.sub}"]
-        fun find(m: SongMark): Row? = exact(m)?.takeIf { !it.gone } ?: titles[m.title].orEmpty().filter { kotlin.math.abs(it.seconds - m.seconds) < 1.5 }.minByOrNull { kotlin.math.abs(it.seconds - m.seconds) }
+        fun find(m: SongMark): Row? = exact(m)?.takeIf { !it.gone } ?: titles[m.title].orEmpty().filter { asLong(it.seconds, m.seconds) }.minByOrNull { kotlin.math.abs(it.seconds - m.seconds) }
             ?: rows.filter { !it.gone && it.seconds > 5 && kotlin.math.abs(it.seconds - m.seconds) < 0.03 }.singleOrNull()
         val db = writableDatabase
         val moved = LinkedHashMap<String, SongMark>()
@@ -726,7 +731,7 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
         db.beginTransaction()
         try {
             for ((id, title, seconds, had) in songs) {
-                val real = names.filter { it.second == title && kotlin.math.abs(it.first - seconds as Double) < 1.5 }.minByOrNull { kotlin.math.abs(it.first - seconds as Double) }?.third
+                val real = names.filter { it.second == title && asLong(it.first, seconds as Double) }.minByOrNull { kotlin.math.abs(it.first - seconds as Double) }?.third
                 if (real != had) db.update("songs", ContentValues().apply { put("known", real) }, "id = ?", arrayOf("$id"))
             }
             db.setTransactionSuccessful()

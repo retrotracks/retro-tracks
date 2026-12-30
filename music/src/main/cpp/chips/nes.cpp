@@ -42,11 +42,15 @@ struct Core {
   struct Disk {
     uint16_t reload;
     bool repeat, timer, timerFlag, diskFlag, io, motor, reset, reading, crc, ready, irq, done, scanning, head, gap, horizontal;
-    uint8_t data;
+    uint8_t data, out;         // the byte that came from the disk, and the one to be written
     uint32_t at;               // where the head is on the side
     uint64_t timerAt, diskAt;  // when they next do something (kNever = not at all)
     uint8_t sound[0x60];       // 4040-409F
+    // (With `turns_`:) which side is in; since which picture it is asked whether one is, and in which it was last; out until then.
+    uint32_t side, asked, askedIn, idle;  // (idle: how often it was turned since something was read)
+    uint64_t outUntil;
   } disk;
+  bool put;  // the file of `sit` is in its place
 };
 
 class Famicom final : public ChipMachine {
@@ -65,6 +69,7 @@ public:
     // (Old files carry a dumper's name where the board's number goes on.)
     const bool clean = second || (f[12] == 0 && f[13] == 0 && f[14] == 0 && f[15] == 0);
     board_ = f[6] >> 4 | (clean ? f[7] & 0xF0 : 0) | (second ? (f[8] & 15) << 8 : 0);
+    part_ = second ? f[8] >> 4 : 0;
     // (The same boards under other numbers; and MMC3s with a register around them, for several games in one cartridge.)
     if (board_ == 207) board_ = 80;
     if (board_ == 37 || board_ == 47 || board_ == 115) around_ = board_, board_ = 4;
@@ -72,12 +77,18 @@ public:
     sram_.resize(0x2000), chrRam_.resize(0x2000);
     if (good_) power();
   }
-  // A Disk System disk (side A), with the Disk System's BIOS: 32 KB of memory from 6000, the BIOS at E000.
-  Famicom(std::shared_ptr<const std::vector<uint8_t>> disk, const std::vector<uint8_t>& bios) : file_(std::move(disk)) {
-    board_ = 20, bios_ = bios, side_ = sideOf(*file_);
+  // A Disk System disk, with the Disk System's BIOS: 32 KB of memory from 6000, the BIOS at E000. turns: somebody sits there
+  // and turns the disk over when the game asks for it, and what the game writes stays on the disk; else side A is in for ever,
+  // and nothing can be written.
+  Famicom(std::shared_ptr<const std::vector<uint8_t>> disk, const std::vector<uint8_t>& bios, bool turns) : file_(std::move(disk)) {
+    board_ = 20, bios_ = bios;
+    do sides_.push_back(sideOf(*file_, sides_.size()));
+    while (turns && sides_.size() < 8 && sideAt(sides_.size()) + 65500 <= file_->size());
+    turns_ = turns && sides_.size() > 1, keeps_ = turns;
+    for (size_t k = 0; k < sides_.size(); ++k) filesOf(k);
     sram_.resize(0xA000), chrRam_.resize(0x2000);
     prg_ = sram_.data(), banks_ = 5, chr_ = 0, chrAt_ = 0;
-    good_ = bios_.size() == 0x2000 && side_.size() > 4000;
+    good_ = bios_.size() == 0x2000 && sides_[0].size() > 4000;
     if (good_) power();
   }
   bool good() const { return good_; }
@@ -89,6 +100,8 @@ public:
     for (int i = 0; i < 0x800; ++i) s.ram[i] = i & 4 ? 0xFF : 0;
     if (board_ == 20) {
       std::copy(bios_.begin(), bios_.end(), sram_.begin() + 0x8000);
+      if (written_) for (size_t k = 0; k < sides_.size(); ++k) sides_[k] = sideOf(*file_, k);
+      written_ = false;
       s.disk.timerAt = s.disk.diskAt = kNever, s.disk.head = true;
     }
     s.sp = 0xFD, s.p = 0x24;
@@ -98,13 +111,14 @@ public:
       case 4: case 118: case 119: case 206: case 76: case 88: case 95: case 154: s.map[2] = 1; break;
       case 5: s.map[0] = 3, s.map[1] = s.map[2] = s.map[3] = s.map[4] = 0xFF; break;
       case 64: s.map[2] = 1, s.map[3] = 0xFF; break;
+      case 153: break;  // (its first 256 KB)
       case 18: case 19: case 210: case 65: case 69: case 75: case 80: case 82: case 85: case 24: case 26: s.map[1] = 1, s.map[2] = 0xFE; break;
       default: s.map[1] = 1; break;
     }
     lay();
     s.pc = uint16_t(get(0xFFFC) | get(0xFFFD) << 8);
     plan();
-    writes_.clear();
+    writes_.clear(), loads_.clear();
   }
 
   uint64_t clock() const override { return s.clock; }
@@ -121,15 +135,68 @@ public:
     writes_.clear();
   }
   void rest() override {
-    s.pc = kRest, s.control |= 0x80;
+    if (with_ && !s.put && with_ <= int(files_.size())) {
+      const DiskFile& f = files_[size_t(with_ - 1)];
+      std::copy_n(file_->begin() + long(f.at), f.size, sram_.begin() + (f.to - 0x6000));
+      s.put = true;
+    }
+    s.pc = kRest;
+    // (A disk game that never uses the picture's interrupt has named no place for it: it would run into nothing. Moonball Magic.)
+    const int kind = board_ == 20 ? s.ram[0x100] >> 6 : 0;
+    if (!kind || (sram_[size_t(0x7FF4 + kind * 2)] | sram_[size_t(0x7FF5 + kind * 2)] << 8) >= 0x200) s.control |= 0x80;
     if (s.sp < 0x40) s.sp = 0xE0;
+    // (Asked for at once, before the game has done anything: its player finds clean memory, the whole stack and the voices switched on.)
+    if (!s.clock && board_ != 20) {
+      std::memset(s.ram, 0, sizeof s.ram), std::fill(sram_.begin(), sram_.end(), 0);
+      s.sp = 0xFF, s.apu[0x15] = 0x0F;
+    }
   }
   bool resting() const override { return s.pc == kRest; }
+  void sit(int hands, int with) override { hands_ = hands, with_ = with; }
+  int hands() const override { return hands_; }
+  bool flags(int value) override {
+    if (value >= 0) s.p = uint8_t((s.p & ~0x82) | (value & 0x80) | (value & 0xFF ? 0 : 2));
+    return true;
+  }
+  std::vector<Load> loads() const override { return loads_; }
+  std::vector<int> present() const override {
+    std::vector<int> all;
+    for (size_t i = 0; i < files_.size(); ++i) if (lies(files_[i])) all.push_back(int(i) + 1);
+    return all;
+  }
+  std::pair<uint32_t, uint32_t> spot(int file) const override {
+    if (file < 1 || file > int(files_.size())) return {0x6000, board_ == 20 ? 0xE000 : 0x6000};
+    const DiskFile& f = files_[size_t(file - 1)];
+    return {f.to, f.to + f.size};
+  }
+  std::vector<int> portions(bool every) const override {
+    // First those that go to the place of one that is there now, then those with a place of their own.
+    std::vector<int> all, rest;
+    const std::vector<int> now = present();
+    for (size_t i = 0; i < files_.size(); ++i) {
+      const DiskFile& f = files_[i];
+      if (std::find(now.begin(), now.end(), int(i) + 1) != now.end()) {
+        if (every && f.size < 0x4800) rest.push_back(int(i) + 1);  // (not the main program over itself)
+        continue;
+      }
+      const bool there = std::any_of(now.begin(), now.end(), [&](int k) {
+        const DiskFile& g = files_[size_t(k - 1)];
+        const uint32_t from = std::max(f.to, g.to), to = std::min(f.to + f.size, g.to + g.size);
+        return to > from && (to - from) * 2 > std::min(f.size, g.size);
+      });
+      if (there) all.push_back(int(i) + 1);
+      else if (f.to >= 0x6000 && f.size >= 64) rest.push_back(int(i) + 1);
+    }
+    all.insert(all.end(), rest.begin(), rest.end());
+    return all;
+  }
   void still(bool on) override { still_ = on; }
+  void hold(bool on) override { hold_ = on; }
   bool call(uint32_t function, const uint8_t* r, uint64_t mapper, uint64_t most) override {
     const uint64_t was = mapperNow();
     s.a = r[0], s.x = r[1], s.y = r[2];
     mapperTo(mapper);
+    held_ = hold_;
     push(uint8_t((kRest - 1) >> 8)), push(uint8_t(kRest - 1));
     const uint8_t sp = s.sp;
     s.pc = uint16_t(function);
@@ -138,10 +205,12 @@ public:
       tracing ? go(s.clock + 1, tracing) : go(s.clock + 1, static_cast<Watch*>(nullptr));
       if (s.pc == kRest && s.sp >= uint8_t(sp + 2)) {
         // (An interrupt may have come in between; the banks are put back as they were before.)
+        held_ = false;
         mapperTo(was);
         return true;
       }
     }
+    held_ = false;
     return false;
   }
   void poke(uint16_t address, uint8_t value) override { put(address, value); }
@@ -359,16 +428,24 @@ private:
   size_t banks_ = 1, chr_ = 0, chrAt_ = 0;
   int board_ = 0;
   int around_ = 0;  // the board around an MMC3
+  int part_ = 0;    // which kind of its board (NES 2.0's submapper)
   bool good_ = false, still_ = false;
+  bool hold_ = false, held_ = false;  // the pages stay while a function of the recipe runs; one runs now
   std::vector<uint8_t> sram_, chrRam_;
-  std::vector<uint8_t> bios_, side_;  // the Disk System's
+  std::vector<uint8_t> bios_;                // the Disk System's
+  std::vector<std::vector<uint8_t>> sides_;  // and the disk's
+  bool turns_ = false, keeps_ = false, written_ = false;
+  int hands_ = 0, with_ = 0;
+  struct DiskFile { size_t at; uint32_t to, size; };  // a program or data file: where it lies in the image, where it goes
+  std::vector<DiskFile> files_;
+  std::vector<Load> loads_;
   std::vector<ChipWrite> writes_;
   Core s;
 
   // --- The Disk System ---
   // A side as the drive meets it: gaps between the blocks, each block after its mark (80) and before two check bytes.
-  static std::vector<uint8_t> sideOf(const std::vector<uint8_t>& f) {
-    const size_t start = f.size() >= 16 && std::memcmp(f.data(), "FDS\x1A", 4) == 0 ? 16 : 0;
+  static std::vector<uint8_t> sideOf(const std::vector<uint8_t>& f, size_t which) {
+    const size_t start = (f.size() >= 16 && std::memcmp(f.data(), "FDS\x1A", 4) == 0 ? 16 : 0) + 65500 * which;
     const size_t end = std::min(f.size(), start + 65500);
     std::vector<uint8_t> out(28300 / 8, 0);
     if (end < start + 56 || f[start] != 1) return {};
@@ -388,6 +465,54 @@ private:
     }
     if (out.size() < 65500 + 28300 / 8) out.resize(65500 + 28300 / 8, 0);
     return out;
+  }
+  // The files of a side that go into the main memory (not the pictures), those past its own count too.
+  void filesOf(size_t which) {
+    const std::vector<uint8_t>& f = *file_;
+    const size_t start = sideAt(which), end = std::min(f.size(), start + 65500);
+    for (size_t p = start + 58; p + 17 < end && f[p] == 3 && f[p + 16] == 4;) {
+      const uint32_t to = uint32_t(f[p + 11] | f[p + 12] << 8), size = uint32_t(f[p + 13] | f[p + 14] << 8);
+      if (p + 17 + size > end) break;
+      if (f[p + 15] == 0 && size >= 64 && to >= 0x6000 && to + size <= 0xE000) files_.push_back({p + 17, to, size});
+      p += 17 + size;
+    }
+  }
+  bool lies(const DiskFile& f) const {  // (what changes in it are its variables)
+    size_t same = 0;
+    for (uint32_t i = 0; i < f.size; ++i) same += sram_[f.to - 0x6000 + i] == (*file_)[f.at + i];
+    return same * 100 >= size_t(f.size) * 85;
+  }
+  size_t sideAt(size_t which) const { return (file_->size() >= 16 && std::memcmp(file_->data(), "FDS\x1A", 4) == 0 ? 16 : 0) + 65500 * which; }
+
+  // The BIOS is about to compare the head of the side in the drive with the one the game asks for (its place: 0000; ten bytes
+  // from the maker's number on, FF = never mind): the side it wants is the one that is in.
+  void turnOver() {
+    const uint16_t want = uint16_t(s.ram[0] | s.ram[1] << 8);
+    for (size_t k = 0; k < sides_.size(); ++k) {
+      const size_t j = (s.disk.side + k) % sides_.size(), at = sideAt(j) + 15;
+      bool fits = !sides_[j].empty() && at + 10 <= file_->size();
+      for (uint16_t i = 0; fits && i < 10; ++i) {
+        const uint16_t a = uint16_t(want + i);
+        const uint8_t b = a < 0x2000 ? s.ram[a & 0x7FF] : a >= 0x6000 ? get(a) : 0xFF;
+        fits = b == 0xFF || b == (*file_)[at + i];
+      }
+      if (fits) { s.disk.side = uint32_t(j); return; }
+    }
+  }
+  // Whether a disk is in. Asked for it again and again while nothing is being read, a game waits for somebody to take the disk
+  // out and put another side in: after two thirds of a second that is done, and it takes three. (Some only watch the drive
+  // all the time: once every side was in and nothing was read, the disk stays where it is.)
+  bool diskIsIn() {
+    auto& d = s.disk;
+    if (!turns_) return true;
+    if (s.clock < d.outUntil) return false;
+    const uint32_t now = uint32_t(s.frame);
+    if ((d.motor && !d.reset) || s.clock < d.outUntil + uint64_t(3 * 1789773) || now - d.askedIn > 90) d.asked = now;
+    d.askedIn = now;
+    if (now - d.asked < 40 || d.idle >= sides_.size()) return true;
+    ++d.idle;
+    d.side = uint32_t((d.side + 1) % sides_.size()), d.outUntil = s.clock + uint64_t(3 * 1789773);
+    return false;
   }
 
   // Everything the drive and the counter did up to now.
@@ -412,22 +537,28 @@ private:
     auto& d = s.disk;
     if (!d.motor) { d.head = true, d.scanning = false, d.diskAt = kNever; return; }
     if (d.reset && !d.scanning) { d.diskAt = at + 150; return; }
-    if (d.head) { d.head = false, d.at = 0, d.gap = false, d.diskAt = at + 50000; return; }
+    if (d.head) { d.head = false, d.at = 0, d.gap = false, d.idle = 0, d.diskAt = at + 50000, loads_.push_back({at, at}); return; }
     d.scanning = true;
+    if (!loads_.empty()) loads_.back().to = at;
     bool irq = d.irq;
     if (d.reading) {
-      const uint8_t b = d.at < side_.size() ? side_[d.at] : 0;
+      const uint8_t b = d.at < sides_[d.side].size() ? sides_[d.side][d.at] : 0;
       if (!d.ready) d.gap = false;
       else if (b && !d.gap) d.gap = true, irq = false;
       if (d.gap) {
         d.done = true, d.data = b;
         if (irq) d.diskFlag = true;
       }
-    } else if (!d.crc) {
-      d.done = true;  // (writing: nothing is kept)
-      if (irq) d.diskFlag = true;
+    } else {
+      // (Writing. The two check bytes are never looked at here.)
+      if (keeps_ && d.at < sides_[d.side].size()) sides_[d.side][d.at] = d.ready && !d.crc ? d.out : 0, written_ = true;
+      d.gap = false;
+      if (!d.crc) {
+        d.done = true;
+        if (irq) d.diskFlag = true;
+      }
     }
-    if (++d.at >= side_.size()) {
+    if (++d.at >= sides_[d.side].size()) {
       d.motor = false;
       if (irq) d.diskFlag = true;
     }
@@ -443,7 +574,7 @@ private:
     } else if (a == 0x4031) {
       v = d.data, d.done = false, d.diskFlag = false;
     } else if (a == 0x4032) {
-      v = uint8_t(0x40 | (d.scanning ? 0 : 2));  // (a disk is in, and may be written)
+      v = diskIsIn() ? uint8_t(0x40 | (d.scanning ? 0 : 2)) : 0x47;  // (a disk is in, and may be written)
     } else if (a == 0x4033) {
       v = 0x80;
     } else if (a >= 0x4040 && a < 0x4080) {
@@ -468,7 +599,7 @@ private:
         if (!d.io) d.timer = false, d.timerAt = kNever, d.timerFlag = d.diskFlag = false;
         writes_.push_back({s.clock, 0x3F, v});
         break;
-      case 0x4024: d.done = false, d.diskFlag = false; break;
+      case 0x4024: d.out = v, d.done = false, d.diskFlag = false; break;
       case 0x4025:
         d.motor = v & 1, d.reset = v & 2, d.reading = v & 4, d.horizontal = v & 8, d.crc = v & 0x10, d.ready = v & 0x40, d.irq = v & 0x80;
         d.diskFlag = false;
@@ -547,6 +678,18 @@ private:
   void press() {
     // Nobody is there at first; then somebody presses Start and A, and waits a moment in between.
     s.pad = 0;
+    if (hands_) {
+      // (Somebody else: one button after the other as the lot falls, the same every time. For menus where Start and A alone
+      // lead nowhere.)
+      const uint64_t every = hands_ & 1 ? 45 : 90;
+      if (s.frame < 420 || s.frame % every >= 8) return;
+      uint32_t x = uint32_t(s.frame / every) * 2654435761u ^ uint32_t(hands_) * 2246822519u;
+      x ^= x >> 15, x *= 3266489917u, x ^= x >> 13, x *= 668265263u, x ^= x >> 16;
+      static const uint8_t lots[2][33] = {"\x08\x08\x08\x08\x08\x08\x08\x08\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x20\x20\x20\x20\x20\x20\x80\x80\x80\x04\x02\x10\x40",
+                                          "\x08\x08\x08\x08\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x20\x20\x20\x20\x80\x80\x80\x80\x80\x04\x02\x10\x40"};
+      s.pad = lots[hands_ >> 1 & 1][x & 31];
+      return;
+    }
     if (s.frame > 700) {
       const uint64_t t = (s.frame - 700) % 240;
       if (t < 8) s.pad = 0x08;                     // Start
@@ -564,6 +707,8 @@ private:
     if (a >= 0x6000) {
       // (Sunsoft's board can show program there.)
       if (board_ == 69 && !(s.map[5] & 0x40) && s.map[6]) return prg_[size_t(s.map[5] & 0x3F) % banks_ << 13 | (a & 0x1FFF)];
+      if (board_ == 80) return a >= 0x7F00 && s.map[5] == 0xA3 ? sram_[0x1F00 | (a & 0x7F)] : uint8_t(a >> 8);  // (128 bytes, for who knows the word)
+      if (board_ == 188) return s.pad ? 2 : 3;  // (the microphone's two buttons)
       return sram_[a - 0x6000];
     }
     if (a < 0x4000) return screen(a & 7);
@@ -578,7 +723,10 @@ private:
         return v;
       }
     }
-    if (board_ == 19 && a >= 0x5000) return a < 0x5800 ? uint8_t(s.count) : uint8_t(s.count >> 8);
+    if (board_ == 19 && a >= 0x5000) {  // (its counter as it runs: Kaijuu Monogatari waits for a number)
+      const uint32_t now = !s.irq[3] ? s.count : s.mapIrq == kNever ? 0x7FFF : uint32_t(0x8000 - std::min<uint64_t>(0x8000, s.mapIrq > s.clock ? s.mapIrq - s.clock : 1));
+      return a < 0x5800 ? uint8_t(now) : uint8_t(now >> 8);
+    }
     return uint8_t(a >> 8);
   }
 
@@ -597,6 +745,10 @@ private:
     if (board_ == 4 || board_ == 118 || board_ == 119 || board_ == 206 || board_ == 95) {
       const int slot = (a >> 10) ^ (s.map[0] & 0x80 ? 4 : 0);
       return slot < 4 ? size_t(c[slot >> 1] & ~1) << 10 | (a & 0x7FF) : size_t(c[slot - 2]) << 10 | (a & 0x3FF);
+    }
+    if (board_ == 33 || board_ == 48 || board_ == 80) {  // (two of 2 KB, four of 1 KB)
+      const int slot = a >> 10 & 7, two = c[slot >> 1] & 0xFF;
+      return slot < 4 ? size_t(board_ == 80 ? two >> 1 : two) << 11 | (a & 0x7FF) : size_t(c[slot - 2]) << 10 | (a & 0x3FF);
     }
     if (board_ == 16 || board_ == 159 || board_ == 19 || board_ == 69 || board_ == 18) return size_t(c[a >> 10 & 7]) << 10 | (a & 0x3FF);
     return size_t(s.map[7]) << 13 | a;
@@ -661,8 +813,10 @@ private:
       else if (a < 0x4100) diskOut(a, v);
       return;
     }
-    if (a >= 0x6000 && a < 0x8000) sram_[a - 0x6000] = v;
-    board(a, v);
+    if (board_ == 80) {
+      if (a >= 0x7F00 && a < 0x8000 && s.map[5] == 0xA3) sram_[0x1F00 | (a & 0x7F)] = v;
+    } else if (a >= 0x6000 && a < 0x8000) sram_[a - 0x6000] = v;
+    if (!held_) board(a, v);
   }
 
   void sound(int r, uint8_t v) {
@@ -733,6 +887,7 @@ void Famicom::go(uint64_t until, W* watch) {
     if (watch) {
       if (a >= 0x8000) watch->cartridge(functionAt(a));
       else if (a < 0x2000 || a >= 0x6000) watch->read(a < 0x2000 ? a & 0x7FF : a);
+      if (board_ == 20 && a >= 0x6000 && a < 0x8000) watch->cartridge(functionAt(a));  // (a disk's program may lie there)
     }
     wild += (a >= 0x2000 && a < 0x4000 && (a & 7) != 2 && (a & 7) != 7) || (a >= 0x4018 && a < 0x4800 && !(board_ == 20 && a >= 0x4030 && a < 0x40A0));  // (the picture chip, or nothing)
     return get(a);
@@ -785,6 +940,7 @@ void Famicom::go(uint64_t until, W* watch) {
   };
 
   while (s.clock < until && !s.lost) {
+    if (turns_ && s.pc == 0xE445) turnOver();
     if (s.clock >= s.event) events();
     if (s.nmi && s.held) {
       s.held = false;  // (switched on while the picture is done already: one more instruction comes first)
@@ -952,9 +1108,9 @@ void Famicom::go(uint64_t until, W* watch) {
 
 } // namespace
 
-std::unique_ptr<ChipMachine> famicomDisk(std::shared_ptr<const std::vector<uint8_t>> disk, const std::vector<uint8_t>& bios) {
+std::unique_ptr<ChipMachine> famicomDisk(std::shared_ptr<const std::vector<uint8_t>> disk, const std::vector<uint8_t>& bios, bool turns) {
   if (!disk || disk->size() < 65500 || bios.size() != 0x2000) return nullptr;
-  auto machine = std::make_unique<Famicom>(std::move(disk), bios);
+  auto machine = std::make_unique<Famicom>(std::move(disk), bios, turns);
   if (!machine->good()) return nullptr;
   return machine;
 }
