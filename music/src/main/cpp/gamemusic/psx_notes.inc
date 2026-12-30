@@ -235,7 +235,7 @@ bool seqNotes(const std::vector<uint8_t>& d, const SeqPart& part, Ps2Score* s, s
   struct Loop { size_t at; uint32_t tick; int left; };
   std::vector<Loop> loops;
   bool counting = false;  // the next "6" says how often
-  int asked = -1, what = -1;
+  int asked = -1, what = -1, again = 0;
   const auto put = [&](Event::Kind kind, int channel, double value, int a = 0, int b = 0) {
     if (!s) return;
     Event e;
@@ -253,7 +253,8 @@ bool seqNotes(const std::vector<uint8_t>& d, const SeqPart& part, Ps2Score* s, s
     for (int c = 0; c < 16; ++c) {
       const uint8_t* b = &d[0x10 + size_t(c) * 16];
       if (b[2] < 128) put(Event::Program, c, b[2]);
-      put(Event::Volume, c, b[3] & 127), put(Event::Pan, c, b[4] & 127);
+      put(Event::Volume, c, b[3] & 127), put(Event::Pan, c, b[4] & 127), put(Event::Bend, c, (b[10] - 64) / 64.0);
+      put(Event::SwayDepth, c, b[9] & 127), put(Event::Sway, c, b[12] & 127);
     }
   }
   int64_t loopFrom = -1, loopTo = -1;
@@ -294,6 +295,25 @@ bool seqNotes(const std::vector<uint8_t>& d, const SeqPart& part, Ps2Score* s, s
         const int control = next(), value = next();
         if ((control | value) & 128) return false;
         if (control == 99) asked = value;
+        if (part.plain) {
+          // (The Legend of Dragoon: a part again as often as 98 or 6 said, 127 for ever; its own vibrato.)
+          if (control == 1) put(Event::SwayDepth, channel, value);
+          else if (control == 2) put(Event::Sway, channel, value);
+          else if (control == 6 || control == 98) again = value;
+          else if (control == 99 && value == 20) loops.assign(1, {p, tick, 0});
+          else if (control == 99 && value == 30 && !loops.empty()) {
+            Loop& loop = loops.back();
+            if (again == 127) {
+              if (tick > loop.tick) loopFrom = loop.tick, loopTo = tick, over = true;
+              loops.clear();
+            } else if (loop.left < again && tick > loop.tick) {
+              ++loop.left, p = loop.at;
+            } else {
+              loops.clear();
+            }
+          }
+          if (control != 7 && control != 10 && control != 64) break;
+        }
         if (control == 7) put(Event::Volume, channel, value);
         else if (control == 10) put(Event::Pan, channel, value);
         else if (control == 11) put(Event::Expression, channel, value);
@@ -326,7 +346,9 @@ bool seqNotes(const std::vector<uint8_t>& d, const SeqPart& part, Ps2Score* s, s
         break;
       }
       case 0xC0: put(Event::Program, channel, next() & 127); break;
-      case 0xE0: { const int low = next(), high = next(); put(Event::Bend, channel, ((low & 127) + (high & 127) * 128 - 8192) / 8192.0); break; }
+      case 0xE0: {
+        if (part.plain) { put(Event::Bend, channel, (next() - 64) / 64.0); break; }
+        const int low = next(), high = next(); put(Event::Bend, channel, ((low & 127) + (high & 127) * 128 - 8192) / 8192.0); break; }
       case 0xF0: {
         const int kind = b == 0xFF ? next() : -1;
         if (kind == 0x2F) { over = true; break; }
@@ -528,22 +550,36 @@ bool sonyShd(Ps2Score& score, const std::vector<uint8_t>& d, std::vector<uint8_t
     const uint32_t offset = u16(d, at + 2 + size_t(i) * 2);
     if (offset == 0xFFFF || at + offset + 24 > d.size()) continue;
     const uint8_t* p = &d[at + offset];
-    for (int k = 0; k <= p[0] && at + offset + 24 + size_t(k) * 16 <= d.size(); ++k) {
+    // 255: a sound for every key from one on (their number stands apart); 128 more: all the tones that have the key; else the first of them.
+    const bool each = p[0] == 0xFF, all = p[0] & 128;
+    std::array<bool, 128> taken{};
+    for (int k = 0; k <= (each ? std::min<int>(p[7], 127) : p[0] & 127) && at + offset + 24 + size_t(k) * 16 <= d.size(); ++k) {
       const uint8_t* t = p + 8 + k * 16;
       Tone tone;
       tone.keyLow = t[0] & 127, tone.keyHigh = t[1] & 127;
       tone.sound = uint32_t(t[4] | t[5] << 8) * 8;
-      tone.root = (t[2] & 127) - int8_t(t[3]) / 100.0 - 12 * std::log2(44100.0 / kRate);
+      tone.root = (t[2] & 127) - int8_t(t[3]) / 16.0 - 12 * std::log2(44100.0 / kRate);
       tone.adsr1 = uint16_t(t[6] | t[7] << 8), tone.adsr2 = uint16_t(t[8] | t[9] << 8);
-      tone.volume = float(p[1] / 127.0 * t[11] / 127.0);
+      tone.volume = float(p[1] / 128.0 * t[11] / 128.0);
       tone.pan = t[12] & 127, tone.panAlso = p[2] & 127;
-      tone.bendUp = tone.bendDown = t[13] ? t[13] & 127 : p[4] & 127;
+      tone.bendUp = tone.bendDown = t[15] & 16 ? p[4] & 127 : t[13] & 127;
+      tone.sways = t[15] & 32;
       tone.echo = t[15] & 128 ? 2 : 0;
-      if (tone.sound < body.size() && tone.keyLow <= tone.keyHigh) score.instruments[size_t(i)].push_back(tone);
+      if (each) tone.keyLow = tone.keyHigh = std::min(127, p[6] + k);
+      if (tone.sound >= body.size() || tone.keyLow > tone.keyHigh) continue;
+      if (all || each) { score.instruments[size_t(i)].push_back(tone); continue; }
+      for (int key = tone.keyLow, high = tone.keyHigh; key <= high; ++key) {
+        if (taken[size_t(key)]) continue;
+        tone.keyLow = key;
+        while (key <= high && !taken[size_t(key)]) taken[size_t(key++)] = true;
+        tone.keyHigh = key - 1;
+        score.instruments[size_t(i)].push_back(tone);
+      }
     }
   }
+  if (const uint32_t ramp = u32(d, 20); ramp >= 0x20 && size_t(ramp) + 130 <= d.size()) score.ramp.assign(d.begin() + ramp + 2, d.begin() + ramp + 130);
   score.body = std::move(body);
-  score.law = 's', score.chip = 44100;
+  score.law = 'd', score.chip = 44100, score.echoKind = 3, score.echoDepth = 48;
   score.echoKind = 5, score.echoDepth = 40;
   return true;
 }

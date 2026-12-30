@@ -248,6 +248,9 @@ public:
       if (i == 9 || i == 13) continue;
       say(i, i == 0 || i == 4 || i == 0x0C ? (s.apu[i] & 0xC0) | 0x30 : i == 8 ? 0x80 : i == 0x11 ? s.apu[i] & 0x7F : s.apu[i]);
     }
+    // (For the song's file alone, from kStood on: how loud the voices really stand. The search takes a voice for silent until the
+    // song itself says how loud it is.)
+    for (const int i : {0, 4, 8, 12}) out.push_back({0, uint16_t(kStood | i), s.apu[i]});
     if (board_ == 20) {
       // The Disk System's own voice: its wave first (written while 4089 allows it), then how it stands.
       const uint8_t* d = s.disk.sound;
@@ -315,7 +318,12 @@ public:
     return !(r[0x15] & 0x1F) && (board_ != 20 || (r[0x1A] & 0x80) || !((r[0x1A] & 15) << 8 | r[0x19]));
   }
 
-  std::vector<uint8_t> vgm(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop) const override {
+  std::vector<uint8_t> vgm(const std::vector<ChipWrite>& before, const std::vector<ChipWrite>& played, uint64_t from, uint64_t until, uint64_t loop) const override {
+    // Some games say how loud a voice is only once, when the console is switched on (Arkista's Ring its triangle, The Chessmaster
+    // its pulses): such a voice was missing. Where a song uses one without saying it, or says it late, it is as loud as it stood.
+    std::vector<ChipWrite> standing;
+    const std::vector<ChipWrite> writes = asLoudAsItStood(before, played, from, clocksASecond(), standing,
+        [](int where) { return where < 0x10 && (where & 3) >= 2 ? where >> 2 : -1; }, [](int where) { return where < 0x10 && !(where & 3) ? where >> 2 : -1; });
     // Spoken words and drums come out of the cartridge: those parts go into the file as they are needed.
     uint32_t bank[4] = {};
     uint8_t at = 0, length = 0;

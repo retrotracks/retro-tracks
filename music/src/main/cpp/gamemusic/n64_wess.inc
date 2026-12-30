@@ -148,7 +148,7 @@ bool wessTrack(const uint8_t* d, size_t size, size_t head, int channel, Sequence
         if (const auto was = passed.find(to); was != passed.end() && was->second.second < tick) {
           // Round for ever from there.
           while (!open.empty()) end(open.begin()->first);
-          put(Event::Jump, 0, 0, uint32_t(was->second.first)), out.back().left = 255;
+          put(Event::Jump, 0, 0, uint32_t(was->second.first)), out.back().round = tick - was->second.second, out.back().left = 255;
           looped = true;
         }
         jump = to;

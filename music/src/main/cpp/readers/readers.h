@@ -277,10 +277,10 @@ int64_t eaWalk(Source& file, int64_t at, int64_t end, EaWalk& walk, size_t most 
 bool eaList(const std::string& path);
 // The whole disc as a file: "@disc" (for games that keep their data outside the list of files).
 inline const char* const kWholeDisc = "@disc";
-// A PlayStation 1 song kept as notes: v Sony's, h its later kind, k Square's, t Konami's with several banks, c Sony's as Resident Evil 3 squeezes it, d as Dino Crisis has it, e Parasite Eve II's, w Sony's, packed (Wild Arms), m Metal Gear Solid's, b HeartBeat's.
+// A PlayStation 1 song kept as notes: v Sony's, h its later kind, k Square's, t Konami's with several banks, c Sony's as Resident Evil 3 squeezes it, d as Dino Crisis has it, e Parasite Eve II's, w Sony's, packed (Wild Arms), m Metal Gear Solid's, b HeartBeat's, o Threads of Fate's, r Crash Team Racing's.
 inline bool psxNotes(const std::string& path) {
   const size_t at = path.find("/@score~notes~");
-  return at != std::string::npos && at + 14 < path.size() && std::string("vhktbcdewm").find(path[at + 14]) != std::string::npos;
+  return at != std::string::npos && at + 14 < path.size() && std::string("vhktbcdewmxyor").find(path[at + 14]) != std::string::npos;
 }
 
 // --- Discs of tracks -----------------------------------------------------------------------------------------------

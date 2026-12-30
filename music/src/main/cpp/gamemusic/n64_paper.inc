@@ -313,7 +313,7 @@ void paper(N64Rom& rom) {
           // (Whatever sounds past the end belongs to the next turn.)
           while (!to.empty() && to.back().tick >= start) to.pop_back();
           Event j;
-          j.tick = start, j.kind = Event::Jump, j.channel = uint8_t(i), j.value = uint32_t(first), j.left = 255;
+          j.tick = start, j.kind = Event::Jump, j.channel = uint8_t(i), j.value = uint32_t(first), j.round = start - back, j.left = 255;
           if (first < to.size()) to.push_back(j);
         }
         Event last;

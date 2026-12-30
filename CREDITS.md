@@ -40,8 +40,11 @@ work of many others. What follows is in the app, with its licence and what was c
   or later, with thanks to Maxton and LocalH) does, its method rewritten in C++. No key is part of Retro Tracks.
 - **SGDK** (https://github.com/Stephane-D/SGDK), MIT, by Stephane Dallongeville: its converter shows how the songs of homebrew
   Genesis games (XGM) are laid out. The reader for them is ours.
-- PlayStation 2 songs kept as notes: Retro Tracks' own player, written with what **VGMTrans**
+- PlayStation and PlayStation 2 songs kept as notes: Retro Tracks' own player, written with what **VGMTrans**
   (https://github.com/vgmtrans/vgmtrans, zlib licence) and **OpenGOAL** (https://github.com/open-goal/jak-project) found out.
+  For the games of Square's driver family also **xenogears-ex-machina** (https://github.com/brianblakely/xenogears-ex-machina, Brian Blakely, MIT licence).
+  How two more games lay out their songs was learned from the descriptions in **CTR-tools** (https://github.com/DCxDemo/CTR-tools)
+  and **CTR-ModSDK** (https://github.com/CTR-tools/CTR-ModSDK). None of their code is used.
   OpenGOAL's ISC licence reads:
 
       Copyright (c) 2020-2026 OpenGOAL Team
@@ -57,6 +60,8 @@ work of many others. What follows is in the app, with its licence and what was c
 
 Most real song names come from people who listened and wrote them down over many years, above all the communities of
 **Zophar's Domain** (https://www.zophar.net) and **VGMRips** (https://vgmrips.net). Thank you.
+The CD tracks' titles of many disc games come from **MusicBrainz** (https://musicbrainz.org), whose core data is in the
+public domain (CC0). Thank you.
 
 ## The app
 

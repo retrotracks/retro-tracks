@@ -49,7 +49,7 @@ int64_t akaoEffects(const std::vector<uint8_t>& d) {
 int akaoCount(const std::vector<uint8_t>& d) { return int(u32(d, 0x1C) > u32(d, 0x18) ? u32(d, 0x1C) - u32(d, 0x18) : 128 - u32(d, 0x18)); }  // (of the older kind)
 int64_t akaoSize(const std::vector<uint8_t>& d) {
   const int kind = akaoKind(d);
-  if (kind == 3 || kind == 5) return int64_t(u16(d, 6)) + (kind == 5 ? 0x20 : 0x10);
+  if (kind == 3 || kind == 5) return int64_t(u16(d, 6)) + 0x10;
   if (kind == 4) return 0x40 + int64_t(akaoCount(d)) * 64 + u32(d, 0x14);
   return kind == 1 ? int64_t(u16(d, 6)) : kind == 2 ? 0x40 + int64_t(u32(d, 0x1C)) * 16 + u32(d, 0x14) : 0;
 }
@@ -122,6 +122,7 @@ struct AkaoTrack {
   int version = 3;
   double clock = 240;  // how often a second the driver counts (its timer: 17,640; in Final Fantasy VII 17,361)
   std::map<size_t, int>* kits = nullptr;  // older songs: a drum kit is told by its place; the number it gets here
+  std::map<size_t, int>* splits = nullptr;  // version 2: instruments spread over the keys, told by their place too
   int why = 0;                            // what could not be read
   uint32_t wider = 0;                     // which of the wider orders it has
   // The game's sound effects a song sets off (Chrono Cross's "Life" has its bells so), as loud and where the track is then.
@@ -146,7 +147,7 @@ struct AkaoTrack {
     static constexpr int8_t kBytes[0x50] = {-1, 1, 1, 1, 2, 1, 0, 0, 1, 2, 1, 2, 1, 1, 1, 1, 2, 1, 1, 0, 3, 1, 0, 1, 3, 1, 0, 1, 2, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0,
                                             0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0, 1, 2, 2, 2, 1, 1, 1, -1, 2, 2, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     static constexpr int8_t kMore[0x20] = {2, 3, 2, 3, 0, 0, 2, 3, 3, 3, 1, 1, 0, 0, 2, 0, 1, 0, 2, 0, 1, 2, 2, -1, -1, 3, 0, 0, 1, 0, 0, 0};
-    if (op == (version == 2 ? 0xFC : 0xFE)) return more < 0x20 && kMore[more] >= 0 ? kMore[more] + (version == 2 && more == 4 ? 3 : version == 2 && more == 0x0B ? 2 : 1) : -1;
+    if (op == (version == 2 ? 0xFC : 0xFE)) return more < 0x20 && kMore[more] >= 0 ? kMore[more] + (version == 2 && more == 4 ? 3 : version == 2 && (more == 0x0B || more == 0x14) ? 2 : 1) : -1;
     return op >= 0xA0 && op < 0xF0 ? kBytes[op - 0xA0] : -1;
   }
   // Is the next thing to sound a tie? (What stands before it, a change of loudness say, does not end the note.)
@@ -360,7 +361,13 @@ struct AkaoTrack {
             case 0x11: break;
             case 0x12: { int over = byte(); if (!over) over = 256; const int v = byte() & 127; sets(loud, v, uint32_t(over)), put(Event::Volume, v, uint32_t(over)); break; }
             case 0x13: case 0x1A: case 0x1B: break;
-            case 0x14: put(Event::Program, kSplit + (byte() & 15)), put(Event::Shape, -1, 0, 0, 255); break;
+            case 0x14: {
+              int number = 0;
+              if (version == 2) { const size_t at = jump(); if (splits) number = splits->emplace(at, int(splits->size()) & 15).first->second; }
+              else number = byte() & 15;
+              put(Event::Program, kSplit + number), put(Event::Shape, -1, 0, 0, 255);
+              break;
+            }
             case 0x15: case 0x16: byte(), byte(); break;
             case 0x19: byte(), byte(); if (version == 3) byte(); break;
             case 0x1C: byte(); break;
@@ -511,19 +518,22 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
     if (release) t.adsr2 = uint16_t((t.adsr2 & 0xFFE0) | (release & 31));
     (void)kind;
   };
+  const auto regions = [&](size_t p, size_t number) {
+    for (int n = 0; p + 8 <= d.size() && n < 128 && (u32(d, p) || u32(d, p + 4)) && (version == 3 || d[p] < 0x80); p += 8, ++n) {
+      if (!table[d[p]].there || d[p + 1] > d[p + 2]) continue;
+      Tone t = tone(d[p]);
+      t.keyLow = d[p + 1], t.keyHigh = std::min<int>(d[p + 2], 127);  // (0xB3: no end)
+      shaped(t, d[p + 3], d[p + 4], d[p + 5], d[p + 6]);
+      t.volume = d[p + 7] ? d[p + 7] / 128.f : 1.f;
+      s.instruments[size_t(kSplit) + number].push_back(t);
+    }
+  };
   if (const uint32_t split = version == 3 ? u32(d, 0x30) : 0) {
     const size_t at = 0x30 + size_t(split);
     for (size_t i = 0; i < 16 && at + i * 2 + 2 <= d.size(); ++i) {
       const int offset = u16(d, at + i * 2);
       if (offset == 0xFFFF) continue;
-      for (size_t p = at + 32 + size_t(offset), n = 0; p + 8 <= d.size() && n < 128 && (u32(d, p) || u32(d, p + 4)); p += 8, ++n) {
-        if (!table[d[p]].there || d[p + 1] > d[p + 2]) continue;
-        Tone t = tone(d[p]);
-        t.keyLow = d[p + 1], t.keyHigh = std::min<int>(d[p + 2], 127);  // (0xB3: no end)
-        shaped(t, d[p + 3], d[p + 4], d[p + 5], d[p + 6]);
-        t.volume = d[p + 7] ? d[p + 7] / 128.f : 1.f;
-        s.instruments[size_t(kSplit) + i].push_back(t);
-      }
+      regions(at + 32 + size_t(offset), i);
     }
   }
   if (const uint32_t drums = version == 3 ? u32(d, 0x34) : 0) {
@@ -542,7 +552,7 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
     }
   }
   std::vector<size_t> tracks;
-  std::map<size_t, int> kits;
+  std::map<size_t, int> kits, splits;
   for (int i = 0, n = 0; i < 32; ++i) {
     if (!(u32(d, version == 3 ? 0x20 : 0x10) >> i & 1)) continue;
     const size_t at = (version == 3 ? 0x40 : version == 2 ? 0x20 : 0x14) + size_t(n++) * 2;
@@ -553,7 +563,7 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
   int notes = 0, wrong = 0;
   for (size_t i = 0; i < tracks.size(); ++i) {
     AkaoTrack t{d, nullptr, int(i), tracks[i], 480 * 60 * 30};
-    t.version = version, t.kits = &kits, t.clock = clock;
+    t.version = version, t.kits = &kits, t.splits = &splits, t.clock = clock;
     t.run();
     wrong += t.bad, notes += t.notes;
     if (t.loopTo > t.loopFrom && t.loopFrom >= 0) loop = std::max(loop, t.loopTo - t.loopFrom), from = std::max(from, t.loopFrom);
@@ -566,14 +576,17 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
   std::vector<AkaoTrack::Strike> strikes;
   for (size_t i = 0; i < tracks.size(); ++i) {
     AkaoTrack t{d, &s, int(i), tracks[i], stop};
-    t.version = version, t.kits = &kits, t.clock = clock, t.strikes = &strikes;
+    t.version = version, t.kits = &kits, t.splits = &splits, t.clock = clock, t.strikes = &strikes;
     t.run();
   }
-  // The older songs' drums: twelve to a kit, five bytes each (the sound, its key, how loud, where).
+  for (const auto& [at, number] : splits) if (s.instruments[size_t(kSplit) + size_t(number)].empty()) regions(at, size_t(number));
+  // The older songs' drums: twelve to a kit, five bytes each (the sound, its key, how loud, where; in version 2 one more:
+  // with echo or without).
+  const size_t each = version == 2 ? 6 : 5;
   s.instruments.resize(size_t(kDrums) + 1 + kits.size());
   for (const auto& [at, number] : kits) {
-    for (size_t key = 0; key < 12 && at + key * 5 + 5 <= d.size(); ++key) {
-      const size_t p = at + key * 5;
+    for (size_t key = 0; key < 12 && at + key * each + each <= d.size(); ++key) {
+      const size_t p = at + key * each;
       if (!u16(d, p + 2) || !table[d[p]].there) continue;
       for (int octave = 0; octave < 11; ++octave) {
         Tone t = tone(d[p]);
@@ -581,6 +594,7 @@ std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& d, const std::ve
         t.root += t.keyLow - d[p + 1];
         t.volume = u16(d, p + 2) / 32767.f, t.alone = true;
         t.pan = d[p + 4] & 127, t.placed = true;
+        if (version == 2) t.echo = d[p + 5] & 1 ? 2 : 0;
         if (t.keyLow < 128) s.instruments[size_t(kDrums) + 1 + size_t(number)].push_back(t);
       }
     }

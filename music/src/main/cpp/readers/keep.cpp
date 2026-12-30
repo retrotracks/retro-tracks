@@ -13,8 +13,10 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <set>
 
 namespace gamemusic {
 
@@ -29,6 +31,8 @@ struct Wanted {
   std::map<int64_t, int64_t> ranges;  // from, to
   std::shared_ptr<std::vector<uint8_t>> pages;
   int64_t size = 0, offset = 0;
+  std::atomic<uint64_t> reads{0};
+  uint64_t seen = 0;  // of them, when it was last asked (Recorder::others)
 
   void add(int64_t from, int64_t to) {
     std::lock_guard hold(lock);
@@ -53,6 +57,7 @@ public:
     if (!length) return true;
     if (!base_->read(offset, to, length)) return false;
     if (!paged_) wanted_->add(offset, offset + int64_t(length));
+    ++wanted_->reads;
     return true;
   }
   std::shared_ptr<std::vector<uint8_t>> pages() override {
@@ -77,7 +82,7 @@ public:
     if (path != game_->notes.end()) notes["path"] = path->second;
   }
   const char* format() const override { return game_->format(); }
-  const std::vector<Entry>& files() const override { return game_->files(); }
+  const std::vector<Entry>& files() const override { return listed = true, game_->files(); }
   std::shared_ptr<Source> image() override {
     auto all = game_->image();
     return all ? recorded(kWholeDisc, std::move(all)) : nullptr;
@@ -94,7 +99,19 @@ public:
     // then, gamemusic/n64_music.cpp.)
     return recorded(entry.path, source);
   }
+  // Was any other file read since this was last asked?
+  bool others(const std::string& path) {
+    std::lock_guard hold(lock_);
+    bool any = false;
+    for (auto& [name, w] : files_) {
+      const uint64_t now = w->reads;
+      any = any || (now != w->seen && name != path), w->seen = now;
+    }
+    return any;
+  }
   mutable std::map<std::string, std::shared_ptr<Wanted>> files_;
+  // A reader went through the game's list of files.
+  mutable std::atomic<bool> listed{false};
 
 protected:
   const Entry* findFolded(const std::string& path) const override {
@@ -400,7 +417,8 @@ uint64_t soundOf(const int16_t* block, int frames, uint64_t print) {
   return print;
 }
 
-// Plays a song from its beginning to its end (or only its first seconds); how its first seconds sound. 0 = it does not play.
+// Plays a song from its beginning to its end (or only its first seconds); how its first seconds sound, and a second further
+// on where that is quickly reached (a recorded song). 0 = it does not play.
 uint64_t hear(Container& from, const Track& track, bool all, const std::function<bool()>& more) {
   Player player(from, track, false);
   if (!player.ok()) return 0;
@@ -414,6 +432,12 @@ uint64_t hear(Container& from, const Track& track, bool all, const std::function
     if (done < first) print = soundOf(block.data(), n, print);
     done += n;
     if ((done & 0xFFFFF) < 4096 && !more()) return 0;
+  }
+  if (done >= first && track.play > 6 && player.recorded()) {
+    Player later(from, track, false);
+    later.seek(int64_t(track.play * .7 * later.sampleRate()));
+    const int n = later.render(block.data(), 4096);
+    if (n > 0) print = soundOf(block.data(), n, print);
   }
   return done ? print | 1 : 0;
 }
@@ -436,6 +460,8 @@ int keepMusic(const std::shared_ptr<Container>& game, const std::vector<Track>& 
   const std::function<bool()> stop = [&] { return !tell(reached, total); };
   const StopAsk asking(stop);
   std::vector<uint64_t> prints(tracks.size());
+  // KEEPCOUNT=1 (the PC tool): only how many songs have a file to themselves, and how many of those read another one too.
+  int counts[2] = {}, * const tally = getenv("KEEPCOUNT") ? counts : nullptr;
   for (size_t i = 0; i < tracks.size(); ++i) {
     const auto more = [&] { return step(int(i) * 3, total); };
     if (!more()) return -1;
@@ -443,6 +469,22 @@ int keepMusic(const std::shared_ptr<Container>& game, const std::vector<Track>& 
     // (A file that holds nothing but this song is taken as it is; that is quicker than playing it.)
     const Entry* e = game->find(t.file);
     const bool plain = e && t.subsong <= 1 && t.play > 0 && double(e->size) <= t.play * std::max(16000, t.sampleRate) * 1.3 + (64 << 10) && !chipSongPath(t.file) && !packFile(t.file);
+    recorder.others("");
+    if (tally) {
+      const bool there = plain && hear(recorder, t, false, more);
+      bool two = there && recorder.others(e->path);
+      if (two) {
+        // (Its head may lie there, read once. Is it still needed far into the song?)
+        Player later(recorder, t, false);
+        std::vector<int16_t> block(4096 * 2);
+        two = later.ok() && later.recorded() && later.render(block.data(), 256) > 0;
+        recorder.others("");
+        if (two) later.seek(int64_t(t.play * .85 * later.sampleRate())), later.render(block.data(), 4096), two = recorder.others(e->path);
+      }
+      tally[0] += there, tally[1] += two;
+      if (two && tally[1] <= 2) std::printf("TWO\t%s\n", t.file.c_str());
+      continue;
+    }
     if (plain) {
       if (auto source = recorder.open(*e)) {
         std::vector<uint8_t> block(size_t(1) << 20);
@@ -450,8 +492,11 @@ int keepMusic(const std::shared_ptr<Container>& game, const std::vector<Track>& 
       }
     }
     prints[i] = hear(recorder, t, !plain, more);
+    // (More than that file: its right side has one of its own, or its sound lies beside it. Then it is played after all.)
+    if (plain && prints[i] && recorder.others(e->path)) prints[i] = hear(recorder, t, true, more);
     if (!prints[i] && !more()) return -1;
   }
+  if (tally) return std::printf("KEEPCOUNT\t%d\t%d\n", tally[0], tally[1]), 0;
   const std::string unfinished = to + ".part";
   std::FILE* out = std::fopen(unfinished.c_str(), "wb");
   if (!out) return -2;
@@ -467,9 +512,25 @@ int keepMusic(const std::shared_ptr<Container>& game, const std::vector<Track>& 
   const size_t countAt = index.size();
   put32(index, 0);
   size_t number = 0;
-  for (auto& [path, w] : recorder.files_) {
-    if (!step(int(tracks.size() * 3 + tracks.size() * number++ / recorder.files_.size() / 2), total)) good = false;
+  // In the game's own order. If a reader went through its list, the names of all files come along: it may tell its songs by
+  // their places there (Super Mario Galaxy's are files of their own; with only the needed ones listed, others played).
+  struct Named { std::string path; std::shared_ptr<Wanted> w; int64_t size = 0, offset = 0; };
+  std::vector<Named> names;
+  std::set<std::string> there;
+  for (const Entry& e : game->files()) {
+    const auto known = recorder.files_.find(e.path);
+    const bool read = known != recorder.files_.end();
+    if ((read || recorder.listed) && there.insert(e.path).second) names.push_back({e.path, read ? known->second : nullptr, e.size, e.offset});
+  }
+  for (const auto& [path, w] : recorder.files_) if (!there.count(path)) names.push_back({path, w});
+  for (const auto& [path, w, size, offset] : names) {
+    if (!step(int(tracks.size() * 3 + tracks.size() * number++ / names.size() / 2), total)) good = false;
     if (!good) break;
+    if (!w) {
+      putText(index, path), put64(index, uint64_t(size)), put64(index, uint64_t(offset)), put32(index, 0);
+      ++count;
+      continue;
+    }
     if (w->pages) for (size_t p = 0; p < w->pages->size() && int64_t(p) * kUsedPage < w->size; ++p) if ((*w->pages)[p]) {
       const int64_t from = int64_t(p) * kUsedPage, end = std::min(w->size, from + kUsedPage);
       // (Pages next to each other become one; nothing in between is taken.)

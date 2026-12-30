@@ -229,7 +229,7 @@ class LibraryDb(private val context: Context) {
         private val LISTS = setOf("m3u", "cue", "gdi", "ccd")
         /** Endings that say "a game", whatever the folder is called. */
         private val ANY_GAME = setOf("nes", "fds", "sfc", "smc", "gb", "gbc", "gba", "vb", "z64", "n64", "v64", "ndd", "nds", "3ds", "cci", "rvz", "gcm", "wbfs", "wua", "wux", "nsp", "xci", "nsz", "xcz",
-            "iso", "chd", "cue", "gdi", "cso", "pbp", "pkg", "md", "gen", "sms", "gg", "sg", "32x", "pce", "ngp", "ngc", "ws", "wsc", "xiso", "zip")
+            "iso", "chd", "cue", "gdi", "cso", "pbp", "pkg", "md", "gen", "smd", "sms", "gg", "sg", "32x", "pce", "ngp", "ngc", "ws", "wsc", "xiso", "zip")
         private val DISCS = setOf("iso", "chd", "cue", "gdi", "cso", "rvz", "xci", "nsp", "pkg", "wua", "wud")
         /** Cartridge games are often kept zipped (the 32X has a few on disc as well), and so are the discs of a few consoles. */
         private fun zipped(c: ConsoleEntry) = c.extensions.none { it in DISCS } || c.id in setOf("3do", "cdi", "cd32", "cdtv", "dos", "32x")

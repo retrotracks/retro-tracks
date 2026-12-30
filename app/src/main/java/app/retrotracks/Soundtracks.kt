@@ -486,10 +486,10 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
      * elsewhere in the game than it did is found by its title and length; what was said of its old entry goes over to it.
      * Returns the marks that have a new place now.
      */
-    fun takeBack(album: Long, marks: List<SongMark>, lists: List<ListMark>): List<SongMark> {
+    fun takeBack(album: Long, marks: List<SongMark>, lists: List<ListMark>, anyCopy: Boolean = false): List<SongMark> {
         val print = printOf(album)
         // (Another copy of the same game is here and has them.)
-        if (print.isNotEmpty() && readableDatabase.rawQuery("SELECT 1 FROM albums WHERE print = ? AND id != ? AND state = 1 AND away = 0 LIMIT 1", arrayOf(print, "$album")).use { it.moveToFirst() }) return emptyList()
+        if (!anyCopy && print.isNotEmpty() && readableDatabase.rawQuery("SELECT 1 FROM albums WHERE print = ? AND id != ? AND state = 1 AND away = 0 LIMIT 1", arrayOf(print, "$album")).use { it.moveToFirst() }) return emptyList()
         class Row(val id: Long, val part: String, val file: String, val sub: Int, val title: String, val seconds: Double, val gone: Boolean, val marked: Boolean)
         val rows = readableDatabase.rawQuery("""SELECT id, part, file, sub, title, seconds, gone, name IS NOT NULL OR kind IS NOT NULL OR fav > 0 OR hidden = 1 OR plays > 0 FROM songs
             WHERE album = ? AND cut_to = 0""", arrayOf("$album")).all { Row(getLong(0), getString(1), getString(2), getInt(3), getString(4), getDouble(5), getInt(6) == 1, getInt(7) == 1) }

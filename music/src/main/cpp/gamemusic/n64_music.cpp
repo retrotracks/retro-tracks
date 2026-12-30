@@ -67,6 +67,7 @@ struct Event {
   Kind kind = End;
   uint8_t channel = 0, a = 0, b = 0;
   uint32_t value = 0;  // a note's length, a tempo, where a jump goes
+  uint32_t round = 0;  // a jump: how long its loop is. (The first event after the loop's start may come late: a rest.)
   uint8_t count = 0, left = 0;  // a jump's turns; left 255: for ever
 };
 
@@ -104,10 +105,11 @@ public:
   bool read(std::vector<Event>& out, int& notes) {
     uint32_t tick = 0;
     int status = 0;
-    std::vector<std::pair<size_t, uint32_t>> places;  // where each event starts, for the loops
+    struct Place { size_t at; uint32_t event, tick; };
+    std::vector<Place> places;  // where each event starts (its rest first), and when that is: for the loops
     while (true) {
       if (broken_ || p_ > size_ || out.size() > 400000) return false;
-      if (left_ == 0) places.emplace_back(p_, uint32_t(out.size()));
+      if (left_ == 0) places.push_back({p_, uint32_t(out.size()), tick});
       tick += length();
       int c = byte();
       if (broken_ || tick > 60000000) return false;
@@ -137,9 +139,9 @@ public:
           p_ += 6;
           if (back > p_) return false;
           const size_t target = p_ - back;
-          auto at = std::lower_bound(places.begin(), places.end(), std::make_pair(target, uint32_t(0)));
+          auto at = std::lower_bound(places.begin(), places.end(), target, [](const Place& x, size_t to) { return x.at < to; });
           if (at == places.end()) return false;
-          e.value = at->second;
+          e.value = at->event, e.round = tick - at->tick;
         } else {
           return false;
         }
@@ -322,6 +324,7 @@ struct N64Rom {
   std::vector<N64Stream> streams;
   EchoShape echo;
   std::string way, found;  // how its music is kept, and where (n64Found)
+  std::map<int, size_t> wanted;  // what the database says of it: which sample set each song has, by the song's number
   bool hal = false;  // HAL's player: controls 22 and 25 are the echo and a second volume, and an instrument leaves its channel's volume alone
   bool trackChannels = false;  // each track has its own volume, instrument and so on (Banjo-Tooie's 32)
   bool konami = false;  // Konami's songs: an instrument's volume and place are in its sounds
@@ -925,7 +928,7 @@ bool konami(N64Rom& rom, std::vector<Bank>& banks) {
         while (to < t.events.size() && int64_t(t.events[to].tick) < t.loopFrom) ++to;
         if (to < t.events.size()) {
           Event j;
-          j.tick = t.end, j.kind = Event::Jump, j.channel = uint8_t(i), j.value = uint32_t(to), j.left = 255;
+          j.tick = t.end, j.kind = Event::Jump, j.channel = uint8_t(i), j.value = uint32_t(to), j.round = uint32_t(t.end - t.loopFrom), j.left = 255;
           t.events.push_back(j);
         }
       }
@@ -2352,7 +2355,7 @@ struct EadMachine {
       mark.tick = uint32_t(from), mark.kind = Event::Control, mark.a = 3, mark.b = 0;
       list.insert(list.begin() + ptrdiff_t(first), mark);
       Event jump;
-      jump.tick = uint32_t(to), jump.kind = Event::Jump, jump.value = uint32_t(first), jump.left = 255;
+      jump.tick = uint32_t(to), jump.kind = Event::Jump, jump.value = uint32_t(first), jump.round = uint32_t(to - from), jump.left = 255;
       list.push_back(jump);
     }
     (void)end;
@@ -3300,6 +3303,214 @@ std::vector<MusWaves> musSets(const N64Rom& rom) {
   return sets;
 }
 
+// How long one wave of a sample lasts, in samples; 0 when it has no pitch.
+double musPeriod(const std::vector<int16_t>& pcm, bool loops, size_t loopStart) {
+  constexpr int kWindow = 1024, kMost = 600;
+  if (int(pcm.size()) < kWindow + kMost + 64) return 0;
+  const size_t last = pcm.size() - kWindow - kMost, at = loops ? std::min<size_t>(loopStart, last) : last / 3;
+  const int16_t* x = pcm.data() + at;
+  double sum = 0, power = 0;
+  for (int k = 0; k < kWindow; ++k) power += double(x[k]) * x[k];
+  if (power < 5e7) return 0;
+  std::vector<double> d(size_t(kMost) + 1);
+  for (int lag = 1; lag <= kMost; ++lag) {
+    double all = 0;
+    for (int k = 0; k < kWindow; ++k) { const double e = double(x[k]) - x[k + lag]; all += e * e; }
+    sum += all, d[size_t(lag)] = all * lag / std::max(sum, 1.0);
+  }
+  for (int lag = 8; lag < kMost; ++lag) {
+    if (d[size_t(lag)] >= 0.15 || d[size_t(lag)] > d[size_t(lag) + 1]) continue;
+    const double a = d[size_t(lag) - 1], b = d[size_t(lag)], c = d[size_t(lag) + 1];
+    return a - 2 * b + c > 1e-9 ? lag + 0.5 * (a - c) / (a - 2 * b + c) : lag;
+  }
+  return 0;
+}
+
+// A song as it was read, before its instruments are known.
+struct MusFound {
+  size_t number = 0;                   // which of the songs
+  Sequence notes;
+  std::map<MusProgram, int> programs;  // what it asks for, and the program number that got
+  std::map<int, double> suits;         // the sets that have every sample it asks for, and how well each one suits
+};
+
+// How well a sample set suits a song: what each sign says, 0 to 1.
+struct MusSigns {
+  double reach = 1;  // of its notes, how many play their sample no faster than the console can (twice)
+  double hold = 1;   // of the time they last, how much the samples can sound (they go round, or are long enough)
+  double drums = 1;  // of its drum strokes, how many hit a sample that does not go round
+  double clear = 1;  // of its notes, how many have a sample with a pitch
+  double tune = 1;   // how well these agree on one tuning
+};
+
+// A song's notes, each kind once: instrument, key and how long it lasts (seconds), and how often.
+struct MusNote { MusProgram program; int key; double time; int times; };
+
+std::vector<MusNote> musNotes(const MusFound& f) {
+  std::vector<MusProgram> byPlace(f.programs.size());
+  for (const auto& [program, place] : f.programs) byPlace[size_t(place)] = program;
+  double beat = 0.5;
+  std::map<std::tuple<int, int, uint32_t>, int> notes;
+  bool timed = false;
+  for (const auto& track : f.notes.tracks) {
+    int place = -1;
+    for (const Event& e : track) {
+      if (e.kind == Event::Tempo && e.value && !timed) beat = e.value / 1e6, timed = true;
+      if (e.kind == Event::Program) place = e.a;
+      if (e.kind == Event::Note && place >= 0 && size_t(place) < byPlace.size()) ++notes[{place, e.a, e.value}];
+    }
+  }
+  std::vector<MusNote> out;
+  for (const auto& [note, times] : notes) out.push_back({byPlace[size_t(std::get<0>(note))], std::get<1>(note), std::get<2>(note) * beat / 48, times});
+  return out;
+}
+
+template <class Period>
+MusSigns musSigns(const std::vector<MusNote>& notes, const MusWaves& set, int rate, Period&& period) {
+  double lasts = 0, sounds = 0, strokes = 0, single = 0, all = 0, near = 0, pitched = 0, re = 0, im = 0;
+  for (const auto& [program, key, time, times] : notes) {
+    const auto& [which, shape, pan] = program;
+    const Wave& w = set.waves[size_t(which)];
+    if (pan >= 0) { strokes += times, single += w.loops ? 0 : times; continue; }
+    const double speed = std::pow(2.0, (key - 24 + set.base[size_t(which)] + set.fine[size_t(which)] / 100.0 - 48) / 12);
+    const double has = w.loops ? time : double(w.plain ? w.length / 2 : w.length / 9 * 16) / (rate * speed);
+    lasts += times * time, sounds += times * std::min(time, has), all += times, near += speed < 2.02 ? times : 0;
+    if (const double one = period(which); one > 0) {
+      const double turn = 12 * std::log2(rate * speed / one / 440) * 2 * kPi;
+      pitched += times, re += times * std::cos(turn), im += times * std::sin(turn);
+    }
+  }
+  MusSigns s;
+  if (lasts > 0) s.hold = sounds / lasts;
+  if (strokes > 0) s.drums = single / strokes;
+  if (all > 0) s.reach = near / all, s.clear = pitched / all;
+  if (pitched > 0) s.tune = std::sqrt(re * re + im * im) / pitched;
+  return s;
+}
+
+// Which sample set each song was written for. A game may have many: the sound effects' (whose samples answer to the same
+// numbers), one for every place of the game, one a song. Each song asks for its samples by number only, so that all sets with
+// enough samples would do. Weighed against recordings of sixteen games' soundtracks (docs/soundtrack-methods.md): how the
+// notes suit the samples; how much of a set the game's songs use at all; the set in front of the song (or behind it), where
+// the two take turns in the cartridge; and what the other songs choose.
+std::vector<int> musChoose(N64Rom& rom, const std::vector<MusWaves>& sets, const std::vector<MusSong>& songs, std::vector<MusFound>& found, int rate) {
+  const size_t count = sets.size();
+  std::map<std::pair<int, int>, double> periods;  // by set and sample
+  auto period = [&](int set, int which) {
+    const auto [it, fresh] = periods.try_emplace({set, which}, 0.0);
+    if (fresh) {
+      Wave w = sets[size_t(set)].waves[size_t(which)];
+      Bank b;
+      b.samplesAt = sets[size_t(set)].data;
+      w.length = std::min<uint32_t>(w.length, w.plain ? 40000 : 11250);
+      rom.decode(b, w);
+      it->second = musPeriod(w.pcm, w.loops, w.loopStart);
+    }
+    return it->second;
+  };
+  std::vector<size_t> place(count), order(count), real(count);
+  std::vector<std::set<int>> asked(count);
+  for (size_t k = 0; k < count; ++k) {
+    place[k] = rom.source(sets[k].ptr), order[k] = k;
+    for (const Wave& w : sets[k].waves) real[k] += w.length > 0;
+  }
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return place[a] < place[b]; });
+  for (MusFound& f : found) {
+    for (size_t k = 0; k < count; ++k) {
+      const bool fits = std::all_of(f.programs.begin(), f.programs.end(), [&](const auto& p) {
+        const int which = std::get<0>(p.first);
+        return which >= 0 && size_t(which) < sets[k].waves.size() && sets[k].waves[size_t(which)].length;
+      });
+      if (!fits) continue;
+      f.suits[int(k)] = 0;
+      for (const auto& [program, number] : f.programs) asked[k].insert(std::get<0>(program));
+    }
+  }
+  std::vector<int> nearest(found.size(), -1), chosen = nearest, side[2] = {nearest, nearest};
+  for (size_t i = 0; i < found.size(); ++i) {
+    const size_t at = rom.source(songs[found[i].number].where);
+    size_t away = SIZE_MAX;
+    for (const auto& [k, suit] : found[i].suits) if (const size_t apart = place[size_t(k)] > at ? place[size_t(k)] - at : at - place[size_t(k)]; apart < away) nearest[i] = k, away = apart;
+  }
+  // The database knows better: the set each song was checked with.
+  if (!rom.wanted.empty() && !std::getenv("N64SET")) {
+    for (size_t i = 0; i < found.size(); ++i) {
+      chosen[i] = nearest[i];
+      const auto wanted = rom.wanted.find(int(found[i].number));
+      if (wanted != rom.wanted.end()) for (const auto& [k, suit] : found[i].suits) if (sets[size_t(k)].ptr == wanted->second) chosen[i] = k;
+    }
+    return chosen;
+  }
+  // Songs and sets taking turns: every song has its set right in front of it, or right behind.
+  std::pair<size_t, size_t> turns[2] = {};
+  for (int way = 0; way < 2; ++way) {
+    std::set<int> different;
+    for (size_t i = 0; i < found.size(); ++i) {
+      const size_t at = rom.source(songs[found[i].number].where);
+      for (size_t k : order) {
+        if (way == 0 && place[k] < at) side[0][i] = int(k);
+        if (way == 1 && place[k] > at && side[1][i] < 0) side[1][i] = int(k);
+      }
+      if (side[way][i] >= 0 && found[i].suits.count(side[way][i])) ++turns[way].first, different.insert(side[way][i]);
+    }
+    turns[way].second = different.size();
+  }
+  const int way = turns[1] > turns[0];
+  const bool taking = turns[way].second >= 3 && turns[way].second * 4 >= found.size();
+  auto nextTo = [&](size_t i, int k) { return side[way][i] == k || (side[1 - way][i] == k && !found[i].suits.count(side[way][i])); };
+  for (size_t i = 0; i < found.size(); ++i) {
+    MusFound& f = found[i];
+    if (f.suits.size() < 2) continue;
+    std::set<int> own;
+    for (const auto& [program, number] : f.programs) own.insert(std::get<0>(program));
+    const std::vector<MusNote> notes = musNotes(f);
+    for (auto& [k, suit] : f.suits) {
+      const MusSigns s = musSigns(notes, sets[size_t(k)], rate, [&, set = k](int which) { return period(set, which); });
+      const double size = double(sets[size_t(k)].waves.size());
+      suit = 4 * std::max(0.0, 1 - 5 * (1 - s.reach)) + 2 * s.hold + s.drums + s.tune * std::min(1.0, 4 * s.clear) +
+             1.5 * std::min(1.0, double(asked[size_t(k)].size()) / double(std::max<size_t>(1, real[size_t(k)]))) + double(own.size()) / size * std::min(1.0, size / 8) +
+             (taking && nextTo(i, k) ? 2.5 : 0) + (nearest[i] == k ? 0.2 : 0);
+      if (std::getenv("N64DEBUG")) std::fprintf(stderr, "SUITS song %zu set %d@%zx reach %.2f hold %.2f drums %.2f clear %.2f tune %.2f: %.2f\n", f.number + 1, k, sets[size_t(k)].ptr, s.reach, s.hold, s.drums, s.clear, s.tune, suit);
+    }
+  }
+  // The songs decide together: a set that suits many of them is likelier for the next one too. (Not where each has its own.)
+  std::vector<double> share(count, 1.0 / double(count));
+  auto weigh = [&](const MusFound& f, int k, double most) { return share[size_t(k)] * std::exp(5 * (f.suits.at(k) - most)); };
+  for (int round = 0; round <= 10; ++round) {
+    std::vector<double> next(count, 0.02);
+    double total = 0;
+    for (size_t i = 0; i < found.size(); ++i) {
+      const MusFound& f = found[i];
+      double most = -1, all = 0, best = -1;
+      for (const auto& [k, suit] : f.suits) most = std::max(most, suit);
+      for (const auto& [k, suit] : f.suits) {
+        const double w = weigh(f, k, most);
+        all += w;
+        if (w > best) best = w, chosen[i] = k;
+      }
+      for (const auto& [k, suit] : f.suits) next[size_t(k)] += weigh(f, k, most) / all;
+    }
+    if (taking) break;
+    for (double v : next) total += v;
+    for (size_t k = 0; k < count; ++k) share[k] = next[k] / total;
+  }
+  if (const char* ask = std::getenv("N64SET")) {  // (for tests: "nearest", or a set's number)
+    for (size_t i = 0; i < found.size(); ++i) {
+      if (ask[0] == 'n') chosen[i] = nearest[i];
+      else if (ask[0] >= '0' && ask[0] <= '9') chosen[i] = found[i].suits.count(std::atoi(ask)) ? std::atoi(ask) : -1;
+    }
+  }
+  if (std::getenv("N64DEBUG")) {
+    if (taking) std::fprintf(stderr, "TURNS the set %s\n", way ? "behind" : "in front");
+    for (size_t i = 0; i < found.size(); ++i) {
+      std::fprintf(stderr, "CHOICE song %zu at %zx: set %d", found[i].number + 1, songs[found[i].number].where, chosen[i]);
+      if (chosen[i] >= 0) std::fprintf(stderr, "@%zx", sets[size_t(chosen[i])].ptr);
+      std::fprintf(stderr, " of %zu%s\n", found[i].suits.size(), chosen[i] != nearest[i] ? " CHANGED" : "");
+    }
+  }
+  return chosen;
+}
+
 void libmusIn(N64Rom& rom) {
   const uint8_t* d = rom.at(0);
   const size_t size = rom.size();
@@ -3358,6 +3569,7 @@ void libmusIn(N64Rom& rom) {
   if (songs.empty()) return;
   const int rate = musRate(rom);
   if (std::getenv("N64DEBUG")) std::fprintf(stderr, "rate %d\n", rate);
+  std::vector<MusFound> found;
   for (size_t number = 0; number < songs.size(); ++number) {
     const MusSong& s = songs[number];
     std::map<MusProgram, int> programs;
@@ -3388,7 +3600,7 @@ void libmusIn(N64Rom& rom) {
         size_t to = 0;
         while (to < merged.size() && int64_t(merged[to].tick) < t.loopFrom) ++to;
         Event j;
-        j.tick = t.end, j.kind = Event::Jump, j.channel = uint8_t(channel), j.value = uint32_t(to), j.left = 255;
+        j.tick = t.end, j.kind = Event::Jump, j.channel = uint8_t(channel), j.value = uint32_t(to), j.round = uint32_t(t.end - t.loopFrom), j.left = 255;
         if (to < merged.size()) merged.push_back(j);
       }
       Event last;
@@ -3412,18 +3624,14 @@ void libmusIn(N64Rom& rom) {
     for (const auto& track : q.tracks) if (!track.empty()) reach = std::max(reach, track.back().tick);
     if (notes < (reach >= 48 * 24 ? 1 : 8) || broken * 2 > int(s.tracks.size())) continue;
     q.noteCount = notes;
-    // The sample set that has every sample the song asks for (the nearest, when several do).
-    int chosen = -1;
-    size_t away = SIZE_MAX;
-    for (size_t k = 0; k < sets.size(); ++k) {
-      bool all = true;
-      for (const auto& [program, number_] : programs) {
-        const int which = std::get<0>(program);
-        all = all && which >= 0 && size_t(which) < sets[k].waves.size() && sets[k].waves[size_t(which)].length > 0;
-      }
-      const size_t set = rom.source(sets[k].ptr), song = rom.source(s.where), apart = set > song ? set - song : song - set;
-      if (all && apart < away) chosen = int(k), away = apart;
-    }
+    found.push_back({number, std::move(q), std::move(programs), {}});
+  }
+  const std::vector<int> choice = musChoose(rom, sets, songs, found, rate);
+  for (size_t i = 0; i < found.size(); ++i) {
+    const int chosen = choice[i];
+    const size_t number = found[i].number;
+    Sequence& q = found[i].notes;
+    const std::map<MusProgram, int>& programs = found[i].programs;
     if (chosen < 0) continue;
     const MusWaves& set = sets[size_t(chosen)];
     Bank bank;
@@ -3903,12 +4111,12 @@ uint64_t songsPrint(const N64Rom& rom) {
 // The parts of the cartridge (in the console's byte order, `whole`) its songs need: their samples, and what finding
 // them again takes. Found by blanking the rest 64 KB at a time (halves first) and looking again: what can go without
 // changing anything that was found, goes. All of it when that does not settle.
-std::vector<std::pair<size_t, size_t>> neededParts(const std::vector<uint8_t>& whole) {
+std::vector<std::pair<size_t, size_t>> neededParts(const std::vector<uint8_t>& whole, const std::map<int, size_t>& wanted) {
   const size_t size = whole.size();
   const std::vector<std::pair<size_t, size_t>> all = {{0, size}};
   // (The image is lent, not copied: what is found only adds to its end.)
   auto look = [&](std::vector<uint8_t>& image, N64Rom& into) {
-    into.image = std::move(image);
+    into.image = std::move(image), into.wanted = wanted;
     findSongs(into);
     image = std::move(into.image);
     image.resize(size);
@@ -3995,7 +4203,7 @@ std::vector<std::pair<size_t, size_t>> neededParts(const std::vector<uint8_t>& w
 // when it has to be read again from `image`).
 void markParts(N64Rom& rom, const std::vector<uint8_t>& whole, std::vector<uint8_t>& marks) {
   if (!rom.partsKnown) {
-    auto parts = neededParts(whole);
+    auto parts = neededParts(whole, rom.wanted);
     if (scanStopped()) return;  // (no answer: not to be remembered)
     rom.parts = std::move(parts);
     rom.partsKnown = true;
@@ -4041,7 +4249,7 @@ uint64_t printOf(Source& image) {
 
 } // namespace
 
-std::shared_ptr<N64Rom> n64Rom(Source& image) {
+std::shared_ptr<N64Rom> n64Rom(Source& image, const std::string& recipe) {
   // (Two are kept: the game that plays and the one being looked through, each with a lock of its own, so that a song never
   // waits for the look at another game.)
   struct Slot {
@@ -4076,6 +4284,14 @@ std::shared_ptr<N64Rom> n64Rom(Source& image) {
   last.reset();
   auto rom = std::make_shared<N64Rom>();
   rom->print = print;
+  // (The sets the database gives the songs of this library: "…,bank=<the set's place>+<the song's number>/…".)
+  if (recipe.rfind("libmus", 0) == 0) {
+    for (size_t at = recipe.find(",bank="); at != std::string::npos; at = recipe.find(",bank=", at + 1)) {
+      size_t set = 0;
+      int song = 0;
+      if (std::sscanf(recipe.c_str() + at, ",bank=%zx+%d/", &set, &song) == 2) rom->wanted[song] = set;
+    }
+  }
   rom->image.resize(size_t(image.size()) & ~size_t(3));
   // In pieces, so that Stop is heard while a slow archive is being unpacked.
   for (size_t at = 0; at < rom->image.size(); at += 1 << 20) {
@@ -4214,7 +4430,7 @@ struct N64Player::State : Playback {
   const Sequence* notes = nullptr;
   const Bank* bank = nullptr;
   N64Song song;
-  int rate = 22050;
+  int rate = 22050, version = 0;
   int found = 0, missing = 0;
   int64_t stopAt = -1, fadeFrom = -1, fadeSamples = 0;
   // Only counting: no sound is made.
@@ -4222,9 +4438,11 @@ struct N64Player::State : Playback {
   struct Round {
     int64_t end = 0, period = 0;
     bool done = false;
+    int notes = 0;  // that are heard in one round
   };
   std::vector<Round> rounds;
   std::vector<std::pair<int64_t, int64_t>> clock;  // (tick, sample) at every change of tempo and jump
+  std::vector<std::pair<int64_t, double>> pace;    // (tick, samples a tick), the same
 
   // (Parts are tracks where each track has its own volume, and else the channels of the notes.)
   bool heard(size_t track, int channel) const {
@@ -4326,7 +4544,7 @@ struct N64Player::State : Playback {
           case Event::Tempo:
             if (song.tempo > 0) break;
             setTempo(e.value);
-            if (measuring) clock.emplace_back(tick, produced);
+            if (measuring) clock.emplace_back(tick, produced), pace.emplace_back(tick, perTick);
             break;
           case Event::Jump: {
             const size_t self = t.next - 1;
@@ -4337,16 +4555,16 @@ struct N64Player::State : Playback {
               else --turn->second, go = true;
             }
             if (!go) break;
-            const int64_t period = int64_t(e.tick) - int64_t(list[std::min<size_t>(e.value, list.size() - 1)].tick);
+            const int64_t period = version >= 2 ? int64_t(e.round) : int64_t(e.tick) - int64_t(list[std::min<size_t>(e.value, list.size() - 1)].tick);
             // A loop in which no time passes would never end.
             if (t.jumped == tick) { t.ended = true; break; }
             t.jumped = tick;
             t.shift += period;
             t.next = e.value;
             if (measuring && e.left == 255 && !rounds[i].done) {
-              bool sounds = false;
-              for (size_t k = e.value; k < self && !sounds; ++k) sounds = list[k].kind == Event::Note && heard(i, list[k].channel);
-              rounds[i] = {tick, sounds ? period : 0, true};
+              int sounds = 0;
+              for (size_t k = e.value; k < self; ++k) sounds += list[k].kind == Event::Note && heard(i, list[k].channel);
+              rounds[i] = {tick, sounds ? period : 0, true, sounds};
             }
             break;
           }
@@ -4479,10 +4697,11 @@ void sayKeys(const Bank& bank) {
   }
 }
 
-N64Player::N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops, double fadeSeconds) : state_(std::make_unique<State>()) {
+N64Player::N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops, double fadeSeconds, int version) : state_(std::make_unique<State>()) {
   State& s = *state_;
+  s.version = version;
   if (rom && rom->musyx) {
-    s.other = std::make_unique<MusyxPlayer>(rom->musyx, song.sequence, loops, fadeSeconds), s.rate = MusyxPlayer::kRate;
+    s.other = std::make_unique<MusyxPlayer>(rom->musyx, song.sequence, loops, fadeSeconds, version), s.rate = MusyxPlayer::kRate;
     return;
   }
   if (rom && rom->h2o) {
@@ -4505,7 +4724,7 @@ N64Player::N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops
   if (loops <= 0) return;
 
   int64_t length = 0, loopStart = 0, loopEnd = 0;
-  N64Player(rom, song, 0, 0).measure(length, loopStart, loopEnd);
+  N64Player(rom, song, 0, 0, version).measure(length, loopStart, loopEnd);
   // The samples this song plays, made ready now so that playing never waits for them.
   {
     std::lock_guard<std::mutex> hold(rom->decoding);
@@ -4551,25 +4770,87 @@ void N64Player::measure(int64_t& length, int64_t& loopStart, int64_t& loopEnd) {
   if (!ok()) return;
   s.measuring = true;
   s.rounds.assign(s.tracks.size(), {});
+  const double before = s.perTick;
   const int64_t limit = int64_t(20 * 60) * s.rate;
   double exact = 0;
   while (!s.ended && s.produced < limit) {
     s.events();
     bool waiting = false;
     for (size_t i = 0; i < s.tracks.size(); ++i) waiting |= !s.tracks[i].ended && !s.rounds[i].done;
-    if (!waiting) break;
+    if (!waiting && s.version < 2) break;
     exact += s.toNext;
     s.toNext = 0;
     s.produced = int64_t(exact);
+    if (!waiting) break;  // (time and tick stand at the same moment, for sampleAt)
+  }
+  if (std::getenv("N64ROUNDS")) {
+    std::fprintf(stderr, "ROUNDS song %d:", s.song.number);
+    int tempos = 0;
+    for (size_t i = 0; i < s.notes->tracks.size(); ++i)
+      for (const Event& e : s.notes->tracks[i])
+        if (e.kind == Event::Tempo && ++tempos <= 12) std::fprintf(stderr, " [%zu@%u %.1f]", i, e.tick, 60000000.0 / e.value);
+    if (tempos > 12) std::fprintf(stderr, " [%d tempos]", tempos);
+    for (size_t i = 0; i < s.rounds.size(); ++i) {
+      if (!s.rounds[i].done) continue;
+      int notes = 0, high = 0, sum = 0, program = -1, volume = -1, most = 0;
+      uint32_t first = 0;
+      for (const Event& e : s.notes->tracks[i]) {
+        if (e.kind == Event::Note) { if (!notes++) first = e.tick; high = std::max(high, int(e.a)), sum += e.b; }
+        if (e.kind == Event::Program) program = e.a;
+        if (e.kind == Event::Control && e.a == 7) volume = e.b, most = std::max(most, volume);
+      }
+      std::fprintf(stderr, " %zu=%lld+%lld(%dn@%u p%d v%d<%d%s)", i, (long long)(s.rounds[i].end - s.rounds[i].period), (long long)s.rounds[i].period, notes, first, program, volume, most, s.heard(i, int(s.notes->tracks[i][0].channel)) ? "" : " off");
+    }
+    std::fprintf(stderr, "\n");
   }
   int64_t end = 0, period = 0;
   for (const auto& r : s.rounds) {
     if (!r.done || r.period <= 0) continue;
     period = std::max(period, r.period), end = std::max(end, r.end);
   }
+  if (period > 0 && s.version >= 2) {
+    // Not every instrument has the same loop: drops of water or a wind go round by themselves. The song's is the one most of
+    // its notes keep to. (Not a few seconds of accompaniment under a melody that takes longer.)
+    int64_t all = 0, most = 0, best = 0;
+    for (const auto& r : s.rounds) if (r.done && r.period > 0) all += r.notes;
+    for (const auto& r : s.rounds) {
+      if (!r.done || r.period <= 0) continue;
+      int64_t with = 0;
+      for (const auto& o : s.rounds) if (o.done && o.period > 0 && r.period % o.period == 0) with += o.notes;
+      if (with > most || (with == most && r.period < best)) most = with, best = r.period;
+    }
+    int64_t least = 0;
+    for (const auto& r : s.rounds) if (r.done && r.period == best) least = s.sampleAt(r.end, s.tick, s.produced) - s.sampleAt(r.end - best, s.tick, s.produced);
+    if (best > 0 && most * 3 >= all * 2 && least >= int64_t(12) * s.rate && best != period) {
+      period = best, end = 0;
+      for (const auto& r : s.rounds) if (r.done && r.period > 0 && period % r.period == 0) end = std::max(end, r.end);
+      end = std::max(end, period);
+    }
+  }
+  int64_t from = std::max<int64_t>(0, end - period);
+  if (period > 0 && s.version >= 2 && !s.pace.empty() && s.produced < limit / 2) {
+    // A tempo that is set once, a moment after the loop's start, still holds when the song comes round: the first round is longer or
+    // shorter than all others. The loop then begins where both go at the same speed from there on.
+    while (!s.ended && s.tick < end + period && s.produced < limit) {
+      s.events();
+      exact += s.toNext, s.toNext = 0, s.produced = int64_t(exact);
+    }
+    auto speed = [&](int64_t at) {
+      double v = before;
+      for (const auto& p : s.pace) if (p.first <= at) v = p.second;
+      return v;
+    };
+    std::vector<int64_t> steps{0};
+    for (const auto& p : s.pace) for (const int64_t at : {p.first - from, p.first - end}) if (at > 0 && at < period) steps.push_back(at);
+    std::sort(steps.begin(), steps.end());
+    int64_t settled = 0;
+    for (size_t i = 0; i < steps.size(); ++i)
+      if (std::abs(speed(from + steps[i]) - speed(end + steps[i])) > 1e-6 * before) settled = i + 1 < steps.size() ? steps[i + 1] : period;
+    if (settled < period && s.tick >= end + settled) from += settled, end += settled;
+  }
   if (period > 0) {
     loopEnd = s.sampleAt(end, s.tick, s.produced);
-    loopStart = s.sampleAt(std::max<int64_t>(0, end - period), s.tick, s.produced);
+    loopStart = s.sampleAt(from, s.tick, s.produced);
     length = loopEnd;
   } else {
     // (A second for the echo to die away.)

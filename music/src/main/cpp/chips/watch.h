@@ -194,6 +194,8 @@ public:
   virtual int registers() const = 0;               // how many of them may hold a number
   // Puts the place of a song into a pair of registers (in = 8 and up).
   virtual void place(uint8_t* registers, int in, int number) const { registers[(in - 7) * 2] = uint8_t(number >> 8), registers[(in - 7) * 2 + 1] = uint8_t(number); }
+  // A recipe's register 11 is a place the number is written to, named by the last pair of registers (ask() in watch.cpp).
+  virtual bool handsPlaces() const { return false; }
   // A sound program that is known by its code, whose songs are told by their place in the cartridge and are known by their
   // shape there: the function, and those places. (`in` is 8 then.) False: none.
   struct Stored { uint32_t function = 0, base = 0; std::vector<int> songs; };  // base: what A5 has to be (0: what it is)
@@ -298,6 +300,14 @@ inline int withTimer(double every, double pace) {
   const int times = pace > 0 ? int(every / pace + 0.5) : 0;
   return times >= 1 && times <= 16 && every > pace * (times - 0.05) && every < pace * (times + 0.05) ? times : 0;
 }
+
+// Some games say how loud a voice is only once, when the console is switched on (Arkista's Ring its triangle, The Chessmaster its
+// pulses): in a song that begins with every voice silent it was missing. Where a song uses a voice without saying how loud it is,
+// or says it late, it is as loud as it stood. before: how the chip stands, with the true loudness told once more as kStood | its
+// register; standing: the same without those. use, loud: which voice (0-3) a write is a pitch or the loudness of, or -1.
+constexpr int kStood = 0x2000;
+std::vector<ChipWrite> asLoudAsItStood(const std::vector<ChipWrite>& before, const std::vector<ChipWrite>& played, uint64_t from, double second,
+                                       std::vector<ChipWrite>& standing, int (*use)(int), int (*loud)(int));
 
 // `memory` may put parts of the cartridge in before a write; true = the write itself is none of the chip's.
 // `clockAt`: where the file's head names the chip's speed; `command`: how it calls a write to the chip.

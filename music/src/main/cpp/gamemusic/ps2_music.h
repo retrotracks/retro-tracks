@@ -55,6 +55,16 @@ struct GearTable { int first = 0, count = 0; uint32_t address = 0, size = 0; siz
 bool gearTable(const std::vector<uint8_t>& table, GearTable& said);
 int gearSongs(const std::vector<uint8_t>& songs);
 std::shared_ptr<Ps2Score> gearScore(const std::vector<uint8_t>& songs, int index, const std::vector<std::vector<uint8_t>>& tables);
+// PlayStation 1, Threads of Fate: a pack of instruments and a song; its sounds are the file before it.
+std::vector<uint32_t> hosaSounds(const std::vector<uint8_t>& pack);  // where each begins in that file (empty: no such pack)
+std::shared_ptr<Ps2Score> hosaScore(const std::vector<uint8_t>& pack, std::vector<uint8_t> body, size_t* used = nullptr);
+// PlayStation 1, Crash Team Racing: one file with a head, banks of sounds and song files (places from the file's beginning).
+struct HowlHead { size_t size = 0; std::vector<uint32_t> lengths, banks, songs; };
+bool howlHead(const std::vector<uint8_t>& head, HowlHead& said);  // (40 bytes are enough to learn how long it is)
+std::vector<int> howlBank(const HowlHead& head, const std::vector<uint8_t>& bank, uint32_t& size);  // its sounds, and how long it is
+struct HowlSong { std::vector<int> sounds; std::vector<size_t> songs; };
+HowlSong howlSong(const std::vector<uint8_t>& file);
+std::shared_ptr<Ps2Score> howlScore(const std::vector<uint8_t>& head, const std::vector<uint8_t>& file, int index, const std::vector<std::vector<uint8_t>>& banks, uint64_t* print = nullptr);
 // PlayStation 1, HeartBeat's own (Dragon Quest VII): a song's head (60 bytes), its banks, the song.
 struct HeartHead {
   struct Bank { int number = 0xFFFF; int64_t at = 0; uint32_t sounds = 0, tones = 0; };  // (at: behind the head's beginning)
@@ -78,6 +88,20 @@ int64_t akaoEffects(const std::vector<uint8_t>& data);  // how long a list of th
 bool akaoStrikes(const std::vector<uint8_t>& song, uint32_t& orders);  // a song that sets off some of them
 void akaoRange(const std::vector<uint8_t>& sounds, int& first, int& count);  // the numbers of the sounds in it
 std::shared_ptr<Ps2Score> akaoScore(const std::vector<uint8_t>& song, const std::vector<std::vector<uint8_t>>& collections);
+// Its other driver's ("smds": Final Fantasy Tactics, Xenogears): how long a song is (0: it is none; 128 bytes are enough),
+// its title, the numbers of the banks it plays with, and what number a bank ("wds ", "dwds"; 48 bytes) has.
+int64_t smdsSize(const std::vector<uint8_t>& song);
+std::string smdsTitle(const std::vector<uint8_t>& song);
+std::vector<int> smdsBanks(const std::vector<uint8_t>& song);
+bool wdsHead(const std::vector<uint8_t>& bank, int& number, int64_t& size);
+std::shared_ptr<Ps2Score> smdsScore(const std::vector<uint8_t>& song, const std::vector<std::vector<uint8_t>>& banks);
+// PlayStation 1, tri-Ace's own (Star Ocean: The Second Story, Valkyrie Profile): how long a squeezed song is (0: it is none;
+// 24 bytes are enough), the song itself, its number, how long a bank of instruments is (0: it is none; 12 bytes are enough).
+int64_t aceSize(const std::vector<uint8_t>& packed);
+std::vector<uint8_t> aceOpened(const std::vector<uint8_t>& packed);
+int aceNumber(const std::vector<uint8_t>& song);
+int64_t aceBankSize(const std::vector<uint8_t>& bank);
+std::shared_ptr<Ps2Score> aceScore(const std::vector<uint8_t>& packed, const std::vector<std::vector<uint8_t>>& banks);
 // How well instruments and notes belong together: the share of the notes that have an instrument, and the share of the
 // instruments that are played at all.
 void scoreFit(const Ps2Score& score, double& played, double& used);

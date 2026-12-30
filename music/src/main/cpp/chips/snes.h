@@ -46,6 +46,8 @@ public:
   void run(uint64_t until);
   // Only the sound chip goes on; nobody talks to it any more.
   void runSound(uint64_t until);
+  // What the game says at these of its four lines to the sound chip (bit 0 the first) is nothing from now on.
+  void hush(uint8_t lines);
   // Which bytes of its memory the sound program reads from now on are marked there (until null).
   void touch(std::vector<uint8_t>* map);
   uint8_t soundMemory(uint16_t at) const;
@@ -95,6 +97,7 @@ public:
   std::vector<uint32_t> near(uint32_t function, int distance) const;  // functions called anywhere, close to this one
   uint8_t argument(uint32_t which) const;
   void argument(uint32_t which, uint8_t value);
+  void argumentHigh(uint32_t which, uint8_t value);  // the upper byte of the same register or place
 
   // The sound chip as it is now, as a file.
   std::vector<uint8_t> spc(double seconds, double fade, const std::string& song, const std::string& game) const;

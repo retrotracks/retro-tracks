@@ -583,6 +583,8 @@ std::vector<std::string> words(const std::string& path) {
 enum class Hint { None, Music, Sound };
 
 Hint hintOf(const std::string& path) {
+  // (The Retro Engine's pack hides its files' names. Its only Ogg files are the tunes: Data/Music, Sonic Mania.)
+  if (const size_t mark = path.find("/@"); mark != std::string::npos && mark >= 5 && (path.compare(mark - 5, 5, ".rsdk") == 0 || path.compare(mark - 5, 5, ".RSDK") == 0) && hasSuffix(path, ".ogg")) return Hint::Music;
   static const std::set<std::string> music = {"bgm", "bgms", "music", "musics", "mus", "song", "songs", "ost", "soundtrack", "theme", "strbgm", "muzik", "musik", "musica", "jukebox", "da",
       // (Short tunes are music too.)
       "jingle", "jingles", "jgl", "fanfare", "fanfares", "melody", "melodies", "tune", "tunes"};
@@ -936,14 +938,39 @@ std::shared_ptr<NwArchive> nwArchive(Container& container, const Entry& entry) {
 }
 bool nwArchiveFile(const std::string& kind) { return kind == "bcsar" || kind == "bfsar" || kind == "brsar"; }
 
+// A tune the player writes, kept as one little sequence for every note and voice (Animal Crossing: City Folk has 2,292 of
+// them): "CAT00_G3", "CAT00_A3" and so on. Gives the beginnings of such names; what has a whole scale is no song.
+std::set<std::string> scales(const std::vector<NwSequence>& all) {
+  std::map<std::string, std::set<std::string>> notes;
+  for (const NwSequence& q : all) {
+    const size_t at = q.name.rfind('_');
+    if (at == std::string::npos || q.name.size() != at + 3) continue;
+    if (q.name[at + 1] >= 'A' && q.name[at + 1] <= 'G' && q.name[at + 2] >= '2' && q.name[at + 2] <= '6')
+      notes[q.name.substr(0, at)].insert(q.name.substr(at + 1));
+  }
+  std::set<std::string> found;
+  for (const auto& [stem, has] : notes)
+    if (has.size() >= 5) found.insert(stem);
+  return found;
+}
+bool ofScale(const std::string& name, const std::set<std::string>& stems) {
+  const size_t at = name.rfind('_');
+  if (stems.empty() || at == std::string::npos || !stems.count(name.substr(0, at))) return false;
+  const std::string last = name.substr(at + 1);
+  return last.size() == 2 || last.compare(0, 3, "rnd") == 0;
+}
+
 void addNwSequences(Container& container, const Entry& entry, std::vector<Track>& tracks) {
   const auto archive = nwArchive(container, entry);
   if (!archive) return;
   std::set<std::tuple<uint32_t, uint32_t, int>> seen;
   const std::string kind = extensionOf(entry.path);
   const char* codec = kind == "bcsar" ? "3DS sequence" : kind == "brsar" ? "Wii sequence" : "Wii U sequence";
-  for (const NwSequence& q : nwSequences(*archive)) {
+  const auto& all = nwSequences(*archive);
+  const std::set<std::string> single = scales(all);
+  for (const NwSequence& q : all) {
     if (scanStopped()) return;
+    if (ofScale(q.name, single)) continue;
     if (!seen.insert({q.file, q.start, q.bank}).second) continue;
     // (What lies with many others in one file is an effect, and there are thousands of them.)
     if (q.shared && hintOf(q.name) == Hint::Sound) continue;
@@ -1159,7 +1186,7 @@ bool addMusyxSongs(Container& container, const Entry& entry, std::vector<Track>&
       const auto it = scenes->find(q.print);
       if ((it != scenes->end() && it->second != entry.path) || !here.insert(q.print).second) continue;
     }
-    addSequence(MusyxPlayer(archive, q.index, 0, 0), entry, q.index + 1, tidy(q.name), MusyxPlayer::kRate, "MusyX sequence", tracks);
+    addSequence(MusyxPlayer(archive, q.index, 0, 0, playerVersion(container)), entry, q.index + 1, tidy(q.name), MusyxPlayer::kRate, "MusyX sequence", tracks);
   }
   return true;
 }
@@ -1197,13 +1224,22 @@ void addSongs(Container& container, const Entry& entry, std::vector<Track>& trac
   }
 }
 
+// What the database says of this very cartridge.
+std::string cartridgeRecipe(Container& container) {
+  if (std::getenv("NODB")) return {};
+  const Solution* known = solutionFor(container);
+  if (known && !known->kin) for (const std::string& way : known->where) if (way.rfind("n64 ", 0) == 0) return way.substr(4);
+  return {};
+}
+
 void addCartridge(Container& container, const Entry& entry, std::vector<Track>& tracks) {
   auto source = container.open(entry);
-  auto rom = source ? n64Rom(*source) : nullptr;
+  auto rom = source ? n64Rom(*source, cartridgeRecipe(container)) : nullptr;
   if (!rom) return;
+  const int version = playerVersion(container);
   for (const N64Song& song : n64Songs(*rom)) {
     if (scanStopped()) return;
-    addSequence(N64Player(rom, song, 0, 0), entry, song.number, song.title, N64Player(rom, song, 0, 0).rate(), "N64 sequence", tracks);
+    addSequence(N64Player(rom, song, 0, 0, version), entry, song.number, song.title, N64Player(rom, song, 0, 0, version).rate(), "N64 sequence", tracks);
   }
   int number = 0, sounds = 0;
   for (const N64Stream& s : n64Streams(*rom)) {
@@ -2829,6 +2865,9 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     }
   }
   int done = 0;
+  // LEFTOUT=1 (the PC tool): what was found and is not listed.
+  std::vector<Track> found;
+  if (std::getenv("LEFTOUT")) found = tracks;
   for (Track& t : tracks) {
     if (step && !step(900 + int(int64_t(done) * 100 / int64_t(tracks.size())), 1000)) return {};
     if (gCancel.load() || scanStopped()) return {};
@@ -2925,6 +2964,13 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       }
     }
     (t.music ? music : sounds).push_back(std::move(t));
+  }
+  for (const Track& f : found) {
+    const auto same = [&](const Track& t) { return t.subsong == f.subsong && t.file == f.file; };
+    if (std::none_of(music.begin(), music.end(), same) && std::none_of(sounds.begin(), sounds.end(), same) && std::none_of(tunes.begin(), tunes.end(), same)) {
+      const Heard heard = f.play >= 0.5 && !scanStopped() ? listen(container, f, 30) : Heard{};
+      std::fprintf(stderr, "LEFTOUT\t%s#%d\t%.1f s\t%s\tgain %.4f tone %.4f\tloop %lld-%lld\n", f.file.c_str(), f.subsong, f.play, heard.silent ? "silent" : "sounds", heard.gain, heard.tone, (long long)f.loopStart, (long long)f.loopEnd);
+    }
   }
   if (!album) xaPlaces(container, music, sounds);
   // A game whose music has one channel: what was found without a name, is long and has no gaps is taken for it. And one
@@ -3146,10 +3192,10 @@ Player::Player(Container& container, const Track& track, bool loopForever) : sta
   }
   if (kind == "n64") {
     auto source = container.open(*entry);
-    if (auto rom = source ? n64Rom(*source) : nullptr) {
+    if (auto rom = source ? n64Rom(*source, cartridgeRecipe(container)) : nullptr) {
       for (const N64Song& song : n64Songs(*rom)) {
         if (song.number != track.subsong) continue;
-        state_->cartridge = std::make_unique<N64Player>(rom, song, loopForever ? 100000 : 2, 8.0);
+        state_->cartridge = std::make_unique<N64Player>(rom, song, loopForever ? 100000 : 2, 8.0, playerVersion(container));
         if (!state_->cartridge->ok()) state_->cartridge.reset();
         break;
       }
@@ -3206,7 +3252,7 @@ Player::Player(Container& container, const Track& track, bool loopForever) : sta
   }
   if (track.subsong > 0 && (kind == "samp" || kind == "sam" || musyxPackKind(kind)) && musyxSamples(container)) {
     if (auto archive = musyxArchive(container, *entry)) {
-      auto p = std::make_unique<MusyxPlayer>(std::move(archive), track.subsong - 1, loopForever ? 100000 : 2, 8.0);
+      auto p = std::make_unique<MusyxPlayer>(std::move(archive), track.subsong - 1, loopForever ? 100000 : 2, 8.0, playerVersion(container));
       if (p->ok()) state_->pack = std::make_unique<MusyxPack>(std::move(p));
       return;
     }
@@ -3265,6 +3311,7 @@ int Player::sampleRate() const {
 }
 
 bool Player::ready(int ms) { return !state_->pack || state_->pack->ready(ms); }
+bool Player::recorded() const { return state_->lib || state_->pieces; }
 
 int Player::render(int16_t* stereo, int frames) {
   if (frames <= 0) return 0;

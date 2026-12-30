@@ -29,6 +29,7 @@ struct Tone {
   bool alone = false;    // as loud as it says, whatever the track's expression
   int echo = 0;          // 0 without, 1 only the echo, 2 both
   double bendUp = -1, bendDown = -1;  // in keys; the channel's range when below zero
+  bool sways = false;    // (The Legend of Dragoon: the channel's vibrato is for this tone)
 };
 
 struct Wave {
@@ -37,11 +38,20 @@ struct Wave {
   size_t loopStart = 0;
 };
 
+// A wavering of the pitch, the loudness or the place (target 0, 1, 2), a step 240 times a second.
+struct Wobble {
+  int32_t step = 0;
+  int rate = 0, delay = 0, period = 0x400;  // (counts to a stretch, counts until it begins, how fast it grows to 0x400)
+  uint8_t shape = 0, target = 0, flags = 0;  // (flags: 1 it goes, 2 it begins anew with every note)
+};
+
 struct Event {
   enum Kind : uint8_t { Note, Off, Program, Volume, Expression, Pan, Bend, BendRange, Echo, Pedal, Tempo, Fine, Attack, Sustain, Depth,
     // Square's PlayStation 1 songs: another key without a new start; slides to the key and away from it; the shape of the
     // sound (which part of it: b); a wavering pitch and how far; hiss in place of the sound.
-    Tie, Glide, Lean, Shape, Sway, SwayDepth, Noise };
+    Tie, Glide, Lean, Shape, Sway, SwayDepth, Noise,
+    // (Its other driver: what the chip is told of the rise and fall, and a wavering, one of `wobbles`.)
+    Registers, Waver };
   uint32_t tick = 0;
   uint8_t kind = 0, channel = 0, a = 0, b = 0;
   double value = 0;
@@ -57,13 +67,15 @@ struct EventList : std::vector<Event> {
 struct Ps2Score {
   std::vector<std::vector<Tone>> instruments;
   EventList events;
+  std::vector<Wobble> wobbles;
   int channels = 16;
   int division = 48;
   double volume = 1;
   int echoKind = 5, echoDepth = 40;
   bool parabola = false;  // Square's way of placing a sound between the two sides
   bool nine = false;      // 989snd: places in degrees round the listener, and loudness squared
-  char law = 0;           // s: Sony's PlayStation 1 library, a: Square's, h: HeartBeat's, m: Metal Gear Solid's (loudness and place as they reckon them)
+  char law = 0;           // s: Sony's PlayStation 1 library, a: Square's, h: HeartBeat's, m: Metal Gear Solid's, d: The Legend of Dragoon's, x: Xenogears', y: tri-Ace's (loudness and place as they reckon them)
+  std::vector<uint8_t> ramp;  // (d: how loud each strength of a key is)
   double chip = kRate;    // how often a second the envelopes move
   double clock = 240;     // how often a second Square's PlayStation 1 driver counts
   int64_t loopStart = -1, loopEnd = -1, end = 0;  // in ticks
@@ -350,7 +362,11 @@ void scoreFit(const Ps2Score& score, double& played, double& used) {
 #include "psx_notes.inc"
 #include "psx_akao.inc"
 #include "psx_heart.inc"
+#include "psx_smds.inc"
+#include "psx_ace.inc"
 #include "psx_gear.inc"
+#include "psx_hosa.inc"
+#include "psx_howl.inc"
 
 int sonySequences(const std::vector<uint8_t>& d) {
   const size_t midi = sonyMidi(d);
@@ -643,6 +659,34 @@ struct Slide {
   }
 };
 
+struct Wobbling : Wobble {
+  int count = 1, waiting = 0, grown = 0x400;
+  int32_t phase = 0, slope = 0;
+  bool turned = false, begun = false;
+  uint32_t chance = 0x12345678;
+
+  void anew() { count = 1, phase = 0, turned = begun = false, waiting = delay, grown = period; }
+  int random() {
+    chance ^= chance << 17, chance ^= chance >> 15;
+    return int(chance & 0x7FFF);
+  }
+  int32_t next() {
+    const auto turn = [&] { const int32_t to = turned ? -step : step; turned = !turned; return to; };
+    const auto on = [&](int32_t by) { phase = int32_t(uint32_t(phase) + uint32_t(by)); };
+    switch (shape) {
+      case 0: if (--count <= 0) count = rate, phase = phase ? 0 : step; break;
+      case 1: if (--count <= 0) count = rate, phase = turn(); break;
+      case 2: if (--count <= 0) count = rate, slope = turn(); on(slope); break;
+      case 3: if (--count <= 0) count = begun ? rate * 2 : rate, begun = true, slope = turn(); on(slope); break;
+      case 4: case 5: if (--count <= 0) count = rate, phase = 0; else on(step); break;
+      case 6: if (--count <= 0) count = rate, phase = (step >> 15) * random(); break;
+      case 7: if (--count <= 0) count = rate, phase = int32_t(int64_t(step >> 14) * random() - step); break;
+      default: flags &= 0xFE; return 0;
+    }
+    return phase;
+  }
+};
+
 struct Channel {
   int program = 0;
   Slide volume{127, 127, 0}, expression{127, 127, 0}, pan{64, 64, 0};
@@ -656,6 +700,10 @@ struct Channel {
   bool deep = false;
   double since = 0;                   // (seconds since the note began)
   bool noise = false;
+  // (its other driver)
+  uint16_t one = 0, two = 0;
+  std::array<Wobbling, 4> wobbles;
+  double wavered[3] = {};
 };
 
 struct Voice {
@@ -670,6 +718,9 @@ struct Voice {
   bool fresh = true;
   double moved = 0;  // of the envelope's next step
   float level = 0;
+  // (tri-Ace's songs: its place, and the wavering it began with, in counts of the song)
+  double side = 64, ticks = 0;
+  int wait = 0, deep = 0, step = 0;
 };
 
 } // namespace
@@ -689,6 +740,7 @@ struct Ps2Player::State {
   int64_t stopAt = -1, fadeFrom = -1, fadeSamples = 0, lastSound = 0;
   int64_t startSample = -1, endSample = -1;
   int found = 0, missing = 0;
+  double beats = 0;  // (x: of the driver's clock)
 
   void start() {
     channels.assign(size_t(score->channels), Channel{});
@@ -696,7 +748,7 @@ struct Ps2Player::State {
     else if (score->law == 'a') for (Channel& c : channels) c.volume = {127, 127, 0}, c.expression = {127, 127, 0}, c.pan = {64, 64, 0};
     else if (!score->parabola && !score->law) for (Channel& c : channels) c.volume = {100, 100, 0}, c.echo = true;
     kept.clear(), voices.clear();
-    next = loopFrom = 0, tick = 0, produced = 0, toNext = 0, ended = false, lastSound = 0;
+    next = loopFrom = 0, tick = 0, produced = 0, toNext = 0, ended = false, lastSound = 0, beats = 0;
     setTempo(120);
     echo.set(score->echoKind);
     depth = float(score->echoDepth) / 127.f;
@@ -718,9 +770,9 @@ struct Ps2Player::State {
         v.wave = &score->wave(t.sound);
         if (v.wave->pcm.empty()) continue;
         v.channel = e.channel, v.key = e.a;
-        v.strength = float(e.b) * 2 / 256.f * t.volume;
+        v.strength = (e.b < score->ramp.size() ? float(score->ramp[e.b]) : float(e.b)) * 2 / 256.f * t.volume;
         v.envelope.one = t.adsr1, v.envelope.two = t.adsr2;
-        if (score->law == 'a' || score->law == 'h' || score->law == 'm') {
+        if (score->law == 'a' || score->law == 'h' || score->law == 'm' || score->law == 'o') {
           // What the track says of attack, decay, the level held, how it goes on and how it ends.
           const auto& s = c.shape;
           uint16_t &one = v.envelope.one, &two = v.envelope.two;
@@ -733,6 +785,8 @@ struct Ps2Player::State {
           if (s[6] >= 0) two = uint16_t((two & 0x3FFF) | ((s[6] >> 1) & 3) << 14);
           if (s[7] >= 0) two = uint16_t((two & 0xFFDF) | ((s[7] >> 2) & 1) << 5);
         }
+        if (score->law == 'x' || score->law == 'y') v.envelope.one = c.one, v.envelope.two = c.two;
+        if (score->law == 'y') v.side = c.pan.value, v.wait = c.wait, v.deep = c.depth.target > 0 ? c.wave : 0, v.step = c.every;
         if (c.attack >= 0) v.envelope.one = uint16_t((t.adsr1 & 0x80FF) | c.attack << 8);
         if (c.sustain >= 0) v.envelope.two = uint16_t((t.adsr2 & 0xE03F) | c.sustain << 6);
         if (voices.size() >= 96) voices.erase(voices.begin());
@@ -751,10 +805,64 @@ struct Ps2Player::State {
     }
   }
 
+  // Another key for the track's one voice, with or without a new start.
+  void begun(Channel& c) {
+    c.lean = {}, c.glide = {};
+    for (Wobbling& w : c.wobbles) if ((w.flags & 3) == 3) w.anew();
+  }
+  // Once for each count of the driver's clock.
+  void beat() {
+    for (Channel& c : channels) {
+      c.wavered[0] = c.wavered[1] = c.wavered[2] = 0;
+      for (Wobbling& w : c.wobbles) {
+        if (!(w.flags & 1)) continue;
+        if (w.waiting > 0) { --w.waiting; continue; }
+        int32_t v = w.next();
+        if (w.grown < 0x400) v = (v >> 10) * w.grown, w.grown += w.period;
+        if (w.target < 3) c.wavered[w.target] += v >> 16;
+      }
+    }
+  }
+
   void run(const Event& e) {
     if (e.channel >= channels.size()) return;
     Channel& c = channels[e.channel];
     const double over = e.over * perTick;
+    if (score->law == 'x') {
+      // (A track is one voice, and an order may reach it while it sounds.)
+      switch (e.kind) {
+        case Event::Note:
+          std::erase_if(voices, [&](const Voice& v) { return v.channel == e.channel; });
+          begun(c), note(e), lastSound = produced;
+          return;
+        case Event::Tie:
+          for (Voice& v : voices) if (v.channel == e.channel) v.key = e.a;
+          begun(c), lastSound = produced;
+          return;
+        case Event::Off:
+          for (Voice& v : voices) if (v.channel == e.channel) v.held = false, v.envelope.let();
+          return;
+        case Event::Lean: c.lean.set(c.lean.value + e.value, over); return;
+        case Event::Registers:
+          c.one = uint16_t(uint32_t(e.value) & 0xFFFF), c.two = uint16_t(uint32_t(e.value) >> 16);
+          for (Voice& v : voices) if (v.channel == e.channel) v.envelope.one = c.one, v.envelope.two = c.two;
+          return;
+        case Event::Waver:
+          if (size_t(e.value) < score->wobbles.size()) {
+            Wobbling& w = c.wobbles[e.a & 3];
+            static_cast<Wobble&>(w) = score->wobbles[size_t(e.value)];
+            if (e.b & 1) w.anew();
+            if (e.b & 2) w.grown = w.period;
+          }
+          return;
+        default: break;
+      }
+    }
+    if (score->law == 'y' && e.kind == Event::Registers) {
+      c.one = uint16_t(uint32_t(e.value) & 0xFFFF), c.two = uint16_t(uint32_t(e.value) >> 16);
+      for (Voice& v : voices) if (v.channel == e.channel && v.held) v.envelope.one = c.one, v.envelope.two = c.two;
+      return;
+    }
     switch (e.kind) {
       case Event::Note:
         if (score->law == 'a' || score->law == 'm') {
@@ -762,6 +870,7 @@ struct Ps2Player::State {
           for (size_t i = 0; i < voices.size();) if (voices[i].channel == e.channel) voices.erase(voices.begin() + std::ptrdiff_t(i)); else ++i;
           c.lean = {}, c.since = 0;
         }
+        if (score->law == 'd') c.since = 0;
         note(e);
         lastSound = produced;
         break;
@@ -846,14 +955,28 @@ struct Ps2Player::State {
     const auto& table = score->law ? bell() : between();
     const double chip = score->chip / kRate;
     for (Channel& c : channels) c.volume.move(frames), c.expression.move(frames), c.pan.move(frames);
-    if (score->law == 'a' || score->law == 'h' || score->law == 'm') for (Channel& c : channels) c.glide.move(frames), c.lean.move(frames), c.depth.move(frames), c.since += frames / double(kRate);
+    if (score->law == 'd') for (Channel& c : channels) c.since += frames / double(kRate);
+    if (score->law == 'x') {
+      for (Channel& c : channels) c.glide.move(frames), c.lean.move(frames);
+      for (beats += frames * 240.0 / kRate; beats >= 1; beats -= 1) beat();
+    }
+    if (score->law == 'a' || score->law == 'h' || score->law == 'm' || score->law == 'o') for (Channel& c : channels) c.glide.move(frames), c.lean.move(frames), c.depth.move(frames), c.since += frames / double(kRate);
     for (size_t n = 0; n < voices.size();) {
       Voice& v = voices[n];
       const Channel& c = channels[size_t(v.channel)];
       const Tone& t = *v.tone;
       const double range = c.bend >= 0 ? (t.bendUp >= 0 ? t.bendUp : c.bendRange) : (t.bendDown >= 0 ? t.bendDown : c.bendRange);
       double key = v.key + c.fine + c.bend * range - t.root;
-      if (score->law == 'a' || score->law == 'h' || score->law == 'm') key += c.glide.value + c.lean.value;
+      if (score->law == 'a' || score->law == 'h' || score->law == 'm' || score->law == 'o') key += c.glide.value + c.lean.value;
+      if (score->law == 'x') key += c.glide.value + c.lean.value + c.wavered[0] / 256;
+      if (score->law == 'y' && v.deep) {
+        // (A sine in 64 steps, so many of them at each count, that grows until it is as deep as it was told.)
+        const double k = std::floor(v.ticks) - v.wait + 1;
+        if (k > 0) key += std::sin(6.283185307 * std::fmod(k * v.step, 64.0) / 64) * std::min(double(v.deep), k * (1 + (v.deep >> 5))) / 128;
+        v.ticks += frames / perTick;
+      }
+      // (Its vibrato: from one wave a second to thirty, up to a key either way.)
+      if (score->law == 'd' && t.sways && c.depth.value > 0) key += c.depth.value / 128 * std::sin(6.283185307 * c.since * 60 / (60 - 58 * c.every / 127.0));
       if (score->law == 'm' && c.every > 0 && c.depth.value > 0 && c.since > c.wait / 50.0) key += c.depth.value * std::sin(6.283185307 * c.every / 1000.0 * (c.since - c.wait / 50.0));
       if (score->law == 'h' && c.every > 0 && c.depth.value > 0) {
         // (A triangle, a step for each picture.)
@@ -903,6 +1026,32 @@ struct Ps2Player::State {
           else side[0] *= std::min(1.0, (127 - pan) / 63);
         }
         to[0] = float(side[0] * side[0]), to[1] = float(side[1] * side[1]);
+      }
+      if (score->law == 'x') {
+        // The note's strength by the track's loudness; from the middle on one side falls to nothing, the other rises a little.
+        const double loud = std::clamp(c.volume.value * 256 * (1 - c.wavered[1] / 32768), 0.0, 32767.0);
+        const double x = c.expression.value * 256 * loud / 32768 * (0x7F00 / 65536.0) / 16384 * score->volume;
+        const double at = std::clamp(c.pan.value * 256 + c.wavered[2], 0.0, 32512.0), in = (at < 0x4000 ? at : 0x8000 - at) / 0x4000;
+        const double less = in * 0x5A00 / 32768, more = (0x7F00 - in * 0x2500) / 32768;
+        to[0] = float(x * (at < 0x4000 ? more : less)), to[1] = float(x * (at < 0x4000 ? less : more));
+      }
+      if (score->law == 'y') {
+        // Everything multiplied; what one side gets the other loses. A side can be turned upside down.
+        const double x = v.strength * (c.volume.value * c.expression.value * (16129 / 2097152.0) * (2048383 / 2097152.0)) * score->volume;
+        to[0] = float(x * (127 - v.side) * (c.shape[0] > 0 && c.shape[0] & 1 ? -1 : 1)), to[1] = float(x * v.side * (c.shape[0] > 0 && c.shape[0] & 2 ? -1 : 1));
+      }
+      if (score->law == 'o') {
+        // Multiplied; what one side gets the other loses.
+        const double x = v.strength * (128 / 127.0) * c.volume.value / 127 * c.expression.value / 127 * score->volume;
+        const double at = std::clamp(t.placed ? double(t.pan) : c.pan.value, 0.0, 127.0) / 127;
+        to[0] = float(x * (1 - at)), to[1] = float(x * at);
+      }
+      if (score->law == 'd') {
+        // Multiplied, not squared; the three places added up, each side whole from the middle on.
+        const double x = v.strength * c.volume.value / 128 * score->volume;
+        const auto both = [](double a, double b) { return std::clamp(a + b - 60, 0.0, 127.0); };
+        const double at = both(c.pan.value, both(t.panAlso, t.pan));
+        to[0] = float(x * std::min(1.0, (127 - at) / 64)), to[1] = float(x * std::min(1.0, at / 64));
       }
       if (v.fresh) v.gain[0] = to[0], v.gain[1] = to[1], v.fresh = false;
       const float step[2] = {(to[0] - v.gain[0]) / float(frames), (to[1] - v.gain[1]) / float(frames)};

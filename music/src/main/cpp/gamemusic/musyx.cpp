@@ -53,20 +53,23 @@ struct Bank {
 
 struct Event {
   uint32_t tick = 0;
-  enum Kind : uint8_t { Note, Control, Program, Bend, Wheel } kind = Note;
+  enum Kind : uint8_t { Note, Control, Program, Bend, Wheel, Region } kind = Note;  // (Region: the channel's volume that a region begins with)
   uint8_t a = 0, b = 0;
   int value = 0;  // how long (a note), how far (a bend, the wheel)
+  int8_t higher = 0, louder = 0;  // what its region adds to a note
 };
 struct NoteTrack {
   int channel = 0;
   std::vector<Event> events;
   uint32_t end = 0;
   int64_t loopTo = -1;  // from `end`, a tick
+  int section = 0;
 };
 struct Song {
   std::string name;
   std::vector<NoteTrack> tracks;
   std::vector<std::pair<uint32_t, double>> tempo;
+  std::array<uint32_t, 16> loopPoints{};  // where each section's time goes back to
   int bank = -1, group = -1, setup = -1;
   uint64_t print = 0;
 };
@@ -150,13 +153,30 @@ bool readSong(const std::vector<uint8_t>& s, bool later, Song& song) {
   if (tracks + 256 > size || regions + 4 > size || channels + 64 > size || tempo >= size) return false;
   const double beats = be32(&s[16]) & 0x7FFFFFFF;
   if (beats < 10 || beats > 1000) return false;
+  if (std::getenv("MUSYXSAY")) {
+    std::fprintf(stderr, "HEAD %s later=%d parts %X %X %X %X info %08X", song.name.c_str(), int(later), unsigned(tracks), unsigned(regions), unsigned(channels), unsigned(tempo), be32(&s[16]));
+    for (size_t p = 20; p < 0x60 && p + 4 <= size; p += 4) std::fprintf(stderr, " %X", be32(&s[p]));
+    std::fprintf(stderr, "\n");
+    for (int i = 0; i < 64; ++i) if (const size_t list = be32(&s[tracks + size_t(i) * 4])) {
+      std::fprintf(stderr, "  track %d ch %d:", i, s[channels + size_t(i)]);
+      for (size_t p = list; p + 12 <= size; p += 12) {
+        std::fprintf(stderr, " %u:%d,%d,%d/%d/%d", be32(&s[p]), s[p + 4], s[p + 5], int16_t(be16(&s[p + 8])), int8_t(s[p + 10]), int8_t(s[p + 11]));
+        if (int16_t(be16(&s[p + 8])) < 0) break;
+      }
+      std::fprintf(stderr, "\n");
+    }
+  }
   song.tempo.emplace_back(0, beats);
+  // The time a song goes back to: one, or (the highest bit of the tempo) one for each of 16 sections, with a list of which track is in which.
+  const bool sections = be32(&s[16]) >> 31 && size >= 0x58 && be32(&s[0x54]) + 64 <= size;
+  for (size_t i = 0; i < 16; ++i) song.loopPoints[i] = be32(&s[0x14 + (sections ? i * 4 : 0)]);
   for (size_t p = tempo; tempo && p + 8 <= size && be32(&s[p]) != 0xFFFFFFFF; p += 8) song.tempo.emplace_back(be32(&s[p]), std::clamp<double>(be32(&s[p + 4]), 10, 1000));
   for (int i = 0; i < 64; ++i) {
     const size_t list = be32(&s[tracks + size_t(i) * 4]);
     if (!list) continue;
     NoteTrack t;
     t.channel = s[channels + size_t(i)] & 15;
+    if (sections) t.section = s[be32(&s[0x54]) + size_t(i)] & 15;
     std::vector<std::pair<uint32_t, int>> starts;
     for (size_t p = list;; p += 12) {
       if (p + 12 > size || starts.size() > 4000) return false;
@@ -169,8 +189,11 @@ bool readSong(const std::vector<uint8_t>& s, bool later, Song& song) {
       }
       starts.emplace_back(start, which);
       if (s[p + 4] != 0xFF) t.events.push_back({start, Event::Program, uint8_t(s[p + 4] & 0x7F), 0, 0});
+      if (s[p + 5] != 0xFF) t.events.push_back({start, Event::Region, 7, uint8_t(s[p + 5] & 0x7F), 0});
       if (regions + size_t(which) * 4 + 4 > size) return false;
+      const size_t before = t.events.size();
       if (!readRegion(s, be32(&s[regions + size_t(which) * 4]), start, later, t)) return false;
+      for (size_t i = before; i < t.events.size(); ++i) if (t.events[i].kind == Event::Note) t.events[i].higher = int8_t(s[p + 10]), t.events[i].louder = int8_t(s[p + 11]);
     }
     std::stable_sort(t.events.begin(), t.events.end(), [](const Event& a, const Event& b) { return a.tick < b.tick; });
     song.tracks.push_back(std::move(t));
@@ -180,7 +203,8 @@ bool readSong(const std::vector<uint8_t>& s, bool later, Song& song) {
   for (const auto& [tick, beat] : song.tempo) add(tick), add(uint64_t(beat));
   for (const NoteTrack& t : song.tracks) {
     add(uint64_t(t.channel)), add(t.end), add(uint64_t(t.loopTo));
-    for (const Event& e : t.events) add(e.tick), add(uint64_t(e.kind) << 16 | uint64_t(e.a) << 8 | e.b), add(uint64_t(int64_t(e.value)));
+    // (A song is known by this number, also in the lists of versions before 0.8.3: what was read later is left out of it.)
+    for (const Event& e : t.events) if (e.kind != Event::Region) add(e.tick), add(uint64_t(e.kind) << 16 | uint64_t(e.a) << 8 | e.b), add(uint64_t(int64_t(e.value)));
   }
   song.print = h | 1;
   return !song.tracks.empty();
@@ -795,6 +819,14 @@ struct MusyxPlayer::State {
   int64_t produced = 0, stopAt = -1, fadeFrom = -1, fadeSamples = 0;
   bool finished = false;
   int mainTrack = 0;  // the one with the longest round: the tempo follows it
+  int version = 1;    // (see musyx.h)
+  struct Section { bool used = false; double tick = 0; uint32_t end = 0; int64_t back = -1; };
+  std::array<Section, 16> sections{};
+  double sectionBeats(const Section& n) const {
+    double v = song->tempo.front().second;
+    for (const auto& [from, beats] : song->tempo) if (from <= n.tick) v = beats;
+    return v;
+  }
 
   int random(int n) { dice ^= dice << 13, dice ^= dice >> 17, dice ^= dice << 5; return n > 0 ? int(dice % uint32_t(n)) : 0; }
 
@@ -814,9 +846,19 @@ struct MusyxPlayer::State {
       const NoteTrack& t = song->tracks[i];
       if (t.loopTo >= 0 && int64_t(t.end) - t.loopTo > longest) longest = int64_t(t.end) - t.loopTo, mainTrack = int(i);
     }
+    // A section goes round when all its tracks have come to their end, back to its own loop point.
+    sections = {};
+    for (size_t i = 0; song && i < song->tracks.size(); ++i) {
+      const NoteTrack& t = song->tracks[i];
+      Section& n = sections[size_t(t.section)];
+      n.used = true, n.end = std::max(n.end, t.loopTo >= 0 ? t.end : t.events.empty() ? 0 : t.events.back().tick);
+      if (t.loopTo >= 0) n.back = song->loopPoints[size_t(t.section)];
+    }
+    for (Section& n : sections) if (n.back >= int64_t(n.end)) n.back = -1;
   }
 
   double beatsNow() const {
+    if (version >= 2) return sectionBeats(sections[size_t(song->tracks[size_t(mainTrack)].section)]);
     const double local = tick - places[size_t(mainTrack)].shift;
     double v = song->tempo.front().second;
     for (const auto& [from, beats] : song->tempo) if (from <= local) v = beats;
@@ -1052,17 +1094,49 @@ struct MusyxPlayer::State {
         if (say) std::fprintf(stderr, "note %.3f %d %d %d %d %.3f\n", double(produced) / kRate, channel, c.program, e.a, e.b, e.value * 60 / (beatsNow() * kTicksPerBeat));
         const auto& list = channel == 9 ? group->drums : group->programs;
         const auto it = list.find(c.program);
-        if (it != list.end()) start(it->second, channel, track, e.a, e.b, 64, e.value, 0);
+        const int key = version < 2 ? e.a : std::clamp(e.a + e.higher, 0, 127), velocity = version < 2 ? e.b : std::clamp(e.b + e.louder, 0, 127);
+        if (it != list.end()) start(it->second, channel, track, key, velocity, 64, e.value, 0);
         break;
       }
+      case Event::Region: if (version >= 2) c.control[e.a] = e.b; break;
     }
   }
 
   // One step (1 ms): the notes that are due, then every voice's program, loudness and pitch.
   void advance() {
-    const double beats = beatsNow(), ms = kStep * 1000 / kRate, ticks = beats * kTicksPerBeat / 60 * kStep / kRate;
+    const double beats = version < 2 ? beatsNow() : 0, ms = kStep * 1000 / kRate, ticks = beats * kTicksPerBeat / 60 * kStep / kRate;
     bool any = false;
-    for (size_t i = 0; i < places.size(); ++i) {
+    std::array<double, 16> passed{};
+    if (version >= 2) for (size_t k = 0; k < sections.size(); ++k) {
+      Section& n = sections[k];
+      if (!n.used) continue;
+      auto forward = [&] {
+        bool more = false;
+        for (size_t i = 0; i < places.size(); ++i) {
+          const NoteTrack& t = song->tracks[i];
+          Place& p = places[i];
+          if (size_t(t.section) != k || p.ended) continue;
+          while (p.next < t.events.size() && t.events[p.next].tick <= n.tick && (t.loopTo < 0 || t.events[p.next].tick < t.end)) play(t.events[p.next++], int(i));
+          if (t.loopTo < 0 && p.next >= t.events.size()) p.ended = true;
+          else more = true;
+        }
+        return more;
+      };
+      bool more = forward();
+      if (n.back >= 0 && n.tick >= n.end) {
+        n.tick = double(n.back) + (n.tick - n.end);
+        for (size_t i = 0; i < places.size(); ++i) {
+          const NoteTrack& t = song->tracks[i];
+          if (size_t(t.section) != k || t.loopTo < 0) continue;
+          places[i].next = size_t(std::lower_bound(t.events.begin(), t.events.end(), uint32_t(t.loopTo), [](const Event& e, uint32_t at) { return e.tick < at; }) - t.events.begin());
+        }
+        more = forward();
+      }
+      any = any || more;
+      passed[k] = sectionBeats(n) * kTicksPerBeat / 60 * kStep / kRate;
+      n.tick += passed[k];
+    }
+    else for (size_t i = 0; i < places.size(); ++i) {
       Place& p = places[i];
       const NoteTrack& t = song->tracks[i];
       for (int guard = 0; !p.ended && guard < 8; ++guard) {
@@ -1082,7 +1156,7 @@ struct MusyxPlayer::State {
     for (Voice& v : voices) {
       if (!v.alive) continue;
       any = true;
-      if (v.keyLeft >= 0) { v.keyLeft -= ticks; if (v.keyLeft < 0) keyUp(v); }
+      if (v.keyLeft >= 0) { v.keyLeft -= version < 2 ? ticks : passed[size_t(song->tracks[size_t(v.track)].section)]; if (v.keyLeft < 0) keyUp(v); }
       if (!v.alive) continue;
       if (v.waits && !v.forever) v.wait -= ms;
       if (v.ended && v.trapEndMacro >= 0) v.waits = false, jump(v, v.trapEndMacro, v.trapEndStep), v.trapEndMacro = -1;
@@ -1152,7 +1226,8 @@ struct MusyxPlayer::State {
   }
 };
 
-MusyxPlayer::MusyxPlayer(std::shared_ptr<MusyxArchive> archive, int index, int loops, double fadeSeconds) : state_(std::make_unique<State>()) {
+MusyxPlayer::MusyxPlayer(std::shared_ptr<MusyxArchive> archive, int index, int loops, double fadeSeconds, int version) : state_(std::make_unique<State>()) {
+  state_->version = version;
   State& s = *state_;
   s.archive = std::move(archive);
   if (!s.archive || index < 0 || size_t(index) >= s.archive->songs.size()) return;
@@ -1194,8 +1269,9 @@ void MusyxPlayer::measure(int64_t& length, int64_t& loopStart, int64_t& loopEnd)
     return int64_t(time * kRate);
   };
   int64_t from = -1, to = -1, last = 0;
+  if (s.version >= 2) for (const auto& n : s.sections) if (n.back >= 0 && int64_t(n.end) - n.back > to - from) from = n.back, to = n.end;
   for (const NoteTrack& t : s.song->tracks) {
-    if (t.loopTo >= 0 && int64_t(t.end) - t.loopTo > to - from) from = t.loopTo, to = t.end;
+    if (s.version < 2 && t.loopTo >= 0 && int64_t(t.end) - t.loopTo > to - from) from = t.loopTo, to = t.end;
     for (const Event& e : t.events) last = std::max<int64_t>(last, int64_t(e.tick) + (e.kind == Event::Note ? e.value : 0));
   }
   if (to > from && from >= 0) loopStart = samplesAt(double(from)), length = loopEnd = samplesAt(double(to));

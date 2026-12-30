@@ -943,7 +943,8 @@ struct SnesMachine::Inside {
     const Page& g = seen[a >> 13 & 2047];
     s.clock += g.speed;
     if (g.read) {
-      if (following && g.write >= s.ram && g.write < s.ram + sizeof s.ram) touch(uint32_t(g.write - s.ram) + (a & 0x1FFF), false);
+      // (Not the program itself, where that lies in memory: Yoshi's Island.)
+      if (following && g.write >= s.ram && g.write < s.ram + sizeof s.ram && a != (uint32_t(s.pb) << 16 | s.pc)) touch(uint32_t(g.write - s.ram) + (a & 0x1FFF), false);
       return s.open = g.read[a & g.mask];
     }
     return s.open = io(a);
@@ -1789,6 +1790,10 @@ void SnesMachine::run(uint64_t until) {
   in_->run(until);
   in_->syncSound();
 }
+void SnesMachine::hush(uint8_t lines) {
+  for (int i = 0; i < 4; ++i) if (lines >> i & 1) in_->sound.s.in[i] = 0;
+}
+
 void SnesMachine::runSound(uint64_t until) {
   in_->s.clock = std::max(in_->s.clock, until);
   in_->syncSound();
@@ -1904,6 +1909,14 @@ void SnesMachine::argument(uint32_t which, uint8_t value) {
   else if (which == 1) s.x = uint16_t((s.x & 0xFF00) | value);
   else if (which == 2) s.y = uint16_t((s.y & 0xFF00) | value);
   else s.ram[(which - 8) & 0x1FFFF] = value;
+}
+
+void SnesMachine::argumentHigh(uint32_t which, uint8_t value) {
+  CoreState& s = in_->s;
+  if (which == 0) s.a = uint16_t(s.a & 255 | value << 8);
+  else if (which == 1) s.x = uint16_t(s.x & 255 | value << 8);
+  else if (which == 2) s.y = uint16_t(s.y & 255 | value << 8);
+  else if (which < kSaid) s.ram[(which - 7) & 0x1FFFF] = value;
 }
 
 std::vector<uint32_t> SnesMachine::near(uint32_t function, int distance) const {

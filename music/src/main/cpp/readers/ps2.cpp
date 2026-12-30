@@ -352,6 +352,28 @@ public:
     auto bank = read(name);
     return bank.empty() ? nullptr : squareScore(notes, std::move(bank));
   }
+  // The first game keeps the songs of its worlds apart: one pack for each, the notes and their instruments together. A pack begins
+  // with how many pieces it holds; from its sixteenth byte on stand the place and the size of each.
+  std::shared_ptr<Ps2Score> packed(uint32_t code, int* number = nullptr) const {
+    const auto found = where_.find(code);
+    if (two_ || found == where_.end()) return nullptr;
+    const uint8_t* e = &list_[found->second];
+    const int64_t at = base_ + int64_t(le32(e + 8)) * 2048;
+    const uint32_t size = le32(e + 12);
+    uint8_t head[64];
+    if (le32(e + 4) & 1 || size < 0x1000 || size > (16u << 20) || !data_->read(at, head, sizeof head) || le32(head) != 2) return nullptr;
+    const uint32_t notes = le32(head + 16), long1 = le32(head + 20), bank = le32(head + 24), long2 = le32(head + 28);
+    if (notes < 32 || notes > 48 || long1 < 0x28 || long2 < 0x40 || notes + uint64_t(long1) > size || bank + uint64_t(long2) > size || std::memcmp(head + notes, "BGM ", 4)) return nullptr;
+    if (number) *number = le16(head + notes + 4);
+    std::vector<uint8_t> song(long1), sounds(long2);
+    if (!data_->read(at + notes, song.data(), song.size()) || !data_->read(at + bank, sounds.data(), sounds.size())) return nullptr;
+    return squareScore(song, std::move(sounds));
+  }
+  std::vector<uint32_t> codes() const {
+    std::vector<uint32_t> all;
+    if (!two_) for (const auto& [code, at] : where_) all.push_back(code);
+    return all;
+  }
   std::string path;
 
 private:
@@ -375,9 +397,19 @@ bool kingdomHearts(Container& disc, std::vector<Track>& tracks) {
   const HeartFiles files(disc);
   if (!files.any()) return false;
   const size_t before = tracks.size();
+  std::set<int> have;
   for (int number = 0; number < 1000; ++number) {
     if (scanStopped()) return false;
-    if (const auto score = files.score(number)) scoreTrack(files.path + "/@score~hearts~" + std::to_string(number) + ".ps2score", score, "Music " + std::to_string(number), tracks);
+    if (const auto score = files.score(number)) scoreTrack(files.path + "/@score~hearts~" + std::to_string(number) + ".ps2score", score, "Music " + std::to_string(number), tracks), have.insert(number);
+  }
+  for (const uint32_t code : files.codes()) {
+    if (scanStopped()) return false;
+    int number = 0;
+    const auto score = files.packed(code, &number);
+    if (!score || !have.insert(number).second) continue;
+    char name[60];
+    std::snprintf(name, sizeof name, "/@score~hearts~%d~%x.ps2score", number, code);
+    scoreTrack(files.path + name, score, "Music " + std::to_string(number), tracks);
   }
   return tracks.size() > before;
 }
@@ -464,6 +496,8 @@ std::shared_ptr<Ps2Score> openScore(Container& disc, const std::string& path) {
   const char* said = path.c_str() + mark + 8;
   int number = 0;
   if (std::strncmp(said, "notes~", 6) == 0) return foundScore(disc, path.substr(0, mark), said + 6);
+  unsigned code = 0;
+  if (std::sscanf(said, "hearts~%d~%x", &number, &code) == 2) return HeartFiles(disc).packed(code);
   if (std::sscanf(said, "hearts~%d", &number) == 1) return HeartFiles(disc).score(number);
   if (std::sscanf(said, "nine~%d", &number) == 1) {
     const Entry* bank = disc.find(path.substr(0, mark));

@@ -73,6 +73,9 @@ int64_t lengthAt(Source& file, int64_t at, const uint8_t* h, const char*& kind) 
     case 'N':
       // Namco's sound container (Super Smash Bros. Ultimate, Tekken): a song is an AUDIINDX one, a bank holds effects.
       if (is(0, "NUS3") && is(8, "AUDIINDX")) return kind = ".nus3audio", int64_t(le32(h + 4)) + 8;
+      // Its older one, a song each (Tekken 5, Ridge Racer).
+      if (is(0, "NPSF") && le32(h + 12) >= 1 && le32(h + 12) <= 2 && le32(h + 16) <= 0x1000 && le32(h + 24) >= 8000 && le32(h + 24) <= 48000 && le32(h + 8) < (100u << 20))
+        return kind = ".npsf", int64_t(le32(h + 16)) + (int64_t(le32(h + 8)) + 0x7FF) / 0x800 * 0x800 * le32(h + 12);
       break;
     case 'O':
       if (is(0, "OggS") && h[4] == 0 && (h[5] & 2)) {
@@ -181,19 +184,26 @@ std::vector<std::string> carve(Container& container, const Entry& entry, const s
     if (!file->read(at, block.data(), length)) continue;
     if (raw) raw->feed(at, block.data(), std::min(length, kBlock) & ~size_t(0x7FF));
     if (notes) for (size_t i = 0; i + kTail < length && i < kBlock; i += 16) if (block[i] == 'B' || block[i] == 'W' || block[i] == 'I' || block[i] == 1 || block[i] == 3) notes->look(entry.path, at + int64_t(i), block.data() + i);
-    // Files lie on at least a 4-byte boundary in an archive.
-    for (size_t i = skip > at ? size_t((skip - at + 3) & ~int64_t(3)) : 0; i + kTail < length && i < kBlock; i += 4) {
-      if (!mayBegin(block[i])) continue;
-      const char* kind = "";
-      const int64_t size = lengthAt(*file, at + int64_t(i), block.data() + i, kind);
-      if (size < kLeast || at + int64_t(i) + size > file->size()) continue;
-      char place[64];
-      std::snprintf(place, sizeof place, "/@%012lld-%lld", static_cast<long long>(at + int64_t(i)), static_cast<long long>(size));
-      names.push_back(entry.path + place + kind);
-      if (names.size() >= 4000) return names;
-      skip = at + int64_t(i) + size;
+    // Files lie on at least a 4-byte boundary in an archive. Only Ogg files are packed without any gap (Sonic Mania, Dead Cells).
+    auto ogg = [&](size_t i) { return block[i] == 'O' && block[i + 1] == 'g' && block[i + 2] == 'g' && block[i + 3] == 'S' && block[i + 4] == 0 && (block[i + 5] & 2); };
+    for (size_t i = skip > at ? size_t((skip - at) & ~int64_t(3)) : 0; i + kTail < length && i < kBlock; i += 4) {
+      size_t found = 0;
+      for (size_t p = i; p < i + 4 && p + kTail <= length; ++p) {
+        if (at + int64_t(p) < skip || (p == i ? !mayBegin(block[p]) : !ogg(p))) continue;
+        const char* kind = "";
+        const int64_t size = lengthAt(*file, at + int64_t(p), block.data() + p, kind);
+        if (size < kLeast || at + int64_t(p) + size > file->size()) continue;
+        char place[64];
+        std::snprintf(place, sizeof place, "/@%012lld-%lld", static_cast<long long>(at + int64_t(p)), static_cast<long long>(size));
+        names.push_back(entry.path + place + kind);
+        if (names.size() >= 4000) return names;
+        skip = at + int64_t(p) + size;
+        found = 1;
+        break;
+      }
+      if (!found) continue;
       if (skip >= at + int64_t(kBlock)) break;
-      i = size_t(((skip - at + 3) & ~int64_t(3)) - 4);
+      i = size_t((skip - at) & ~int64_t(3)) - 4;
     }
   }
   if (raw) raw->close();

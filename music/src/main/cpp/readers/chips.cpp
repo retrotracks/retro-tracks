@@ -146,7 +146,7 @@ bool recipeFrom(const std::string& text, SnesRecipe& r) {
   if (n != 5 && n != 7 && n != 8 && n != 10) return false;
   r.fill = uint16_t(v[0]), r.at = v[1], r.which = uint32_t(v[2]), r.most = uint32_t(v[3]), r.after = int(v[4]), r.bank = -1, r.loud = -1;
   if (n == 7 || n == 10) r.with = uint32_t(v[n - 2]), r.loud = int(v[n - 1] & 255);
-  if (n >= 8) r.bank = int(v[5] & 255), r.bankAt = v[6], r.bankWhich = uint32_t(v[7]);
+  if (n >= 8) r.bank = int(v[5] & 65535), r.bankAt = v[6], r.bankWhich = uint32_t(v[7]);
   // (Nothing in a line may take forever: the game runs five minutes at most.)
   const double most = 300 * SnesMachine::kClocks;
   return double(r.at) < most && double(r.bankAt) < most && r.most <= 30000 && v[4] <= 600;
@@ -235,7 +235,44 @@ void setFdsBios(const std::string& bytes) {
   if (bytes.size() == 0x2000) (bytes.compare(0, 3, "\x31\xB9\x73") == 0 ? colecoBios : fdsBios).assign(bytes.begin(), bytes.end());
 }
 
-std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& image, const std::string& kind) {
+namespace {
+// Genesis cartridges as copying machines wrote them: 512 bytes in front, and with a Super Magic Drive's mark (AA BB) every
+// 16 KB hold their odd bytes first, then the even ones. The game as it stands in the cartridge, or nothing.
+class PlainCopy : public Source {
+ public:
+  explicit PlainCopy(std::vector<uint8_t> all) : all_(std::move(all)) {}
+  int64_t size() const override { return int64_t(all_.size()); }
+  bool read(int64_t at, void* to, size_t n) override {
+    if (at < 0 || at + int64_t(n) > size()) return false;
+    std::memcpy(to, all_.data() + at, n);
+    return true;
+  }
+
+ private:
+  std::vector<uint8_t> all_;
+};
+
+std::shared_ptr<Source> plainGenesis(const std::shared_ptr<Source>& image) {
+  if (!image || image->size() < 0x8000 + 512 || image->size() > (8 << 20) + 512 || image->size() % 0x4000 != 512) return nullptr;
+  uint8_t head[16] = {}, sega[4] = {};
+  if (!image->read(0, head, sizeof head)) return nullptr;
+  const bool mark = head[8] == 0xAA && head[9] == 0xBB;
+  const bool plain = image->read(512 + 0x100, sega, 4) && std::memcmp(sega, "SEGA", 4) == 0;
+  if (!mark && !plain) return nullptr;
+  std::vector<uint8_t> in(size_t(image->size() - 512)), out(in.size());
+  if (!image->read(512, in.data(), in.size())) return nullptr;
+  if (plain) return std::make_shared<PlainCopy>(std::move(in));
+  for (size_t block = 0; block < in.size(); block += 0x4000)
+    for (size_t i = 0; i < 0x2000; ++i) out[block + i * 2 + 1] = in[block + i], out[block + i * 2] = in[block + 0x2000 + i];
+  // (The Master System's games were copied by the same machines, but not woven like this.)
+  if (std::memcmp(&out[0x100], "SEGA", 4) != 0 && std::memcmp(&out[0x100], " SEGA", 5) != 0) return nullptr;
+  return std::make_shared<PlainCopy>(std::move(out));
+}
+}  // namespace
+
+std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& given, const std::string& kind) {
+  const std::shared_ptr<Source> copied = plainGenesis(given);
+  const std::shared_ptr<Source>& image = copied ? copied : given;
   // A Famicom Disk System disk: 65500 bytes a side, maybe after a 16-byte head; each side begins "\x01*NINTENDO-HVC*".
   if (image && image->size() >= 65500 && image->size() <= 65500 * 8 + 16) {
     uint8_t h[32] = {};

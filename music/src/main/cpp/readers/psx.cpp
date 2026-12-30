@@ -171,9 +171,54 @@ void packedSongs(Container& container, Source& disc, const Places& places, std::
   }
 }
 
+uint32_t half(const std::vector<uint8_t>& d, size_t p) { return p + 2 <= d.size() ? uint32_t(d[p] | d[p + 1] << 8) : 0; }
+uint32_t whole(const std::vector<uint8_t>& d, size_t p) { return half(d, p) | half(d, p + 2) << 16; }
+
+// Parasite Eve: its sound sets have no number of their own. The game keeps a table of where each begins (in sectors, one
+// after another), and every place's file has a list of its songs: how long, where in the file, which set, which song.
+std::map<int, const Akao*> akaoTable(Source& disc, const std::vector<Akao>& sets) {
+  std::map<int, const Akao*> table;
+  std::vector<const Akao*> own;
+  for (const Akao& a : sets) if (a.old && a.first == 32 && a.at % 2048 == 0) own.push_back(&a);
+  std::sort(own.begin(), own.end(), [](const Akao* a, const Akao* b) { return a->at < b->at; });
+  if (own.size() < 16) return table;
+  const auto head = piece(disc, 0, std::min<int64_t>(disc.size(), 4 << 20));
+  const auto value = [&](size_t p) { return p + 2 <= head.size() ? int64_t(half(head, p)) : -1; };
+  for (size_t p = 512; p + 1024 < head.size(); p += 2) {
+    bool same = true;
+    for (size_t i = 1; i < 8 && same; ++i) same = value(p + i * 2) - value(p) == (own[i]->at - own[0]->at) / 2048;
+    if (!same) continue;
+    // The table begins with 0, the set every song shares.
+    int before = 0;
+    while (before < 100 && value(p - size_t(before) * 2) > 0) ++before;
+    const int64_t base = own[0]->at - value(p) * 2048;
+    for (int i = 0; i < 256; ++i) {
+      const int64_t from = value(p + size_t(i) * 2 - size_t(before) * 2), next = value(p + size_t(i) * 2 - size_t(before) * 2 + 2);
+      if (next < from) break;
+      if (next == from) continue;
+      for (const Akao& a : sets) if (a.old && a.at == base + from * 2048) table[i] = &a;
+    }
+    break;
+  }
+  return table;
+}
+const Akao* akaoListed(Source& disc, const Akao& song, const std::map<int, const Akao*>& table) {
+  const auto file = piece(disc, song.at, std::min<int64_t>(disc.size() - song.at, 0x40000));
+  const uint32_t length = uint32_t(song.size);
+  for (size_t p = 0; p + 12 <= file.size(); p += 4) {
+    if (whole(file, p) != length) continue;
+    const int64_t begin = song.at - int64_t(whole(file, p + 4));
+    const auto set = table.find(int(half(file, p + 8)));
+    if (begin > 0 && begin % 2048 == 0 && set != table.end()) return set->second;
+  }
+  return nullptr;
+}
+
 void akaoTracks(Container& container, Source& disc, const std::vector<Akao>& songs, const std::vector<Akao>& sets, const std::vector<int64_t>& lists, std::vector<Track>& tracks) {
   const bool say = std::getenv("PSXSAY");
   std::set<uint64_t> seen;
+  const std::map<int, const Akao*> table = sets[0].old && sets[0].also < 0 ? akaoTable(disc, sets) : std::map<int, const Akao*>();
+  if (say && !table.empty()) std::fprintf(stderr, "akao: a table of %zu sets\n", table.size());
   for (const Akao& song : songs) {
     if (scanStopped()) return;
     auto notes = piece(disc, song.at, song.size);
@@ -188,7 +233,8 @@ void akaoTracks(Container& container, Source& disc, const std::vector<Akao>& son
     std::map<int, const Akao*> others;
     const Akao* own = nullptr;
     const auto away = [&](const Akao& a) { return std::llabs(a.at - song.at); };
-    for (const Akao& a : sets) if (a.number == song.first && a.number < 0x10000 && (!own || away(a) < away(*own))) own = &a;
+    if (!table.empty()) own = akaoListed(disc, song, table);
+    else for (const Akao& a : sets) if (a.number == song.first && a.number < 0x10000 && (!own || away(a) < away(*own))) own = &a;
     for (const Akao& a : sets) {
       if (own && !own->old && a.first < own->first + own->count && own->first < a.first + a.count) continue;
       if (own && own->old && a.first >= own->first) continue;
@@ -197,8 +243,7 @@ void akaoTracks(Container& container, Source& disc, const std::vector<Akao>& son
     }
     std::vector<const Akao*> use;
     if (sets[0].old) {
-      // (Parasite Eve: its collections have no number and lie far from the songs, and what tells them apart is not known.
-      // The wrong instruments are worse than no song.)
+      // (The wrong instruments are worse than no song.)
       const bool told = own || sets[0].also >= 0 || std::any_of(others.begin(), others.end(), [&](const auto& o) { return o.first > 0 && o.first < 128 && away(*o.second) < (4 << 20); });
       if (!told) continue;
       for (const auto& [first, a] : others) if (use.size() < 7) use.push_back(a);
@@ -238,6 +283,80 @@ void akaoTracks(Container& container, Source& disc, const std::vector<Akao>& son
     const size_t before = tracks.size();
     if (score) scoreTrack(path, score, psxTitle(container, text, std::to_string(song.number)), tracks);
     if (say) std::fprintf(stderr, "akao song %d at %llx+%llx asks for %d: %s%s\n", song.number, static_cast<long long>(song.at), static_cast<long long>(song.size), song.first, own ? "there" : "MISSING", tracks.size() > before ? "" : score ? ", hardly a note" : ", not read");
+  }
+}
+
+// Square's other driver: every song names its banks by number, the nearest copy of each is taken.
+struct Smds { int64_t at, size; int key; };
+void smdsTracks(Container& container, Source& disc, const std::vector<Smds>& songs, const std::vector<Smds>& banks, std::vector<Track>& tracks) {
+  const bool say = std::getenv("PSXSAY");
+  std::set<uint64_t> seen;
+  int number = 0;
+  for (const Smds& song : songs) {
+    if (scanStopped()) return;
+    const auto notes = piece(disc, song.at, song.size);
+    uint64_t print = 1469598103934665603u;
+    for (uint8_t c : notes) print = (print ^ c) * 1099511628211u;
+    if (notes.empty() || !seen.insert(print).second) continue;
+    std::string text = "x0", missing;
+    char two[48];
+    const auto place = [&](const Smds& s) { std::snprintf(two, sizeof two, "~%llx-%llx", static_cast<long long>(s.at), static_cast<long long>(s.size)), text += two; };
+    place(song);
+    int found = 0;
+    for (const int key : smdsBanks(notes)) {
+      const Smds* best = nullptr;
+      for (const Smds& b : banks) if (b.key == key && (!best || std::llabs(b.at - song.at) < std::llabs(best->at - song.at))) best = &b;
+      if (!best) missing += " " + std::to_string(key);
+      else if (found < 8) place(*best), ++found;
+    }
+    const std::string path = std::string(kWholeDisc) + "/@score~notes~" + text + ".ps2score";
+    const auto score = found ? openScore(container, path) : nullptr;
+    double played = 0, used = 0;
+    if (score) scoreFit(*score, played, used);
+    ++number;
+    if (say) std::fprintf(stderr, "smds song %d at %llx (%s): %s, %.2f of its notes, no bank%s\n", number, static_cast<long long>(song.at), smdsTitle(notes).c_str(), score ? "read" : "NOT READ", played, missing.c_str());
+    if (played >= 0.7) scoreTrack(path, score, psxTitle(container, text, std::to_string(number)), tracks);
+  }
+}
+
+// tri-Ace's: every song has a number and its own instruments behind it; those that many songs share stand by themselves near
+// the front of the disc, as do the ones of short pieces that come without any.
+void aceTracks(Container& container, Source& disc, const std::vector<Smds>& songs, const std::vector<Smds>& banks, std::vector<Track>& tracks) {
+  const bool say = std::getenv("PSXSAY");
+  Smds common{0, 0, 0};
+  constexpr int kPart = 1 << 20;
+  for (int64_t at = 0; at < std::min<int64_t>(disc.size(), 64 << 20) && !common.size; at += kPart) {
+    if (scanStopped()) return;
+    const auto part = piece(disc, at, kPart);
+    for (size_t p = 0; p + 12 <= part.size(); p += 2048) {
+      static constexpr uint8_t kShared[6] = {0x14, 0, 1, 0, 0, 0};
+      if (std::memcmp(&part[p + 6], kShared, 6) != 0) continue;
+      const int64_t size = aceBankSize({part.begin() + std::ptrdiff_t(p), part.begin() + std::ptrdiff_t(p + 12)});
+      const auto end = size ? piece(disc, at + int64_t(p) + (part[p + 4] | part[p + 5] << 8) - 4, 4) : std::vector<uint8_t>{};
+      if (end != std::vector<uint8_t>(4, 0xFF)) continue;
+      common = {at + int64_t(p), size, 0};
+      break;
+    }
+  }
+  if (say) std::fprintf(stderr, "tri-Ace's shared instruments: %llx, %llx long\n", static_cast<long long>(common.at), static_cast<long long>(common.size));
+  std::set<uint64_t> seen;
+  // (Some songs are there more than once, and not every copy has its instruments behind it.)
+  for (const bool alone : {false, true}) {
+    for (size_t i = 0; i < songs.size(); ++i) {
+      if (scanStopped()) return;
+      if (alone == (banks[i].size > 0) || (alone && !common.size)) continue;
+      const auto notes = aceOpened(piece(disc, songs[i].at, songs[i].size));
+      uint64_t print = 1469598103934665603u;
+      for (uint8_t c : notes) print = (print ^ c) * 1099511628211u;
+      if (notes.empty() || !seen.insert(print).second) continue;
+      std::string text = "y0";
+      char two[48];
+      for (const Smds& s : {songs[i], banks[i], common}) if (s.size) std::snprintf(two, sizeof two, "~%llx-%llx", static_cast<long long>(s.at), static_cast<long long>(s.size)), text += two;
+      const std::string path = std::string(kWholeDisc) + "/@score~notes~" + text + ".ps2score";
+      const auto score = openScore(container, path);
+      if (say) std::fprintf(stderr, "tri-Ace song %d at %llx: %s\n", aceNumber(notes), static_cast<long long>(songs[i].at), score ? alone ? "read, with the shared instruments" : "read" : "NOT READ");
+      if (score) scoreTrack(path, score, "Song " + std::to_string(aceNumber(notes)), tracks);
+    }
   }
 }
 
@@ -317,6 +436,105 @@ void gianSongs(Container& container, Source& disc, const Places& places, std::ve
       if (say) std::fprintf(stderr, "song in %s: %s, %.2f of its notes\n", file->path.c_str(), score ? "read" : "NOT READ", played);
       if (played >= 0.7) scoreTrack(path, score, psxTitle(container, text, count > 1 ? std::to_string(number) : "0"), tracks);
     }
+  }
+}
+
+// Crash Team Racing: a file with every song, its instruments in a few of the banks. Two short songs are there in nearly every
+// file (the masks'), three race tracks share one, and the world map's plays with other instruments in each of the five worlds.
+void howlTracks(Container& container, Source& disc, int64_t from, std::vector<Track>& tracks) {
+  const bool say = std::getenv("PSXSAY");
+  HowlHead h;
+  if (!howlHead(piece(disc, from, 40), h) || !howlHead(piece(disc, from, int64_t(h.size)), h) || h.lengths.empty()) return;
+  std::vector<std::vector<int>> has;
+  std::vector<uint32_t> long_;
+  for (const uint32_t at : h.banks) {
+    uint32_t size = 0;
+    has.push_back(howlBank(h, piece(disc, from + at, 2048), size));
+    long_.push_back(size);
+  }
+  std::set<uint64_t> seen;
+  int number = 0;
+  for (const uint32_t at : h.songs) {
+    if (scanStopped()) return;
+    auto file = piece(disc, from + at, 4);
+    if (file.size() < 4 || le32(file.data()) > (256u << 10)) continue;
+    file = piece(disc, from + at, le32(file.data()));
+    const HowlSong song = howlSong(file);
+    std::set<int> open(song.sounds.begin(), song.sounds.end());
+    char text[80];
+    std::snprintf(text, sizeof text, "~%llx-%zx~%llx-%zx", static_cast<long long>(from), h.size, static_cast<long long>(from + at), file.size());
+    std::string places = text;
+    // The fewest banks with all it needs: the one with the most of what is open, until there is none left.
+    for (int n = 0; n < 12 && !open.empty(); ++n) {
+      size_t best = 0, most = 0;
+      for (size_t b = 0; b < has.size(); ++b) {
+        const size_t count = size_t(std::count_if(open.begin(), open.end(), [&](int s) { return std::find(has[b].begin(), has[b].end(), s) != has[b].end(); }));
+        if (count > most) most = count, best = b;
+      }
+      if (!most) break;
+      for (const int s : has[best]) open.erase(s);
+      std::snprintf(text, sizeof text, "~%llx-%x", static_cast<long long>(from + h.banks[best]), long_[best]);
+      places += text;
+    }
+    if (say && !open.empty()) std::fprintf(stderr, "howl song at %x: %zu sounds are in no bank\n", at, open.size());
+    for (size_t i = 0; i < song.songs.size(); ++i) {
+      std::vector<int> ways{0};
+      if (file[song.songs[i] + 1] == 20) {
+        // Which of its tracks each world plays (bits: Gem Stone Valley, N. Sanity Beach, The Lost Ruins, Glacier Park, Citadel City).
+        static constexpr uint8_t kWorlds[20] = {31, 23, 8, 31, 16, 31, 1, 8, 1, 16, 1, 31, 4, 4, 2, 31, 16, 8, 16, 2};
+        for (int w = 0; w < 5; ++w) {
+          int bits = 0;
+          for (int t = 0; t < 20; ++t) bits |= (kWorlds[t] >> w & 1) << t;
+          ways.push_back(bits);
+        }
+      }
+      for (const int way : ways) {
+        const std::string said = "r" + std::to_string(int(i) | way << 4) + places, path = std::string(kWholeDisc) + "/@score~notes~" + said + ".ps2score";
+        uint64_t print = 0;
+        if (!howlScore(piece(disc, from, int64_t(h.size)), file, int(i) | way << 4, {}, &print) || !seen.insert(print).second) continue;
+        const auto score = openScore(container, path);
+        double played = 0, share = 0;
+        if (score) scoreFit(*score, played, share);
+        ++number;
+        if (say) std::fprintf(stderr, "howl song %d at %x (%zu, %x): %s, %.2f of its notes, %s\n", number, at, i, way, score ? "read" : "NOT READ", played, path.c_str());
+        if (score && played >= 0.7) scoreTrack(path, score, psxTitle(container, said, std::to_string(number)), tracks);
+      }
+    }
+  }
+}
+
+// Threads of Fate: every room has its song's pack along (the same one up to dozens of times), its sounds in the file before.
+void hosaTracks(Container& container, Source& disc, const std::vector<int64_t>& packs, std::vector<Track>& tracks) {
+  const bool say = std::getenv("PSXSAY");
+  std::set<uint64_t> seen;
+  int number = 0;
+  for (const int64_t at : packs) {
+    if (scanStopped()) return;
+    auto pack = piece(disc, at, 128 << 10);
+    const auto sounds = hosaSounds(pack);
+    size_t used = 0;
+    if (sounds.empty() || !hosaScore(pack, {}, &used) || used > pack.size()) continue;
+    pack.resize(used);
+    uint64_t print = 1469598103934665603u;
+    for (uint8_t c : pack) print = (print ^ c) * 1099511628211u;
+    if (!seen.insert(print).second) continue;
+    // The file before it begins where every sound has its empty block at the place it should.
+    const int64_t least = (int64_t(sounds.back()) + 32 + 2047) / 2048 * 2048, back = std::max<int64_t>(0, at - least - (256 << 10));
+    const auto before = piece(disc, back, at - back);
+    int64_t from = -1;
+    const auto silent = [&](size_t p) { return p + 32 <= before.size() && std::all_of(before.begin() + std::ptrdiff_t(p), before.begin() + std::ptrdiff_t(p) + 16, [](uint8_t c) { return !c; }); };
+    for (int64_t p = at - least; p >= back && from < 0; p -= 2048) {
+      if (silent(size_t(p - back)) && std::all_of(sounds.begin(), sounds.end(), [&](uint32_t s) { return silent(size_t(p - back) + s); })) from = p;
+    }
+    ++number;
+    char text[120];
+    std::snprintf(text, sizeof text, "o0~%llx-%zx~%llx-%llx", static_cast<long long>(at), used, static_cast<long long>(from), static_cast<long long>(at - from));
+    const std::string path = std::string(kWholeDisc) + "/@score~notes~" + text + ".ps2score";
+    const auto score = from >= 0 ? openScore(container, path) : nullptr;
+    double played = 0, share = 0;
+    if (score) scoreFit(*score, played, share);
+    if (say) std::fprintf(stderr, "hosa song %d at %llx: %s, %.2f of its notes\n", number, static_cast<long long>(at), score ? "read" : "NOT READ", played);
+    if (score && played >= 0.7) scoreTrack(path, score, psxTitle(container, text, std::to_string(number)), tracks);
   }
 }
 
@@ -455,7 +673,13 @@ std::string psxTitle(Container& disc, const std::string& said, const std::string
   if (std::sscanf(said.c_str(), "%c%d~%llx", &kind, &index, &at) != 3) return "Music " + number;
   const Entry* in = Places(disc).at(at);
   // (Square's songs have numbers of their own.)
-  if (kind == 'k' || kind == 'b' || kind == 'm') return "Song " + number;
+  if (kind == 'k' || kind == 'b' || kind == 'm' || kind == 'o' || kind == 'r') return "Song " + number;
+  if (kind == 'x') {
+    // (These have a title in them, if only the name of the file they were made from.)
+    const auto disc_ = disc.image();
+    const std::string title = disc_ ? smdsTitle(piece(*disc_, at, 256)) : "";
+    return title.size() < 3 || title.rfind("music", 0) == 0 ? "Song " + number : title;
+  }
   const std::string name = in ? named(in->path) : "Music";
   return number.empty() || number == "0" ? name : name + " " + number;
 }
@@ -529,14 +753,24 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
   std::vector<Akao> akaoSongs, akaoSets;
   std::vector<int64_t> akaoLists;  // (lists of sound effects)
   std::vector<Heart> heartSongs, heartBanks;
-  std::vector<int64_t> hmpk;
+  std::vector<int64_t> hmpk, hosa, howls;
+  std::vector<Smds> smdsSongs, wdsBanks, aceSongs, aceBanks;
   std::vector<FilmHead> films;
   std::vector<int64_t> begins;  // where a sound may begin: sixteen empty bytes, then sound
-  // Where films and long streams lie nothing is looked for.
+  // Where films and long streams lie nothing is looked for. (Not at place 0: a CD's audio tracks are told apart by a name
+  // alone, and a directory may name the films of a game's other discs. Nor where other files lie as well.)
   std::vector<std::pair<int64_t, int64_t>> skip;
-  for (const Entry* e : places.files) if (passed(lowerCase(e->path.substr(e->path.rfind('.') + 1))) && e->size > (1 << 20) && e->path.find(".MIX.") == std::string::npos) skip.push_back({e->offset, e->offset + e->size});
+  const auto isFilm = [](const Entry& e) { return passed(lowerCase(e.path.substr(e.path.rfind('.') + 1))); };
+  for (const Entry* e : places.files) {
+    if (!isFilm(*e) || e->size <= (1 << 20) || e->path.find(".MIX.") != std::string::npos || e->offset < 16 * 2048) continue;
+    // (A long stream may say its length in raw sectors, and so reach a little into the next file.)
+    int64_t to = e->offset + e->size;
+    for (const Entry* o : places.files) if (o->offset >= e->offset && o->size > 2048 && !isFilm(*o) && e->path.compare(0, o->path.size() + 1, o->path + "/") != 0) { to = std::min(to, o->offset); break; }
+    if (to - e->offset >= e->size / 8 * 7 - (64 << 10)) skip.push_back({e->offset, to});
+  }
   constexpr int64_t kPart = 1 << 20;
   std::vector<uint8_t> part(size_t(kPart) + 96);
+  if (std::getenv("PSXSAY")) for (const auto& [from, to] : skip) std::fprintf(stderr, "left out: %llx-%llx\n", static_cast<long long>(from), static_cast<long long>(to));
   size_t film = 0;
   for (int64_t at = 0; at + 96 < disc->size(); at += kPart) {
     if (scanStopped()) return;
@@ -611,6 +845,25 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
         song.bytes.shrink_to_fit();
         song.count = 1;
         songs.push_back(std::move(song));
+      } else if (v == 0x73646D73 && smdsSongs.size() < 4000) {  // "smds"
+        const auto head = piece(*disc, at + int64_t(i), 128);
+        if (const int64_t size = smdsSize(head)) smdsSongs.push_back({at + int64_t(i), size, 0});
+      } else if ((v == 0x20736477 || v == 0x73647764) && wdsBanks.size() < 4000) {  // "wds ", "dwds"
+        Smds b{at + int64_t(i), 0, 0};
+        if (wdsHead(piece(*disc, b.at, 48), b.key, b.size) && b.at + b.size <= disc->size()) wdsBanks.push_back(b);
+      } else if ((v & 0xFFFFFF) == 0x5A4C53 && v >> 24 <= 3 && at + int64_t(i) >= 4 && aceSongs.size() < 4000) {  // "SLZ"
+        const auto head = piece(*disc, at + int64_t(i) - 4, 28);
+        const int64_t size = head.size() == 28 ? aceSize({head.begin() + 4, head.end()}) : 0;
+        if (!size) continue;
+        aceSongs.push_back({at + int64_t(i), size, 0});
+        // (Before it stands how far on its instruments are.)
+        const int64_t on = uint32_t(head[0] | head[1] << 8 | head[2] << 16 | head[3] << 24), bank = at + int64_t(i) - 4 + on;
+        const int64_t long_ = on >= size && on < size + 64 && bank + 12 <= disc->size() ? aceBankSize(piece(*disc, bank, 12)) : 0;
+        aceBanks.push_back({bank, bank + long_ <= disc->size() ? long_ : 0, 0});
+      } else if (v == 0x4C574F48 && !((at + int64_t(i)) & 2047)) {  // "HOWL"
+        if (howls.size() < 40) howls.push_back(at + int64_t(i));
+      } else if (v == 0x504D4742 && !((at + int64_t(i)) & 2047)) {  // "BGMPACK "
+        if (hosa.size() < 2000) hosa.push_back(at + int64_t(i));
       } else if (v == 0x4B504D68 && !((at + int64_t(i)) & 2047)) {  // "hMPK"
         hmpk.push_back(at + int64_t(i));
       } else if (v == 0x53455171 && at + int64_t(i) >= 60) {  // "qQES", behind its head
@@ -661,6 +914,8 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
   if (say) std::fprintf(stderr, "psx: %zu banks, %zu songs, %zu places sounds may begin\n", banks.size(), songs.size(), begins.size());
   if (say) std::fprintf(stderr, "heart: %zu songs, %zu with banks\n", heartSongs.size(), heartBanks.size());
   if (!heartSongs.empty() && !heartBanks.empty()) heartTracks(container, *disc, heartSongs, heartBanks, tracks);
+  if (!aceSongs.empty()) aceTracks(container, *disc, aceSongs, aceBanks, tracks);
+  if (!smdsSongs.empty() && !wdsBanks.empty()) smdsTracks(container, *disc, smdsSongs, wdsBanks, tracks);
   {
     // Parasite Eve II: the bank, its song and its sounds, each on the next sector.
     std::set<uint64_t> heard;
@@ -686,6 +941,8 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
       if (played >= 0.7) scoreTrack(path, score, psxTitle(container, text, std::to_string(number)), tracks);
     }
   }
+  for (const int64_t from : howls) howlTracks(container, *disc, from, tracks);
+  if (!hosa.empty()) hosaTracks(container, *disc, hosa, tracks);
   gianSongs(container, *disc, places, tracks);
   gearTracks(container, *disc, places, tracks);
   packedSongs(container, *disc, places, akaoSongs, akaoSets);
@@ -693,8 +950,81 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
   if (!akaoSongs.empty() && !akaoSets.empty()) akaoTracks(container, *disc, akaoSongs, akaoSets, akaoLists, tracks);
   if (songs.empty() || banks.empty()) return;
 
+  // The Legend of Dragoon: a song, its bank and its sounds in one group with a number; the sounds that have no room there
+  // follow from the next sector on. Songs alone in their groups (fights that are won) take the banks of the songs behind them,
+  // the first the first and so on (the fight's own instruments go on playing); else the bank of their number.
+  std::map<int64_t, int64_t> groups;    // where a group begins, its bank
+  std::map<int, int64_t> numberedBanks;
+  const auto group = [&](int64_t place, int64_t& from, std::vector<uint8_t>& bytes, uint32_t& files) {
+    for (from = place / 2048 * 2048; from >= 0 && place - from < 0x10000; from -= 2048) {
+      bytes = piece(*disc, from, 64);
+      if (bytes.size() == 64 && std::memcmp(bytes.data(), "MRG\x1a", 4) == 0) return files = le32(&bytes[4]), files >= 3 && files <= 5;
+    }
+    return false;
+  };
+  for (Bank& b : banks) {
+    int64_t from = 0;
+    uint32_t files = 0;
+    std::vector<uint8_t> head;
+    if (!b.plain || !group(b.at, from, head, files) || files < 4 || from + le32(&head[8 + (files - 2) * 8]) != b.at) continue;
+    const int64_t at = from + le32(&head[8 + (files - 1) * 8]), size = std::min<int64_t>(le32(&head[12 + (files - 1) * 8]), b.head.body);
+    if (at <= b.at || size <= 0) continue;
+    b.body = at, b.parts = {{at, size}};
+    if (size < b.head.body) b.parts.push_back({(at + size + 2047) / 2048 * 2048, b.head.body - size});
+    groups[from] = b.at;
+    if (const auto number = piece(*disc, from + le32(&head[8]), 2); number.size() == 2) numberedBanks.emplace(number[0] | number[1] << 8, b.at);
+  }
+  std::vector<Song*> alone;
+  if (!groups.empty()) for (Song& s : songs) {
+    int64_t from = 0, place = 0;
+    uint32_t files = 0;
+    std::vector<uint8_t> head, more;
+    if (!s.plain || !group(s.at, from, head, files)) continue;
+    if (const auto own = groups.find(from); own != groups.end()) { s.bank = own->second, alone.clear(); continue; }
+    alone.push_back(&s);
+    std::vector<int64_t> next;
+    const auto after = std::upper_bound(songs.begin(), songs.end(), s.at, [](int64_t at, const Song& other) { return at < other.at; });
+    const bool last = after == songs.end() || !after->plain || (group(after->at, place, more, files) && groups.count(place));
+    if (last) {
+      for (auto g = groups.upper_bound(s.at); g != groups.end() && g->first < s.at + (8 << 20) && next.size() < alone.size(); ++g) next.push_back(g->second);
+      if (next.size() == alone.size()) for (size_t i = 0; i < alone.size(); ++i) alone[i]->bank = next[i];
+      alone.clear();
+      if (s.bank >= 0) continue;
+    }
+    if (const auto number = piece(*disc, from + le32(&head[8]), 2); number.size() == 2)
+      if (const auto other = numberedBanks.find(number[0] | number[1] << 8); other != numberedBanks.end()) s.bank = other->second;
+  }
+
+  // Ape Escape: before the first of a level's two banks stands how long five things are and where they begin from there: the
+  // song's bank, the effects' bank, the song, and the sounds of either bank.
+  for (Bank& b : banks) {
+    if (!b.plain || !b.parts.empty() || b.at < 40) continue;
+    const auto head = piece(*disc, b.at - 40, 40);
+    if (head.size() < 40 || le32(&head[20]) != 40 || int64_t(le32(&head[0])) != b.head.size || int64_t(le32(&head[12])) != b.head.body || le32(&head[28]) <= 40 || le32(&head[32]) <= le32(&head[28])) continue;
+    const int64_t own = b.at - 40 + le32(&head[28]);
+    for (Song& s : songs) {
+      if (!s.plain || s.at != own) continue;
+      s.bank = b.at, b.body = b.at - 40 + le32(&head[32]), b.parts = {{b.body, b.head.body}};
+    }
+  }
+
+  // (Its mini games: two banks in one file; the sounds of both in another that begins with where they are.)
+  for (size_t i = 0; i + 1 < banks.size(); ++i) {
+    Bank &one = banks[i], &two = banks[i + 1];
+    const Entry* own = places.at(one.at);
+    if (!one.plain || !two.plain || !one.parts.empty() || !two.parts.empty() || !own || own != places.at(two.at)) continue;
+    for (const Entry* e : places.files) {
+      if (e == own || folder(e->path) != folder(own->path) || e->size < 12 + one.head.body + two.head.body) continue;
+      const auto head = piece(*disc, e->offset, 12);
+      if (head.size() < 12 || le32(&head[0]) != 12 || le32(&head[4]) != 12 + one.head.body || le32(&head[8]) != 12 + one.head.body + two.head.body) continue;
+      one.body = e->offset + 12, one.parts = {{one.body, one.head.body}}, two.body = one.body + one.head.body, two.parts = {{two.body, two.head.body}};
+      break;
+    }
+  }
+
   // Where each bank's sounds are: behind the head, in a file of the same name or length, or the nearest place they fit.
   for (Bank& b : banks) {
+    if (!b.parts.empty()) continue;
     auto parts = waves.of(b.at);
     int64_t all = 0;
     for (auto& [at, size] : parts) size = std::min(size, b.head.body - all), all += size;
@@ -781,7 +1111,7 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
     for (int i = 0; i < song.count; ++i) {
       const int number = ++numbered[file];
       if (again) continue;
-      if (song.bank >= 0) {
+      if (song.bank >= 0 && !song.plain) {
         const auto own = byPlace.find(song.bank);
         if (say && own == byPlace.end()) std::fprintf(stderr, "song %llx: no bank\n", static_cast<long long>(song.at));
         if (own == byPlace.end()) continue;
@@ -819,7 +1149,7 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
       struct Choice { const Bank* bank; int64_t away; double bonus; };
       std::vector<Choice> near;
       for (const Bank& b : banks) {
-        if (b.plain != song.plain || b.squeezed) continue;
+        if (b.plain != song.plain || b.squeezed || (song.plain && song.bank >= 0 && song.bank != b.at)) continue;
         const int64_t from = std::min(b.at, b.body == b.at + b.head.size ? b.at : b.at), to = b.body == b.at + b.head.size ? b.body + b.head.body : b.at + b.head.size;
         const int64_t away = song.at >= to ? song.at - to : from >= song.at + song.size ? from - song.at - song.size : 0;
         const Entry* own = places.at(b.at);

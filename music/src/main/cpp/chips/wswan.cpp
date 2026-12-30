@@ -179,6 +179,7 @@ public:
     for (int i = 0; i < 64; ++i) out.push_back({0, uint16_t(0x400 | i), s.ram[wavesAt() + i]});
     for (int p = 0x80; p < 0x95; ++p) if (p != 0x8F && (p < 0x88 || p > 0x8B) && p != 0x92 && p != 0x93) out.push_back({0, uint16_t(p), s.io[p]});
     for (int p = 0x88; p < 0x8C; ++p) out.push_back({0, uint16_t(p), uint8_t(p == 0x89 && (s.io[0x90] & 0x20) ? 0x80 : 0)});  // (silent until a note begins)
+    for (int p = 0x88; p < 0x8C; ++p) if (p != 0x89 || !(s.io[0x90] & 0x20)) out.push_back({0, uint16_t(kStood | p), s.io[p]});
     return out;
   }
   bool chip(const ChipWrite& w) const override { return w.where >= 0x80; }
@@ -208,7 +209,10 @@ public:
     for (int c = 0; c < 4; ++c) if (r[c * 8 + 2] && (r[0x20] >> c & 1) && !(c == 1 && (r[0x20] & 0x20))) return false;
     return true;
   }
-  std::vector<uint8_t> vgm(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop) const override {
+  std::vector<uint8_t> vgm(const std::vector<ChipWrite>& before, const std::vector<ChipWrite>& played, uint64_t from, uint64_t until, uint64_t loop) const override {
+    std::vector<ChipWrite> standing;
+    const std::vector<ChipWrite> writes = asLoudAsItStood(before, played, from, clocksASecond(), standing,
+        [](int where) { return where >= 0x80 && where < 0x88 ? (where - 0x80) >> 1 : -1; }, [](int where) { return where >= 0x88 && where < 0x8C ? where - 0x88 : -1; });
     auto memory = [](const ChipWrite& w, std::vector<uint8_t>& out) {
       if (w.where >= 0x400) out.insert(out.end(), {0xC6, 0, uint8_t(w.where & 63), w.value});
       else if (w.where >= 0x80) out.insert(out.end(), {0xBC, uint8_t(w.where & 0x7F), w.where == 0x8F ? uint8_t(0) : w.value});

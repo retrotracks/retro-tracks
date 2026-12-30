@@ -179,6 +179,32 @@ void Watch::outside(uint16_t address, uint8_t value) {
 
 // --- A file anybody's player can read -------------------------------------------------------------------------------
 
+std::vector<ChipWrite> asLoudAsItStood(const std::vector<ChipWrite>& before, const std::vector<ChipWrite>& played, uint64_t from, double second,
+                                       std::vector<ChipWrite>& standing, int (*use)(int), int (*loud)(int)) {
+  const size_t none = played.size();
+  const ChipWrite* stood[4] = {};
+  size_t touched[4] = {none, none, none, none}, said[4] = {none, none, none, none};
+  for (const ChipWrite& w : before) {
+    if ((w.where & 0xF000) != kStood) standing.push_back(w);
+    else if (const int v = loud(w.where & 0xFFF); v >= 0) stood[v] = &w;
+  }
+  for (size_t i = 0; i < none; ++i) {
+    if (played[i].time < from) continue;
+    if (const int v = use(played[i].where); v >= 0 && touched[v] == none) touched[v] = i;
+    if (const int v = loud(played[i].where); v >= 0 && said[v] == none) said[v] = i;
+  }
+  std::vector<ChipWrite> out;
+  out.reserve(none + 4);
+  for (size_t i = 0; i < none; ++i) {
+    for (int v = 0; v < 4; ++v) {
+      if (!stood[v] || touched[v] != i || said[v] < i) continue;
+      if (said[v] == none || double(played[said[v]].time - played[i].time) > second / 20) out.push_back({played[i].time, uint16_t(stood[v]->where & 0xFFF), stood[v]->value});
+    }
+    out.push_back(played[i]);
+  }
+  return out;
+}
+
 std::vector<uint8_t> vgmOf(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop, double clocks, int clockAt,
                            uint32_t chipClock, uint8_t command, const std::function<bool(const ChipWrite&, std::vector<uint8_t>&)>& memory) {
   std::vector<uint8_t> out(0x100);
@@ -632,12 +658,18 @@ struct Search {
     uint8_t registers[kRegisters];
     std::memcpy(registers, r.registers, sizeof registers);
     // (The NES has three registers: "7" is a place the number has to stand in, named by the next two. Rare's later games.)
-    if (r.in == 7 && m.registers() == 3) m.poke(uint16_t(registers[3] | registers[4] << 8), uint8_t(number));
+    uint64_t mapper = r.mapper;
+    // (The Game Boy: "11" is a place as well, the last pair of registers, and something else may have to stand beside it: Donkey Kong
+    // Land's levels have a number for their song and one for its instruments, which are copied into the cartridge's memory first.)
+    if (r.in == 11 && m.handsPlaces()) {
+      m.poke(uint16_t(registers[6] << 8 | registers[7]), uint8_t(number));
+      if (mapper & ChipRecipe::kBeside) m.poke(uint16_t(mapper >> 8), uint8_t(mapper >> 24)), mapper &= ~(ChipRecipe::kBeside | 0xFFFFFF00ull);
+    } else if (r.in == 7 && m.registers() == 3) m.poke(uint16_t(registers[3] | registers[4] << 8), uint8_t(number));
     else if (r.in < 8) registers[r.in] = uint8_t(number);
     else m.place(registers, r.in, number);
     uint64_t most = uint64_t(patience * second);
     if (const auto l = lasted.find(r.where); l != lasted.end()) most = std::max(most, std::min(uint64_t(6 * second), l->second + l->second / 3 + uint64_t(0.3 * second)));
-    return m.call(r.where, registers, r.mapper, most);
+    return m.call(r.where, registers, mapper, most);
   }
 
   // Back to the moment, silence asked for first when the game knows it, then the song. `from` = when it was asked for.
@@ -1657,6 +1689,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     }
     const std::vector<int> handed = search.handed(recipe);
     const std::set<int> named(handed.begin(), handed.end());
+    if (std::getenv("CHIPEACH")) tell("  (at " + std::to_string(recipe.warm) + ", player " + hex(recipe.player) + ", banks " + std::to_string(recipe.playerMapper) + " and " + std::to_string(recipe.mapper) + ", every " + std::to_string(recipe.every) + ", in " + std::to_string(recipe.in) + ", handed " + [&] { std::string s; for (const uint8_t x : recipe.registers) s += std::to_string(x) + " "; s += "/"; for (const uint8_t x : recipe.playerRegisters) s += " " + std::to_string(x); return s; }() + ")");
     if (std::getenv("CHIPEACH")) tell("  best way: silence " + std::to_string(recipe.quiet) + (recipe.still ? ", the player alone" : "") + ", the program names " + std::to_string(named.size()));
     int low = 1 << 20, high = -1, both = 0;
     for (const int v : named) if (g.songs.count(v)) low = std::min(low, v), high = std::max(high, v), ++both;

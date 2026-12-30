@@ -111,6 +111,7 @@ struct Book {
   std::unordered_map<std::string, std::string> names;               // by print: real names of songs (knownNames())
   std::set<std::string> loose;                                      // game codes that only homebrew has
   std::set<std::string> altered;                                    // prints of hacks and pirate copies
+  std::unordered_map<std::string, int> players;                     // by print: the older player a game keeps (playerVersion())
   std::unordered_map<std::string, std::string> roms;                // console:crc32 of a cartridge without its file's head -> print
   bool putMove(const std::string& line) {
     const auto parts = split(line, '\t');
@@ -161,6 +162,10 @@ struct Book {
       }
       if (line.rfind("@loose\t", 0) == 0) {
         if (!check) loose.insert(line.substr(7));
+        continue;
+      }
+      if (line.rfind("@player\t", 0) == 0) {
+        if (!check && line.size() > 25) players[line.substr(8, 16)] = std::atoi(line.c_str() + 25);
         continue;
       }
       if (line.rfind("@move\t", 0) == 0) {
@@ -437,6 +442,16 @@ std::vector<Moved> movedOf(const std::string& print) {
     }
   }
   return out;
+}
+
+int playerVersion(Container& container) {
+  // (PLAYER=<n>: all games with that one, to compare before and after a change on the PC.)
+  static const int forced = [] { const char* n = std::getenv("PLAYER"); return n ? std::atoi(n) : 0; }();
+  if (forced > 0) return forced;
+  const Book& book = built();
+  if (book.players.empty()) return kNewestPlayer;
+  const auto found = book.players.find(knownPrint(container));
+  return found == book.players.end() ? kNewestPlayer : found->second;
 }
 
 std::string knownNames(const std::string& print) {

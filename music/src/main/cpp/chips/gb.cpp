@@ -35,6 +35,8 @@ public:
     kind_ = type >= 1 && type <= 3 ? 1 : type == 5 || type == 6 ? 2 : (type >= 0x0F && type <= 0x13) || type >= 0xFC ? 3 : type >= 0x19 && type <= 0x22 ? 5 : type >= 0x0B && type <= 0x0D ? 1 : type ? 5 : 0;
     if (type == 0xFF) kind_ = 1;
     banks_ = std::max<size_t>(2, rom_->size() >> 14);
+    if (type == 0xFF && banks_ > 32) kind_ = 6;  // Hudson's HuC1: as the MBC1, but six bits for the bank in one go (Pokemon Card GB)
+    tilt_ = type == 0x22;
     static const int sizes[] = {0x2000, 0x2000, 0x2000, 0x8000, 0x20000, 0x10000};
     sram_.resize(size_t(sizes[std::min<int>(5, (*rom_)[0x149])]));
     power();
@@ -102,6 +104,7 @@ public:
   void poke(uint16_t address, uint8_t value) override { put(address, value); }
   uint8_t peek(uint16_t address) const override { return const_cast<GameBoy*>(this)->get(address); }
   int registers() const override { return 8; }
+  bool handsPlaces() const override { return true; }
   std::vector<int> handed(uint32_t where, int in) const override {
     // Two bytes of address after "call" or "jump"; a place in memory follows "write A to".
     const auto& rom = *rom_;
@@ -158,6 +161,10 @@ public:
       const bool loud = i == 2 || i == 7 || i == 0x11, starts = i == 4 || i == 9 || i == 14 || i == 0x13, on = i == 10;
       say(i, loud || on ? 0 : starts ? s.io[0x10 + i] & 0x47 : s.io[0x10 + i]);
     }
+    // (From 0x40 on, for the song's file alone, as the search takes a voice for silent until the song itself says how loud it is:
+    // the loudness of the voices and the third one's switch as they really stand, and at 0x5E whether that one is sounding.)
+    for (const int i : {2, 7, 10, 0x11}) say(0x40 + i, s.io[0x10 + i]);
+    say(0x5E, s.ends[2] > s.clock);
     return out;
   }
   uint32_t note(const ChipWrite& w, uint8_t* r) const override {
@@ -186,6 +193,7 @@ private:
   std::vector<ChipWrite> writes_;
   Core s;
   int kind_ = 0;
+  bool tilt_ = false;
   size_t banks_ = 2;
   const uint8_t* home_ = nullptr;
   const uint8_t* away_ = nullptr;
@@ -217,6 +225,8 @@ private:
     if (a < 0xC000) {
       if (kind_ == 3 && s.ram >= 8 && s.ram <= 12) return 0;  // the clock
       if (kind_ == 2) return sram_[a & 0x1FF] | 0xF0;
+      // The MBC7: held level, and its little memory says that it is ready (Kirby - Tilt 'n' Tumble waits for that).
+      if (tilt_) { static const uint8_t level[] = {0, 0, 0xD0, 0x81, 0xD0, 0x81, 0, 0xFF, 1, 1, 1, 1, 1, 1, 1, 1}; return level[a >> 4 & 15]; }
       return sram_[((size_t(s.ram) << 13) | (a & 0x1FFF)) % sram_.size()];
     }
     if (a < 0xE000) return *workAt(a);
@@ -363,6 +373,10 @@ private:
       case 3:
         if (a >= 0x2000 && a < 0x4000) s.rom = v ? v & (banks_ > 128 ? 0xFF : 0x7F) : 1;
         else if (a >= 0x4000 && a < 0x6000) s.ram = v & 15;
+        break;
+      case 6:
+        if (a >= 0x2000 && a < 0x4000) s.rom = v & 0x3F ? v & 0x3F : 1;
+        else if (a >= 0x4000 && a < 0x6000) s.ram = v & 3;
         break;
       default:
         if (a >= 0x2000 && a < 0x3000) s.rom = uint16_t((s.rom & 0x100) | v);
@@ -730,7 +744,46 @@ void GameBoy::go(uint64_t until, W* watch) {
 // --- The file that comes out ----------------------------------------------------------------------------------------
 
 std::vector<uint8_t> GameBoy::vgm(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop) const {
-  return vgmOf(standing, writes, from, until, loop, clocksASecond(), 0x80, 4194304, 0xB3, {});
+  // Many games switch the third voice on and begin it once, when the console is switched on, and from then on only change its
+  // pitch and its loudness (Kirby's Dream Land, one game in seven). A song that began without that had no bass. The same goes
+  // for a loudness that is set only once: it counts again with every note.
+  std::vector<ChipWrite> first, told;
+  uint8_t was[0x20] = {};
+  bool known = false;
+  for (const ChipWrite& w : standing) {
+    if (w.where < 0x40) first.push_back(w);
+    else if (w.where < 0x60) was[w.where - 0x40] = w.value, known = true;
+  }
+  if (!known) return vgmOf(standing, writes, from, until, loop, clocksASecond(), 0x80, 4194304, 0xB3, {});
+  for (ChipWrite& w : first) if (w.where == 2 || w.where == 7 || w.where == 0x11) w.value = was[w.where];
+  uint8_t level = 0;  // how loud the third voice stands
+  for (const ChipWrite& w : first) if (w.where == 12) level = w.value;
+  const ChipWrite* touched = nullptr;  // the song's first word to the third voice, and the first on its loudness
+  const ChipWrite* loudness = nullptr;
+  for (const ChipWrite& w : writes) {
+    if (w.time < from || w.where < 10 || w.where > 14) continue;
+    if (!touched) touched = &w;
+    if (w.where == 12) { loudness = &w; break; }
+  }
+  if (was[10] & 0x80) {
+    // (It is begun without a sound: what still sounds at this moment belongs to the song before.)
+    if (was[0x1E]) for (ChipWrite& w : first) if (w.where == 12) w.value = 0;
+    for (size_t i = 0; i < first.size(); ++i) if (first[i].where == 10) first[i].value = 0x80;
+    if (was[0x1E]) {
+      uint8_t high = 0;
+      for (const ChipWrite& w : first) if (w.where == 14) high = w.value;
+      first.push_back({0, 14, uint8_t(0x80 | (high & 7))});
+    }
+  }
+  // A song that never says how loud, or not at once: as loud as it stood.
+  const bool late = was[10] & 0x80 && was[0x1E] && touched && (!loudness || double(loudness->time - touched->time) > clocksASecond() / 20);
+  if (!late) return vgmOf(first, writes, from, until, loop, clocksASecond(), 0x80, 4194304, 0xB3, {});
+  told.reserve(writes.size() + 1);
+  for (const ChipWrite& w : writes) {
+    if (&w == touched) told.push_back({w.time, 12, level});
+    told.push_back(w);
+  }
+  return vgmOf(first, told, from, until, loop, clocksASecond(), 0x80, 4194304, 0xB3, {});
 }
 
 } // namespace

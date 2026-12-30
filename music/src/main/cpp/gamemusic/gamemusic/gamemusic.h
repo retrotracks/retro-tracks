@@ -133,6 +133,12 @@ public:
 // How many files of the last scan on this thread were given up on for taking too long.
 int scanCutShort();
 
+// The games of a console share one player. When it is changed for the sake of some of them, those the change was not made for or
+// not found right with keep the player they were checked with: its number stands in the database ("@player", see
+// music/solutions/players.txt). Every other game gets the newest.
+constexpr int kNewestPlayer = 1000000;
+int playerVersion(Container& container);
+
 class Player {
 public:
   Player(Container& container, const Track& track, bool loopForever);
@@ -151,6 +157,8 @@ public:
   // For listening: songs made by a copy of a console (Nintendo 64, PlayStation and Saturn sets and songs) are played
   // ahead on a thread of their own, so that jumping about in them is at once. (Not for one played for ever.)
   void playAhead();
+  // It is a recording, not notes played: any place of it is reached quickly.
+  bool recorded() const;
 
 private:
   struct State;

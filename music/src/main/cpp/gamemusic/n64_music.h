@@ -25,7 +25,9 @@ struct N64Song {
 constexpr int kPlaceVersion = 10000;
 
 // Null when the cartridge keeps its music in a way that is not known. The last one read is kept for the next call.
-std::shared_ptr<N64Rom> n64Rom(Source& image);
+// `recipe`: what the database says of this very release (see n64Found below), empty when it does not know it. Where songs had
+// several sets of instruments to choose from, each gets the one it was checked with.
+std::shared_ptr<N64Rom> n64Rom(Source& image, const std::string& recipe = {});
 // Songs kept as recordings, packed like the instruments' samples (F-Zero X, whose thirty racers left no time for notes).
 struct N64Stream {
   int64_t at = 0, size = 0, book = 0;  // in the cartridge
@@ -39,7 +41,10 @@ const std::string& n64Found(const N64Rom& rom);
 
 class N64Player {
 public:
-  N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops, double fadeSeconds);
+  // `version`: the player this game was checked with (playerVersion() in gamemusic.h). What each one changed:
+  //   2 (0.8.3): a rest at the start of a loop is kept when the song comes round. Before, each instrument came in early by the
+  //      length of its own rest, so that from the second round on they played different places of the song.
+  N64Player(std::shared_ptr<N64Rom> rom, const N64Song& song, int loops, double fadeSeconds, int version);
   ~N64Player();
   bool ok() const;
   int rate() const;

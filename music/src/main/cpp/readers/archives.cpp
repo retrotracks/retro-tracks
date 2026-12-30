@@ -905,7 +905,7 @@ public:
         continue;
       }
       const bool named = kind == "afs" || kind == "cpk" || kind == "cvm" || kind == "pck" || kind == "zip" || kind == "big" || kind == "viv" || kind == "rcf" || kind == "gcp" || kind == "rev" || kind == "pod" || kind == "jbc" || kind == "mpq";
-      if (!named && !(entry.size > (1 << 20) && (kind == "bin" || kind == "dat" || kind == "img" || kind == "pac" || kind == "pak" || kind.empty()))) continue;
+      if (!named && !(entry.size > (1 << 20) && (kind == "bin" || kind == "dat" || kind == "img" || kind == "pac" || kind == "pak" || kind == "pkb" || kind.empty()))) continue;  // (pkb: Xenoblade Chronicles, an "AFS")
       if (entry.size < 0x1000) continue;
       auto source = open(entry);
       uint8_t head[8];

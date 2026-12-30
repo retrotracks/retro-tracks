@@ -292,6 +292,7 @@ object SoundTracker {
         flush(context)
         join(context)
         fill(context)
+        runCatching { inbox(context) }.onFailure { android.util.Log.w(TAG, "the playlist to listen to: $it") }
         val store = Soundtracks.db(context)
         val marks = store.marks()
         val lists = store.listMarks()
@@ -475,6 +476,32 @@ object SoundTracker {
             p.edit().remove("tracker_back").commit()
             Soundtracks.version.value++
         }
+    }
+
+    /**
+     * The test app only: a playlist to listen to, laid beside the copy by hand (tools/retrotracks/testlist.py). A line a song: the playlist,
+     * the game's print, the song's file and number, its title and seconds. Songs of games that are not scanned yet come in with the scan.
+     */
+    private fun inbox(context: Context) {
+        if (!context.packageName.endsWith(".test")) return
+        val file = File(copyFile(context).parentFile, "playlists.txt")
+        val stamp = "${file.length()}/${file.lastModified()}"
+        val p = prefs(context)
+        if (!file.isFile || p.getString("tracker_inbox", "") == stamp) return
+        val rows = file.readLines().map { it.split('\t') }.filter { it.size == 6 }
+        val store = Soundtracks.db(context)
+        val signed = store.signed().filter { it.state == 1 }.associateBy { it.print }
+        for ((name, songs) in rows.groupBy { it[0] }) {
+            if (store.lists().none { it.name == name }) store.createList(name)
+            val marks = songs.mapIndexed { i, s -> ListMark(name, songs.size - 1 - i, SongMark(s[1], "", s[2], s[3].toInt(), 0.0, 0.0, s[4], s[5].toDouble(), null, null, false, 0, 0, 0)) }
+            for (m in marks) db(context).insertWithOnConflict("listed", null, ContentValues().apply {
+                put("key", m.song.key); put("part", ""); put("file", m.song.file); put("sub", m.song.sub); put("cut_from", 0.0); put("cut_to", 0.0)
+                put("title", m.song.title); put("seconds", m.song.seconds); put("list", name); put("place", m.at)
+            }, SQLiteDatabase.CONFLICT_IGNORE)
+            for ((print, of) in marks.groupBy { it.song.key }) signed[print]?.let { store.takeBack(it.id, emptyList(), of, true) }
+        }
+        p.edit().putString("tracker_inbox", stamp).commit()
+        Soundtracks.version.value++
     }
 
     /** Once: the games scanned before there was a tracker are written down in it, with the songs they gave. */

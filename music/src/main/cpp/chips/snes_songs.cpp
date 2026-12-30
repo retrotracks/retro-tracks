@@ -60,10 +60,12 @@ public:
       // (From the nearest one before it.)
       const std::vector<uint8_t>* from = nullptr;
       uint64_t best = 0;
-      for (const auto& [k, v] : states_) if (k.first == fill && k.second < time && k.second > best && !v.empty()) best = k.second, from = &v;
+      for (const auto& [k, v] : states_) if (k.first == fill && k.second + 64 < time && k.second > best && !v.empty()) best = k.second, from = &v;
       if (from) m.back(*from);
       else m.power(fill);
-      m.run(time), m.keep(s);
+      // (A little early: no call comes less than 40 clocks after another, and a record made before this machine kept time a few
+      // clocks better would otherwise stand at the call after its own. Contra III, Mortal Kombat II, Bahamut Lagoon.)
+      m.run(time > 36 ? time - 36 : time), m.keep(s);
     }
     return s;
   }
@@ -80,6 +82,8 @@ public:
       std::vector<uint8_t> s;
       m.back(at(r.fill, r.bankAt));
       m.argument(r.bankWhich, uint8_t(r.bank));
+      // (More than a byte: the place of the set's list, in two bytes. Gradius III, Axelay.)
+      if (r.bank > 255) m.argumentHigh(r.bankWhich, uint8_t(r.bank >> 8));
       if (m.finish(uint64_t(10 * kSecond))) m.runSound(m.clock() + uint64_t(0.05 * kSecond)), m.keep(s);
       it = banks_.emplace(key, std::move(s)).first;
     }
@@ -442,6 +446,7 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
     if (added) tell("  %d tunes the game plays by itself", added);
   };
 
+  bool hinted = false;
   // The functions, each with the moments it was followed by something new.
   struct Place { uint32_t function; std::vector<std::pair<int, size_t>> moments; int calls = 0; uint32_t most = 0; };
   std::map<uint32_t, Place> byFunction;
@@ -462,11 +467,10 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
   tell("%d notes, %d calls of %d functions, %d before something new", int(notes.size()), int(calls.size()), int(byFunction.size()), int(places.size()));
 
   // Second: which of them is told the number of a song, and where.
-  struct Way { SnesRecipe recipe; int tunes = 0; uint32_t function = 0; };
+  struct Way { SnesRecipe recipe; int tunes = 0; uint32_t function = 0; bool address = false; };
   std::vector<Way> ways;
   std::set<std::pair<uint32_t, uint32_t>> tried;  // function and argument
   int looked = 0;
-  bool hinted = false;
   (void)signs;
   for (const Place* p : places) {
     if (hinted || !more() || ++looked > 24) break;
@@ -520,6 +524,7 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
         r.which = 0;  // (A as it was: nothing is changed)
         const Heard usual = asker.ask(r, m.argument(0), listen);
         bool found = false;
+        const size_t before = ways.size();
         for (const uint32_t a : matters) {
           if (!more()) break;
           if (a >= 8 && !tried.insert({a << 2 | uint32_t(after > 0) | uint32_t(after > 6) << 1, uint32_t(call.time / kFrame)}).second) continue;
@@ -575,17 +580,24 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
           }
           ways.push_back({r, int(tunes.size()), p->function}), found = found || tunes.size() >= 2;
         }
+        // (Tunes from three places next to each other: where the song lies, an address, not its number. Super Mario RPG, NBA Jam.
+        // Looked further, and only taken when there is nothing else.)
+        for (size_t i = before; i < ways.size(); ++i) {
+          int beside = 0;
+          for (size_t j = before; j < ways.size(); ++j) beside += ways[j].tunes >= 5 && ways[j].recipe.which >= 8 && ways[i].recipe.which >= 8 && ways[j].recipe.which + 5 >= ways[i].recipe.which && ways[i].recipe.which + 5 >= ways[j].recipe.which;
+          ways[i].address = beside >= 3;
+        }
         if (found) break;
       }
     }
     int best = 0;
-    for (const Way& w : ways) best = std::max(best, w.tunes);
+    for (const Way& w : ways) if (!w.address) best = std::max(best, w.tunes);
     if (best >= 8 || (best >= 5 && looked >= 6)) break;
   }
   // Or the number is only written down by one function, and the music sent later by another, once a picture (Konami: Super
   // Castlevania IV): a function called now and then, after which something else is sent when its number is another.
   int found = 0;
-  for (const Way& w : ways) found = std::max(found, w.tunes);
+  for (const Way& w : ways) if (!w.address) found = std::max(found, w.tunes);
   // Or a number lies there and counts only once a flag is set (Super Punch-Out: the song in 322, taken when the top bit of 326 is
   // set). What is read only with the flag on is the number then.
   struct Flagged { SnesRecipe recipe; uint32_t function; };
@@ -749,6 +761,9 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
       }
     }
   }
+  // (An address counts as next to nothing where a number was found.)
+  const bool numbers = std::any_of(ways.begin(), ways.end(), [](const Way& w) { return !w.address && w.tunes >= 4; });
+  for (Way& w : ways) if (w.address && numbers) w.tunes = 1;
   std::stable_sort(ways.begin(), ways.end(), [](const Way& a, const Way& b) { return a.tunes * 4 - std::min(a.recipe.after, 8) / 3 > b.tunes * 4 - std::min(b.recipe.after, 8) / 3; });
 
   // The sound program looks a song up in a list: for the number n it reads the place B + d * n. What is asked for beyond
@@ -836,6 +851,7 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
     return own.size() >= 3 && kinds.size() >= 2 && double(own.back().time - own.front().time) > 2.5 * kSecond;
   };
   std::map<int, std::vector<SnesNote>> rhythm;  // the notes of the songs asked for last
+  std::set<int> sure;  // (SNESHAND: numbers with a ! were listened to; they are taken as they are)
   auto enumerate = [&](const SnesRecipe& r, const std::vector<int>& numbers, int patience) {
     rhythm.clear();
     std::vector<SnesSong> songs;
@@ -851,17 +867,17 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
       bool other = !own.empty();
       // (A note in every moment is what data sounds like that is no music.)
       const std::set<int> when = begins(own);
-      if (double(when.size()) > seconds * 50 * 0.45) return;
-      if (other && tune(own)) {
+      if (double(when.size()) > seconds * 50 * 0.45 && !sure.count(v)) return;
+      if (other && tune(own) && !sure.count(v)) {
         Heard mine = h;
         mine.notes = own;
         for (const Heard& t : heard) if (!(other = lasting(fresh(mine, t), seconds) || !lasting(own, seconds))) break;
         if (other) heard.push_back(std::move(mine));
       }
-      if (!other || !known.insert(printOf(own, seconds * 0.8)).second) return;
+      if (!other || (!known.insert(printOf(own, seconds * 0.8)).second && !sure.count(v))) return;
       SnesSong s;
       s.number = v, s.before = before, s.print = h.print;
-      s.notes = tune(own);
+      s.notes = tune(own) || sure.count(v);
       if (s.notes && good < 0) good = v;
       s.notes = s.notes || slow(own);
       if (s.notes && when.size() >= 8) rhythm[v] = own;
@@ -885,7 +901,7 @@ SnesFinds snesSearch(SnesMachine& m, const std::function<bool()>& more, const st
     std::sort(songs.begin(), songs.end(), [](const SnesSong& a, const SnesSong& b) { return a.number < b.number; });
     if (std::count_if(songs.begin(), songs.end(), [](const SnesSong& s) { return s.notes; }) >= 12) {
       const int last = beyond(r, songs);
-      songs.erase(std::remove_if(songs.begin(), songs.end(), [&](const SnesSong& s) { return s.notes && s.number >= last; }), songs.end());
+      songs.erase(std::remove_if(songs.begin(), songs.end(), [&](const SnesSong& s) { return s.notes && s.number >= last && !sure.count(s.number); }), songs.end());
     }
     return songs;
   };
@@ -1271,11 +1287,60 @@ int snesWaits(SnesMachine& m, const SnesRecipe& recipe, const SnesSong& song, do
   return asker.waited;
 }
 
+// A game says its noises to the sound chip beside the music, and some go on until it says something else: the cars' engines in
+// F-Zero, a river, the wind. A song kept in such a moment would have them under it for ever. Which of the lines can be silent
+// without the music noticing: it plays the same notes then, or some more (a noise had taken a voice from it).
+static uint8_t noiseLines(SnesMachine& m) {
+  // (Only where it was heard to be better. Elsewhere a line can be what keeps the music going: Andre Agassi Tennis.)
+  if (m.title().rfind("F-ZERO", 0) != 0 || std::getenv("SNESNOISE")) return 0;
+  std::vector<uint8_t> state;
+  m.keep(state);
+  const std::vector<SnesNote> before = m.notes;
+  const uint32_t begun = m.begun;
+  const uint64_t from = m.clock();
+  const auto heard = [&](uint8_t lines) {
+    m.back(state), m.notes.clear();
+    m.hush(lines);
+    m.runSound(from + 10 * kSecond);
+    std::map<uint32_t, std::vector<std::pair<uint64_t, int>>> out;
+    for (const SnesNote& n : m.notes) out[tone(n)].push_back({n.time, n.loud});
+    return out;
+  };
+  const auto whole = heard(0);
+  size_t all = 0;
+  for (const auto& [t, times] : whole) all += times.size();
+  const auto fine = [&](uint8_t lines) {
+    const auto now = heard(lines);
+    size_t count = 0, both = 0, loud = 0, was = 0;  // (a line can hold the loudness too)
+    for (const auto& [t, times] : now) {
+      count += times.size();
+      const auto old = whole.find(t);
+      if (old == whole.end()) continue;
+      for (const auto& [time, by] : times)
+        for (const auto& [o, much] : old->second)
+          if ((o > time ? o - time : time - o) < kSecond / 50) { ++both, loud += by, was += much; break; }
+    }
+    if (std::getenv("SNESSAY")) fprintf(stderr, "lines %d: all %zu count %zu both %zu loud %zu was %zu\n", lines, all, count, both, loud, was);
+    return both >= 4 && both * 5 >= count * 4 && both * 2 >= all && loud * 20 >= was * 19;
+  };
+  uint8_t lines = 0;
+  if (all >= 4) {
+    if (fine(14)) lines = 14;
+    else {
+      for (const uint8_t one : {2, 4, 8}) if (fine(one)) lines |= one;
+      if (lines & (lines - 1) && !fine(lines)) lines = 0;
+    }
+  }
+  m.back(state), m.notes = before, m.begun = begun;
+  return lines;
+}
+
 std::vector<uint8_t> snesSong(SnesMachine& m, const SnesRecipe& recipe, const SnesSong& song, double seconds, double fade, const std::string& name, const std::string& game) {
   const std::function<bool()> always = [] { return true; };
   Asker asker(m, always);
   asker.exact = !std::getenv("SNESLATE");
   if (!asker.hand(recipe, song)) return {};
+  m.hush(noiseLines(m));
   return m.spc(seconds, fade, name, game);
 }
 

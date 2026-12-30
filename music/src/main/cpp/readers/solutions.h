@@ -96,7 +96,7 @@ std::string releaseLine(Container& container);
 std::string releaseOf(const std::string& print, const std::string& family);
 // The database in use: the one built in, or a newer one from a file (tools/soundtracks/release.py makes it, the app fetches
 // it). `needs`: the ways of reading it speaks of; one that needs more than this reader's kWays is not taken.
-constexpr int kWays = 4;  // (3: 32X cartridges, Saturn songs with more than one tone bank, Dreamcast streams; 4: Banjo-Kazooie's places, Dreamcast songs as notes, Saturn drivers inside other files, DOS games, N64 songs kept as recordings, NES songs asked for through a place in memory)
+constexpr int kWays = 5;  // (3: 32X cartridges, Saturn songs with more than one tone bank, Dreamcast streams; 4: Banjo-Kazooie's places, Dreamcast songs as notes, Saturn drivers inside other files, DOS games, N64 songs kept as recordings, NES songs asked for through a place in memory; 5: the notes of tri-Ace, Legend of Dragoon and the smds / wds discs, Super Nintendo sets chosen by two bytes)
 struct DatabaseInfo { int version = 0, games = 0, music = 0, songs = 0, names = 0; };
 DatabaseInfo databaseInfo();
 bool useDatabase(const std::string& path);

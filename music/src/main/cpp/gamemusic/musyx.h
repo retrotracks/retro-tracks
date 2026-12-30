@@ -60,7 +60,10 @@ class MusyxPlayer {
 public:
   static constexpr int kRate = 32000;
   // `loops`: 0 = only to be measured or played without an end, else how often before the fade.
-  MusyxPlayer(std::shared_ptr<MusyxArchive> archive, int index, int loops, double fadeSeconds);
+  // `version` (playerVersion in gamemusic.h): 1 as it was; 2 (0.8.3): all tracks of a section go round together, back to the song's
+  // own loop point (before, each went straight to its region, so a rest there was lost and they drifted apart), and each region's
+  // pitch, loudness and volume count.
+  MusyxPlayer(std::shared_ptr<MusyxArchive> archive, int index, int loops, double fadeSeconds, int version = 1000000);
   ~MusyxPlayer();
   bool ok() const;
   int render(int16_t* stereo, int frames);

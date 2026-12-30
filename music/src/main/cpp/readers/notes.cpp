@@ -261,6 +261,29 @@ std::shared_ptr<Ps2Score> foundScore(Container& disc, const std::string& file, c
     return seqScore(gianSong(notes), 0, gianHead(bank, uint32_t(address), uint32_t(size[2])), piece(*source, int64_t(at[2]), int64_t(size[2]), 1 << 20));
   }
   if (kind == 'c' && read == 8) return seqScore(squeezedSong(notes), 0, squeezedHead(bank), piece(*source, int64_t(at[2]), int64_t(size[2]), 1 << 20));
+  if (kind == 'o') return hosaScore(notes, std::move(bank));
+  if (kind == 'r') {
+    // Naughty Dog's: the head, the song, then the banks with its sounds.
+    std::vector<std::vector<uint8_t>> banks;
+    int part = 0;
+    for (size_t p = said.find('~'); p != std::string::npos; p = said.find('~', p + 1), ++part) {
+      unsigned long long from = 0, long_ = 0;
+      if (std::sscanf(said.c_str() + p, "~%llx-%llx", &from, &long_) != 2 || part > 16 || from > uint64_t(source->size())) return nullptr;
+      if (part > 1) banks.push_back(piece(*source, int64_t(from), int64_t(long_), 1 << 20));
+    }
+    return howlScore(notes, bank, index, banks);
+  }
+  if (kind == 'x' || kind == 'y') {
+    // Square's other driver's, and tri-Ace's: the song, then its banks.
+    std::vector<std::vector<uint8_t>> banks;
+    int part = 0;
+    for (size_t p = said.find('~'); p != std::string::npos; p = said.find('~', p + 1), ++part) {
+      unsigned long long from = 0, long_ = 0;
+      if (std::sscanf(said.c_str() + p, "~%llx-%llx", &from, &long_) != 2 || part > 8 || from > uint64_t(source->size())) return nullptr;
+      if (part) banks.push_back(piece(*source, int64_t(from), int64_t(long_), 1 << 20));
+    }
+    return kind == 'y' ? aceScore(notes, banks) : smdsScore(notes, banks);
+  }
   if (kind == 'm') {
     // Metal Gear Solid's: the file of songs, then every table of sounds there is.
     std::vector<std::vector<uint8_t>> tables;
