@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
                                     }) { shell.menuOpen = false }
                                     ExportHost()
                                     DataMoveHost()
+                                    UpdateOffer(shell)
                                 }
                             }
                             if (padInUse && started) HintBar(shell.screen, Modifier.onGloballyPositioned { hintTop = it.localToWindow(Offset.Zero).y }) { pressHint(it) }

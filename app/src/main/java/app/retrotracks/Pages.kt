@@ -181,7 +181,7 @@ fun StartPage(shell: Shell, onDone: () -> Unit) {
                     OutlinedButton({ pickHome.launch(null) }, Modifier.focusRing(RoundedCornerShape(24.dp))) { Text(tr("Another place")) }
                     Spacer(Modifier.height(4.dp))
                     ChoiceRow(tr("Box art"), listOf("off" to tr("Off"), "on" to tr("On")), if (art) "on" else "off", default = "on", inset = false,
-                        note = tr("Asks the libretro collection for a picture by the game's title, on Wi-Fi. Nothing else goes online by itself.")) { art = it == "on" }
+                        note = tr("Asks the libretro collection for a picture by the game's title, on Wi-Fi. Besides that the app only looks for updates when it opens; Settings can turn that off.")) { art = it == "on" }
                     // (Sharing was on before: it only goes on when that can be seen, and switched off, here.)
                     if (said?.share == true) ChoiceRow(tr("Share my scans"), listOf("off" to tr("Off"), "on" to tr("On")), if (share) "on" else "off", default = "off", inset = false,
                         note = tr("As before. Sends what your scans found in games the database doesn't know yet, and song names you typed.")) { share = it == "on" }
@@ -285,6 +285,14 @@ fun KeyFilesScreen(shell: Shell) {
             Kind("Wii", Keys.wii(c), tr("wii.bin: a file with the Wii's common key"), { true }) { },
             Kind("Famicom Disk System", Keys.famicomDisk(c), tr("disksys.rom from your own console"), { b -> b.size in 8192..8208 }) { MusicNative.fdsBios(Keys.famicomDisk(c).path) },
             Kind("ColecoVision", Keys.coleco(c), tr("colecovision.rom from your own console"), { b -> b.size == 8192 && b[0] == 0x31.toByte() && b[1] == 0xB9.toByte() }) { MusicNative.fdsBios(Keys.coleco(c).path) },
+            Kind("Atari 5200", Keys.atari5200(c), tr("5200.rom from your own console"), { b -> b.size == 2048 && b[1024] == 0x6C.toByte() && b[1025] == 0.toByte() && b[1026] == 2.toByte() }) { MusicNative.fdsBios(Keys.atari5200(c).path) },
+            Kind("Atari 800XL", Keys.atariComputer(c, "ATARIXL.ROM"), tr("ATARIXL.ROM from your own computer"), { b -> b.size == 16384 && b[0x2459] == 0x4C.toByte() && b[0x3FFC] == 0xAA.toByte() && b[0x3FFD] == 0xC2.toByte() }) { MusicNative.fdsBios(Keys.atariComputer(c, "ATARIXL.ROM").path) },
+            Kind("Atari 800", Keys.atariComputer(c, "ATARIOSB.ROM"), tr("ATARIOSB.ROM, for a few older games"), { b -> b.size == 10240 && b[0xC59] == 0x4C.toByte() }) { MusicNative.fdsBios(Keys.atariComputer(c, "ATARIOSB.ROM").path) },
+            Kind("Atari ST", Keys.atariSt(c), tr("tos.img (TOS 1.02) from your own computer"), { b -> b.size == 196608 && b[0] == 0x60.toByte() && b[2] == 1.toByte() && b[3] == 2.toByte() }) { MusicNative.fdsBios(Keys.atariSt(c).path) },
+            Kind("VIC-20 KERNAL", Keys.vic20(c, "vic20-kernal.bin"), tr("vic20-kernal.bin from your own computer"), { b -> b.size == 8192 && b[0] == 0x0F.toByte() && b[1] == 0xDC.toByte() }) { MusicNative.fdsBios(Keys.vic20(c, "vic20-kernal.bin").path) },
+            Kind("VIC-20 BASIC", Keys.vic20(c, "vic20-basic.bin"), tr("vic20-basic.bin from your own computer"), { b -> b.size == 8192 && b[0] == 0x78.toByte() && b[1] == 0xE3.toByte() }) { MusicNative.fdsBios(Keys.vic20(c, "vic20-basic.bin").path) },
+            Kind("Commodore 64 KERNAL", Keys.c64(c, "c64-kernal.bin"), tr("c64-kernal.bin from your own computer"), { b -> b.size == 8192 && b[0] == 0x85.toByte() && b[1] == 0x56.toByte() }) { MusicNative.fdsBios(Keys.c64(c, "c64-kernal.bin").path) },
+            Kind("Commodore 64 BASIC", Keys.c64(c, "c64-basic.bin"), tr("c64-basic.bin from your own computer"), { b -> b.size == 8192 && b[0] == 0x94.toByte() && b[1] == 0xE3.toByte() }) { MusicNative.fdsBios(Keys.c64(c, "c64-basic.bin").path) },
             Kind("Rock Band", Keys.harmonix(c), tr("harmonix.keys, for Rock Band's locked songs"), { b -> b.decodeToString().let { it.contains("hv_key_", true) && it.contains("hidden_key_11", true) } }) { MusicNative.harmonixKeys(Keys.harmonix(c).path) },
         )
     }

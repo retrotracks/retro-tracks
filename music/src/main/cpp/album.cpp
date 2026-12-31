@@ -20,6 +20,7 @@
 #include "readers/readers.h"
 #include "readers/nx_bgm.h"
 #include "readers/boards.h"
+#include "readers/amiga.h"
 #include "readers/dos.h"
 #include "readers/pico8.h"
 #include "readers/solutions.h"
@@ -590,7 +591,7 @@ enum class Hint { None, Music, Sound };
 Hint hintOf(const std::string& path) {
   // (The Retro Engine's pack hides its files' names. Its only Ogg files are the tunes: Data/Music, Sonic Mania.)
   if (const size_t mark = path.find("/@"); mark != std::string::npos && mark >= 5 && (path.compare(mark - 5, 5, ".rsdk") == 0 || path.compare(mark - 5, 5, ".RSDK") == 0) && hasSuffix(path, ".ogg")) return Hint::Music;
-  static const std::set<std::string> music = {"bgm", "bgms", "music", "musics", "mus", "song", "songs", "ost", "soundtrack", "theme", "strbgm", "muzik", "musik", "musica", "jukebox", "da",
+  static const std::set<std::string> music = {"bgm", "bgms", "bgmdata", "music", "musics", "mus", "song", "songs", "ost", "soundtrack", "theme", "strbgm", "muzik", "musik", "musica", "jukebox", "da",
       // (Short tunes are music too.)
       "jingle", "jingles", "jgl", "fanfare", "fanfares", "melody", "melodies", "tune", "tunes"};
   static const std::set<std::string> sound = {
@@ -1449,12 +1450,11 @@ void addDos(Container& container, std::vector<Track>& tracks, std::set<std::stri
     for (const char* card : cards) if (const size_t at = low.find("/" + std::string(card) + "/"); at != std::string::npos) return low.substr(0, at) + low.substr(at + 1 + std::strlen(card));
     return {};
   };
+  const bool amiga = isAmiga(container);
+  int nameless = 0;
   for (const Entry& entry : container.files()) if (auto name = twice(entry.path, {"sndblstr", "adlib", "sblaster", "opl", "fm"}); !name.empty()) forChip.insert(std::move(name));
-  for (const Entry& entry : container.files()) {
-    if (gCancel.load() || scanStopped()) return;
-    if (!forChip.empty() && forChip.count(twice(entry.path, {"gravis", "gus", "roland", "mt32", "gmidi", "speaker", "tandy"}))) continue;
-    allow(entry.size);
-    const auto songs = dosSongs(container, entry, [] { return gCancel.load() || scanStopped(); });
+  const auto stop = [] { return gCancel.load() || scanStopped(); };
+  const auto take = [&](const Entry& entry, const std::vector<DosSong>& songs) {
     int number = 0;
     for (const DosSong& s : songs) {
       const bool recording = s.kind == "VOC" || s.kind == "WAV";
@@ -1467,6 +1467,8 @@ void addDos(Container& container, std::vector<Track>& tracks, std::set<std::stri
       t.subsong = s.number + 1;
       const std::string own = !s.name.empty() ? tidy(baseName(s.name)) + (s.parts > 1 ? " " + std::to_string(s.number + 1) : "") : tidy(baseName(entry.path)) + (songs.size() > 1 ? " " + std::to_string(number) : "");
       t.title = s.title.size() >= 4 ? s.title : own;
+      // (On an Amiga disk without a list of files nothing has a name.)
+      if (amiga && s.title.size() < 4 && s.name.empty() && baseName(entry.path).compare(0, 4, "disk") == 0) t.title = "Song " + std::to_string(++nameless);
       t.sampleRate = s.rate, t.channels = recording ? s.channels : 2;
       t.samples = std::llround(s.seconds * s.rate);
       if (s.loop >= 0) t.loops = true, t.loopStart = std::llround(s.loop * s.rate), t.loopEnd = t.samples;
@@ -1484,6 +1486,22 @@ void addDos(Container& container, std::vector<Track>& tracks, std::set<std::stri
       if (!alone) heard.push_back({s.melody, s.seconds, tracks.size(), s.roland});
       tracks.push_back(std::move(t));
     }
+  };
+  if (isAmigaCd(container)) {
+    amigaCdFiles(container, [&](const std::string& name, const std::vector<uint8_t>& bytes) {
+      if (stop()) return false;
+      allow(int64_t(bytes.size()));
+      const Entry entry{name, 0, int64_t(bytes.size())};
+      take(entry, amigaCdSongs(entry, bytes, stop));
+      return true;
+    });
+    return;
+  }
+  for (const Entry& entry : container.files()) {
+    if (stop()) return;
+    if (!forChip.empty() && forChip.count(twice(entry.path, {"gravis", "gus", "roland", "mt32", "gmidi", "speaker", "tandy"}))) continue;
+    allow(entry.size);
+    take(entry, dosSongs(container, entry, stop));
   }
   int best = 99;
   std::string name;
@@ -2497,6 +2515,14 @@ bool addNotes(Container& container, const Entry& entry, const std::vector<MsbSon
 
 } // namespace
 
+// A sound file found inside another one (carve.cpp): a stream, or the Dreamcast's notes with their instruments.
+void addCarved(Container& container, const Entry& found, const std::string& title, std::vector<Track>& tracks) {
+  if (!msbFile(found.path) || !isDreamcast(container)) return addStreams(container, found, false, tracks);
+  const size_t from = tracks.size();
+  addNotes(container, found, msbSongs(container, found), tracks);
+  for (size_t i = from; i < tracks.size(); ++i) tracks[i].title = title + (tracks.size() - from > 1 ? "-" + std::to_string(i - from + 1) : "");
+}
+
 // A Saturn disc with Sega's sound driver: its songs, played by the driver itself (saturn_music.cpp).
 void addSaturn(Container& container, std::vector<Track>& tracks) {
   for (const SaturnSong& song : saturnSongs(container, [] { return gCancel.load() || scanStopped(); })) {
@@ -2689,7 +2715,8 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
   const bool musyx = !album && musyxSamples(container);
   const bool dos = !album && isDos(container);
   std::set<std::string> dosRead;
-  if (dos) addDos(container, tracks, dosRead);
+  // (An Amiga CD that is known without such songs stays as it is known.)
+  if (dos || (!album && !named && isAmigaCd(container) && (!known || std::find(known->where.begin(), known->where.end(), "dos") != known->where.end()))) addDos(container, tracks, dosRead);
   for (int at = 0; at < total && !named; ++at) {
     const Entry& entry = files[size_t(at)];
     // Finding is the first nine tenths of the work, listening the rest.
@@ -2744,7 +2771,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       }
     } else if (kind == "n64" && entry.path == "rom.n64") {
       addCartridge(container, entry, tracks);
-    } else if (!known && (entry.path == "rom.gb" || entry.path == "rom.nes" || entry.path == "rom.fds" || entry.path == "rom.sfc" || entry.path == "rom.sms" || entry.path == "rom.gg" || entry.path == "rom.pce" || entry.path == "rom.sgx" || entry.path == "rom.msx" || entry.path == "rom.col" || entry.path == "rom.sg" || entry.path == "rom.md" || entry.path == "rom.32x" || entry.path == "rom.vb" || entry.path == "rom.ws" || entry.path == "rom.ngp" || boardFile(entry.path))) {
+    } else if (!known && (entry.path == "rom.gb" || entry.path == "rom.nes" || entry.path == "rom.fds" || entry.path == "rom.sfc" || entry.path == "rom.sms" || entry.path == "rom.gg" || entry.path == "rom.pce" || entry.path == "rom.sgx" || entry.path == "rom.msx" || entry.path == "rom.col" || entry.path == "rom.sg" || entry.path == "rom.md" || entry.path == "rom.32x" || entry.path == "rom.vb" || entry.path == "rom.ws" || entry.path == "rom.ngp" || homeMachine(entry.path) || boardFile(entry.path))) {
       chipTracks(container, entry, tracks);
     } else if (picoCart(entry.path)) {
       addPico(container, entry, tracks);
@@ -2755,6 +2782,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     } else if (!album && gameCubeStreams(container, entry, tracks)) {
     } else if (!album && msbFile(entry.path) && addNotes(container, entry, msbSongs(container, entry), tracks)) {
     } else if (!album && isDreamcast(container) && dtpkFile(container, entry) && addNotes(container, entry, dtpkSongs(container, entry), tracks) && kind != "afs") {
+    } else if (!album && isDreamcast(container) && crystalFile(container, entry, tracks)) {
     } else if (!album && dreamcastStreams(container, entry, tracks)) {
     } else if (ps2 && (kind == "bin" || (kind.size() == 3 && kind[1] == 'n' && kind[2] == 's')) && koeiStreams(container, entry, tracks)) {
     } else if (!album && kind.size() == 1 && kind[0] >= '0' && kind[0] <= '9' && entry.size >= 0x800 && aiffInside(container, entry)) {
@@ -2796,9 +2824,9 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
         if (!found) continue;
         allow(found->size);
         const size_t from = tracks.size();
-        addStreams(container, *found, false, tracks);
         ++number;
         const std::string outer = name.substr(0, madeUp(name));
+        addCarved(container, *found, plainName(outer) + " " + std::to_string(number), tracks);
         // (A Saturn file that is a stream under another ending has the name it got above, without a number: names are judged too.)
         const Entry* file = name.find("/@000000000000-") != std::string::npos ? container.find(outer) : nullptr;
         const bool whole = file && saturnDisguise(container, *file);
@@ -2894,7 +2922,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
         const size_t from = tracks.size();
         if (gCancel.load() || scanStopped()) return {};
         if (found) allow(found->size);
-        if (found && packFile(name) == false) addStreams(container, *found, false, tracks);
+        if (found && packFile(name) == false) addCarved(container, *found, called + " " + std::to_string(number + 1), tracks);
         if (found && tracks.size() > from) known.push_back({found->offset, found->offset + found->size});
         ++number;
         for (size_t i = from; i < tracks.size(); ++i) {
@@ -2938,6 +2966,19 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
         const std::string called = plainName(f.file);
         tracks.push_back(rawTrack(f.file, f.sound, called + " " + std::to_string(++numbers[called])));
       }
+    }
+  }
+
+  // The Dreamcast's plain recordings, after everything that says itself what it is has been looked for.
+  const auto longOnes = [&] { return std::count_if(tracks.begin(), tracks.end(), [](const Track& t) { return playSeconds(t) >= 40; }); };
+  if (!album && !named && !known && plenty < 3 && isDreamcast(container) && longOnes() < 3) {
+    // (What the first look took as one sound of a quarter of an hour or more is looked at again: it may be many songs.)
+    tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [](const Track& t) { return hasSuffix(t.file, "g.genh") && t.sampleRate > 0 && double(t.samples) / t.sampleRate >= 900; }), tracks.end());
+    std::set<std::string> have;
+    for (const Track& t : tracks) have.insert(t.file.substr(0, t.file.rfind("/@")));
+    for (const Entry& e : files) {
+      if (gCancel.load() || scanStopped()) return {};
+      if (!have.count(e.path)) dreamcastPlain(container, e, tracks);
     }
   }
 
@@ -3020,7 +3061,7 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
     char shape[128];
     std::snprintf(shape, sizeof shape, "%llx|%lld|%lld|%d|%d", static_cast<unsigned long long>(album ? 0 : printOf(container, t.file, prints)), static_cast<long long>(t.samples), static_cast<long long>(t.loopStart), t.sampleRate, t.subsong);
     // (The versions of one song are already known to be different.)
-    const bool version = t.file.find("~nine~") != std::string::npos || t.file.find("/@score~notes~n") != std::string::npos || psxNotes(t.file);
+    const bool version = t.file.find("~nine~") != std::string::npos || t.file.find("/@score~notes~n") != std::string::npos || t.file.find("/@score~notes~a") != std::string::npos || psxNotes(t.file);
     if (!album && !version && !chipSongPath(t.file) && !picoCart(t.file) && !seen.insert(shape).second) continue;
     if (!album && t.subsong && t.play >= 20) {
       // Every level's bank may name the same song out of one big file: the same name and, to the sample, the same length.
@@ -3087,7 +3128,9 @@ static std::vector<Track> scanWith(Container& container, bool album, const std::
       const bool chip = album || chipSongPath(t.file), written = chip || t.codec.find("sequence") != std::string::npos;
       const Hint hint = chip ? Hint::None : hintOf(!t.about.empty() ? t.about : written ? t.title : t.file);
       bool tune = false;
-      if (album && packCostly(t.file)) {
+      if (t.about == "music/once") {
+        tune = t.play >= 3;
+      } else if (album && packCostly(t.file)) {
         tune = t.play >= 3;  // (a set made by hand, and dear to listen to: its short ones are its jingles)
       } else if (written || (hint != Hint::Sound && !filmTrack(t) && !movieFile(extensionOf(t.file)) && !talky(t.file) &&
                  (hint == Hint::Music || ((t.channels >= 2 || alike[folderOf(t.file) + "|" + extensionOf(t.file)] <= 400) && ++looks <= 400)))) {
@@ -3440,7 +3483,7 @@ Player::Player(Container& container, const Track& track, bool loopForever) : sta
       return;
     }
   }
-  if (track.subsong > 0 && isDos(container)) {
+  if (track.subsong > 0 && dosSongFile(container, track.file)) {
     state_->pack = openDosSong(container, *entry, track.subsong - 1, loopForever, tListening);
     if (state_->pack) return;
   }

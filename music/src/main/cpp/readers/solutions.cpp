@@ -96,8 +96,9 @@ bool sound(const std::vector<std::string>& parts) {
       const int said = std::sscanf(in[1].c_str(), "%c%dx%di%dk%lld+%lld", &codec, &rate, &channels, &block, &period, &skip);
       if (said < 4 || rate < 1000 || rate > 192000 || channels < 1 || channels > 8 || block < 0 || block > (4 << 20) || period < 0 || period > (8 << 20) || skip < 0 || skip > (8 << 20)) return false;
       for (const std::string& place : split(in[2], ',')) {
-        const size_t plus = place.find('+'), mark = place.find('#');
-        if (plus == std::string::npos || !number(place.substr(0, plus), int64_t(1) << 40, 16) || !number(place.substr(plus + 1, mark == std::string::npos ? mark : mark - plus - 1), int64_t(1) << 40, 16)) return false;
+        const size_t plus = place.find('+'), mark = place.find('#'), end = plus == std::string::npos ? plus : place.find_first_of("ln=st#", plus);  // (its loop and the rest behind its size)
+        if (plus == std::string::npos || !number(place.substr(0, plus), int64_t(1) << 40, 16) || !number(place.substr(plus + 1, end == std::string::npos ? end : end - plus - 1), int64_t(1) << 40, 16)) return false;
+        if (end != std::string::npos && place.find_first_not_of("0123456789abcdefln=st#-", end) != std::string::npos) return false;
         if (mark != std::string::npos && !number(place.substr(mark + 1), 1000000)) return false;
       }
     } else {
@@ -517,7 +518,7 @@ bool followSolution(Container& container, const Solution& solution, std::vector<
         const auto score = openScore(container, path);
         if (!score) return false;
         const std::string number = mark == std::string::npos ? std::to_string(tracks.size() + 1) : place.substr(mark + 1);
-        scoreTrack(path, score, psxNotes(path) ? psxTitle(container, place, number) : "Music " + number, tracks);
+        scoreTrack(path, score, psxNotes(path) ? psxTitle(container, place, number) : (place[0] == 'a' ? "Song " : "Music ") + number, tracks);
       }
     } else if (way.rfind("heads ", 0) == 0) {
       const auto parts = split(way.substr(6), ':');
@@ -597,7 +598,7 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
   for (const Track& t : tracks) {
     music += t.music && !t.jingle;  // (the short tunes are not counted: the numbers stay what they were)
     if (!engine.empty()) continue;
-    if (t.subsong > 0 && isDos(container)) {
+    if (t.subsong > 0 && dosSongFile(container, t.file)) {
       way("dos");
       continue;
     }

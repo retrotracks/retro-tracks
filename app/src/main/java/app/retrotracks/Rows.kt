@@ -154,15 +154,16 @@ fun NameDialog(title: String, initial: String, onDone: (String) -> Unit, onCance
  * controller; B, Back or a tap outside is [no] too.
  */
 @Composable
-fun ConfirmDialog(title: String, text: String, yes: String, no: String, onYes: () -> Unit, onNo: () -> Unit) {
+fun ConfirmDialog(title: String, text: String, yes: String, no: String, onYes: () -> Unit, onNo: () -> Unit, /** Back, or a tap beside it. */ onAway: () -> Unit = onNo, /** A controller's highlight starts on "yes". */ yesFirst: Boolean = false) {
     val view = androidx.compose.ui.platform.LocalView.current
     val keys = LocalPadMode.current || remember { !view.isInTouchMode }
     val safe = remember { androidx.compose.ui.focus.FocusRequester() }
     if (keys) androidx.compose.runtime.LaunchedEffect(Unit) { kotlinx.coroutines.delay(150); runCatching { safe.requestFocus() } }
     androidx.compose.runtime.CompositionLocalProvider(LocalPadMode provides keys) {
-    AlertDialog(onDismissRequest = onNo, title = { Text(tr(title)) }, text = { Text(tr(text)) },
-        confirmButton = { TextButton(onClick = onYes, modifier = Modifier.focusRing(RoundedCornerShape(20.dp), zoom = false)) { Text(tr(yes)) } },
-        dismissButton = { TextButton(onClick = onNo, modifier = Modifier.focusRequester(safe).focusRing(RoundedCornerShape(20.dp), zoom = false)) { Text(tr(no)) } })
+    val on = Modifier.focusRequester(safe)
+    AlertDialog(onDismissRequest = onAway, title = { Text(tr(title)) }, text = { Text(tr(text)) },
+        confirmButton = { TextButton(onClick = onYes, modifier = (if (yesFirst) on else Modifier).focusRing(RoundedCornerShape(20.dp), zoom = false)) { Text(tr(yes)) } },
+        dismissButton = { TextButton(onClick = onNo, modifier = (if (yesFirst) Modifier else on).focusRing(RoundedCornerShape(20.dp), zoom = false)) { Text(tr(no)) } })
     }
 }
 

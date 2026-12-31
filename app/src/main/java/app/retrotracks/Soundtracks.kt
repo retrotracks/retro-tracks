@@ -883,11 +883,11 @@ object Soundtracks {
     /** Consoles whose games can hold music this app reads. The older ones make theirs as they run: those take a ready-made soundtrack. */
     val OWN = setOf("gb", "gbc", "gba", "nes", "snes", "n64", "n64dd", "nds", "n3ds", "gc", "wii", "wiiu", "switch", "psx", "ps2", "ps3", "psp", "psvita", "xbox", "xbox360",
         "segacd", "saturn", "dreamcast", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "genesis", "32x", "sms", "gg", "sg1000", "fds", "vb",
-        "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "pico8", "dos")
-    /** A game of one of these, in a file the reader opens (a DOS game: its files in a zip, not a disc or a program). */
-    fun reads(system: String, path: String) = system in OWN && (system != "dos" || path.substringAfterLast('.').lowercase().let { it == "zip" || it == "dosz" })
+        "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "pico8", "dos", "c64", "amiga", "a2600", "a5200", "a7800", "lynx", "jaguar", "atari800", "atarist", "vic20")
+    /** A game of one of these, in a file the reader opens (a DOS game: its files in a zip, not a disc or a program; a Commodore 64 one: a cassette, a cartridge or a disk; a Jaguar one: a cartridge with its head; an Amiga one: disks or an archive; an Atari ST one: disks; a VIC-20 one: the parts of a cartridge). */
+    fun reads(system: String, path: String) = system in OWN && path.substringAfterLast('.').lowercase().let { if (system == "dos") it == "zip" || it == "dosz" else if (system == "amiga") it == "adf" || it == "adz" || it == "ipf" || it == "lha" || it == "zip" else if (system == "jaguar") it == "j64" || it == "jag" || it == "abs" || it == "cof" || it == "zip" else if (system == "atarist") it == "st" || it == "msa" || it == "ipf" || it == "zip" else if (system == "vic20") it in VIC_PARTS || it == "bin" || it == "zip" else system != "c64" || it == "tap" || it == "crt" || it == "zip" }
     /** Of these, games with a set from the web keep that (its songs have their names) until they are looked through again by hand. */
-    private val SETS = setOf("gb", "gbc", "nes", "fds", "snes", "n64", "genesis", "32x", "sms", "gg", "sg1000", "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc")
+    private val SETS = setOf("gb", "gbc", "nes", "fds", "snes", "n64", "genesis", "32x", "sms", "gg", "sg1000", "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "c64", "a2600", "a5200", "a7800", "lynx", "atari800", "atarist", "vic20")
     /** Ready-made music the reader plays: whole music files, and the old consoles' own music. */
     private val SONGS = setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "ape", "wv", "mka",
         "nsf", "nsfe", "spc", "gbs", "hes", "kss", "sap", "ay", "vgm", "vgz", "s98", "dro", "gym", "usf", "miniusf", "psf", "minipsf")
@@ -978,6 +978,11 @@ object Soundtracks {
         if (system == "switch") Keys.switch(context).takeIf { it.isFile }?.let { MusicNative.switchKeys(it.path) }
         if (system == "fds") Keys.famicomDisk(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
         if (system == "coleco") Keys.coleco(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
+        if (system == "a5200") Keys.atari5200(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
+        if (system == "atarist") Keys.atariSt(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
+        if (system == "vic20") VIC_FILES.forEach { name -> Keys.vic20(context, name).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) } }
+        if (system == "atari800") ATARI_FILES.forEach { name -> Keys.atariComputer(context, name).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) } }
+        if (system == "c64") (C64_FILES + C64_DRIVE).forEach { name -> Keys.c64(context, name).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) } }
         if (!harmonixTried) {
             harmonixTried = true
             Keys.harmonix(context).takeIf { it.isFile }?.let { MusicNative.harmonixKeys(it.path) }
@@ -995,11 +1000,25 @@ object Soundtracks {
         "switch" -> "prod.keys".takeIf { !Keys.switch(context).isFile }
         "fds" -> "disksys.rom".takeIf { !Keys.famicomDisk(context).isFile }
         "coleco" -> "colecovision.rom".takeIf { !Keys.coleco(context).isFile }
+        "a5200" -> "5200.rom".takeIf { !Keys.atari5200(context).isFile }
+        "atari800" -> "ATARIXL.ROM".takeIf { !Keys.atariComputer(context, it).isFile }
+        "atarist" -> "tos.img".takeIf { !Keys.atariSt(context).isFile }
+        "vic20" -> VIC_FILES.firstOrNull { !Keys.vic20(context, it).isFile }
+        "c64" -> C64_FILES.firstOrNull { !Keys.c64(context, it).isFile }
         else -> null
     }?.let { tr("Needs {1} from your own console: Settings, Keys", it) }
 
+    /** What the Commodore 64 itself brings: its games are loaded with them. */
+    private val VIC_PARTS = setOf("20", "30", "40", "50", "60", "70", "80", "a0", "b0")
+    private val VIC_FILES = listOf("vic20-kernal.bin", "vic20-basic.bin")
+    private val C64_FILES = listOf("c64-kernal.bin", "c64-basic.bin")
+    /** The disk drive's own program: only disks need it. */
+    private const val C64_DRIVE = "drive-1541.bin"
+    /** The Atari 8-bit computers' own programs: the 800XL's, and the 800's for the few games that need the older one. */
+    private val ATARI_FILES = listOf("ATARIXL.ROM", "ATARIOSB.ROM")
+
     /** The key files as they are now: when that changes, games that were locked are worth another look. */
-    fun keySign(context: Context): String = listOf(Keys.switch(context), Keys.wii(context), Keys.harmonix(context), Keys.coleco(context), Keys.famicomDisk(context)).joinToString(" ") { "${it.length()}-${it.lastModified()}" }
+    fun keySign(context: Context): String = listOf(Keys.switch(context), Keys.wii(context), Keys.harmonix(context), Keys.coleco(context), Keys.famicomDisk(context), Keys.c64(context, "c64-kernal.bin"), Keys.atari5200(context), Keys.atariComputer(context, "ATARIXL.ROM"), Keys.atariSt(context), Keys.vic20(context, "vic20-kernal.bin")).joinToString(" ") { "${it.length()}-${it.lastModified()}" }
 
     /** The key file for the games of [system] is another than at the last whole scan. */
     fun keysNew(context: Context, system: String): Boolean {
@@ -1344,8 +1363,8 @@ object Soundtracks {
     /** Consoles whose games take a lot of memory while they are read: two of them at a time. */
     private val LARGE = setOf("switch", "switch2", "ps3", "xbox360", "wiiu", "psvita")
     /** Consoles by how long a game takes that has to be searched: the quick ones first. */
-    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "dos", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "32x", "neogeo", "arcade", "ngp", "ngpc"),
-        setOf("psp", "gc", "dreamcast", "saturn", "segacd", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "n3ds", "psx", "wii"))
+    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "dos", "amiga", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "32x", "neogeo", "arcade", "ngp", "ngpc", "a2600", "a5200", "a7800", "lynx", "jaguar", "vic20"),
+        setOf("c64", "atari800", "atarist", "psp", "gc", "dreamcast", "saturn", "segacd", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "n3ds", "psx", "wii"))
     private fun slowness(system: String) = SLOW.indexOfFirst { system in it }.let { if (it < 0) SLOW.size else it }
     val running get() = progress.value?.ended == false
 

@@ -73,6 +73,7 @@ struct Ps2Score {
   double volume = 1;
   int echoKind = 5, echoDepth = 40;
   bool parabola = false;  // Square's way of placing a sound between the two sides
+  bool circle = false;    // Kingdom Hearts II's way: a quarter of a circle over 128 steps
   bool nine = false;      // 989snd: places in degrees round the listener, and loudness squared
   char law = 0;           // s: Sony's PlayStation 1 library, a: Square's, h: HeartBeat's, m: Metal Gear Solid's, d: The Legend of Dragoon's, x: Xenogears', y: tri-Ace's (loudness and place as they reckon them)
   std::vector<uint8_t> ramp;  // (d: how loud each strength of a key is)
@@ -140,6 +141,9 @@ bool squareBank(Ps2Score& score, std::vector<uint8_t> d) {
     for (size_t p = from; p + 32 <= to; p += 32) {
       Tone t;
       t.sound = u32(d, p + 4) & ~15u;
+      // Where the sound goes round from: this table alone says it, and the driver tells the chip. (The sounds hold no
+      // mark for it. Going round from their very beginning struck every held note again and again, like an echo.)
+      if (const uint32_t round = u32(d, p + 8)) score.loops[t.sound] = round;
       t.adsr1 = u16(d, p + 12), t.adsr2 = u16(d, p + 14);
       // The pitch is a whole number of keys and a fraction, in 32 bits: added to the note played, 60 is the chip's speed.
       t.root = 60 - double(int32_t(u32(d, p + 16))) / 16777216.0;
@@ -181,7 +185,7 @@ int squareBytes(int command) {
 
 } // namespace
 
-std::shared_ptr<Ps2Score> squareScore(const std::vector<uint8_t>& d, std::vector<uint8_t> bank) {
+std::shared_ptr<Ps2Score> squareScore(const std::vector<uint8_t>& d, std::vector<uint8_t> bank, bool circle) {
   if (d.size() < 0x28 || std::memcmp(d.data(), "BGM ", 4) != 0) return nullptr;
   auto score = std::make_shared<Ps2Score>();
   if (!squareBank(*score, std::move(bank))) return nullptr;
@@ -193,7 +197,7 @@ std::shared_ptr<Ps2Score> squareScore(const std::vector<uint8_t>& d, std::vector
   s.echoDepth = depth > 255 ? depth >> 8 : depth;
   s.volume = u16(d, 12) > 0 ? std::min<int>(u16(d, 12), 127) / 127.0 : 1;
   s.division = std::max<int>(u16(d, 14), 1);
-  s.parabola = true;
+  s.parabola = true, s.circle = circle;
   size_t at = 0x20;
   for (int t = 0; t < tracks && at + 4 <= d.size(); ++t) {
     const size_t size = u32(d, at);
@@ -367,6 +371,7 @@ void scoreFit(const Ps2Score& score, double& played, double& used) {
 #include "psx_gear.inc"
 #include "psx_hosa.inc"
 #include "psx_howl.inc"
+#include "psx_crystal.inc"
 
 int sonySequences(const std::vector<uint8_t>& d) {
   const size_t midi = sonyMidi(d);
@@ -992,7 +997,13 @@ struct Ps2Player::State {
       }
       speed = std::min(4.0, speed);
       double l, r;
-      place(score->parabola, t.placed ? t.pan : c.pan.value + t.pan - 64, l, r);
+      const double at = t.placed ? t.pan : c.pan.value + t.pan - 64;
+      if (score->circle) {
+        const double u = std::clamp(at / 128.0, 0.0, 1.0) * 1.5707963;
+        l = std::cos(u), r = std::sin(u);
+      } else {
+        place(score->parabola, at, l, r);
+      }
       const double strength = v.strength * c.volume.value * 2 / 256 * c.expression.value * 2 / 256 * score->volume;
       float to[2] = {float(strength * l), float(strength * r)};
       if (score->nine) {

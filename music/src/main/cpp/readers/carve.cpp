@@ -5,12 +5,48 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace gamemusic {
 
 namespace {
 
 constexpr int64_t kLeast = 64 << 10;  // shorter ones are effects; music is what is looked for
+
+// Sega's sequences and their instruments (Dreamcast), one behind the other without a name: from the first to the end of both.
+// Several songs in a row share the instruments behind them (Sentimental Graffiti 2: fifteen, then two banks) or those of the
+// bundle before them, `bundle` bytes long (Sister Princess: 42).
+int64_t segaPair(Source& file, int64_t at, const uint8_t* h, int64_t bundle = 0) {
+  const bool notesFirst = !std::memcmp(h, "SMSB", 4);
+  int64_t place = at, size = bundle ? bundle : int64_t(le32(h + 8)), whole = 0;
+  if (le32(h + 4) > 4 || size < 0x20 || (!bundle && size > (8 << 20))) return 0;
+  const auto until = [&](int64_t end) { return std::min(end, file.size()) - at; };
+  for (int units = 1; units < 200; ++units) {
+    uint8_t next[0x1000];
+    const int64_t from = place + (size & ~int64_t(3)), room = std::min<int64_t>(sizeof next, file.size() - from);
+    if (room < 16 || !file.read(from, next, size_t(room))) return whole;
+    int64_t i = 0;
+    while (i + 16 <= room && std::memcmp(next + i, "SMSB", 4) && std::memcmp(next + i, "SMPB", 4)) i += 4;
+    if (i + 16 > room) return whole;
+    const bool notes = !std::memcmp(next + i, "SMSB", 4);
+    place = from + i, size = le32(next + i + 8);
+    if (le32(next + i + 4) > 4 || size < 0x20 || size > (8 << 20) || place + size - at > (24 << 20)) return whole;
+    if (bundle) {
+      if (!notes) return whole;
+      whole = until(place + size + 32);
+      continue;
+    }
+    if (!notesFirst) {
+      // (Banks, then songs: until the next bank.)
+      if (!notes && whole) return whole;
+      if (notes) whole = until(place + size + 32);
+      continue;
+    }
+    if (notes && whole) return whole;
+    if (!notes) whole = until(place + size + 32);
+  }
+  return whole;
+}
 
 // The whole length of the sound file that begins here, 0 when there is none. `h` holds at least 64 bytes.
 int64_t lengthAt(Source& file, int64_t at, const uint8_t* h, const char*& kind) {
@@ -54,6 +90,25 @@ int64_t lengthAt(Source& file, int64_t at, const uint8_t* h, const char*& kind) 
         }
         return kind = ".asf", end - at;
       }
+      if (is(0, "SMLT") && le32(h + 4) <= 4 && le32(h + 8) >= 1 && le32(h + 8) <= 128) {
+        // Sega's bundle for the Dreamcast's sound chip: a table says where its parts lie.
+        std::vector<uint8_t> table(size_t(le32(h + 8)) * 32);
+        if (!file.read(at + 32, table.data(), table.size())) break;
+        int64_t end = 0;
+        bool songs = false, tones = false;
+        for (size_t i = 0; i < table.size(); i += 32) {
+          const uint32_t from = le32(&table[i + 16]), size = le32(&table[i + 20]);
+          if (table[i] != 'S') return 0;
+          if (from == 0xFFFFFFFFu || size == 0xFFFFFFFFu) continue;
+          end = std::max(end, int64_t(from) + size);
+          songs |= !std::memcmp(&table[i], "SMSB", 4), tones |= !std::memcmp(&table[i], "SMPB", 4);
+        }
+        if (end > (32 << 20)) return 0;
+        if (const int64_t whole = tones && !songs ? segaPair(file, at, h, end) : 0) return kind = ".msp", whole;
+        return kind = ".mlt", end;
+      }
+      if (is(0, "SMPB")) return kind = ".msp", segaPair(file, at, h);
+      if (is(0, "SMSB")) return kind = ".msp", segaPair(file, at, h);
       if (is(0, "SGXD") && is(16, "WAVE") && le32(h + 4) < (8 << 20)) return kind = ".sgd", int64_t(le32(h + 4)) + (le32(h + 12) & 0x7FFFFFFF);
       break;
     case 'V':
@@ -195,8 +250,9 @@ std::vector<std::string> carve(Container& container, const Entry& entry, const s
         if (size < kLeast || at + int64_t(p) + size > file->size()) continue;
         char place[64];
         std::snprintf(place, sizeof place, "/@%012lld-%lld", static_cast<long long>(at + int64_t(p)), static_cast<long long>(size));
-        names.push_back(entry.path + place + kind);
-        if (names.size() >= 4000) return names;
+        // (After 4,000 only what is large: Darksiders keeps 8,400 spoken lines in front of its songs.)
+        if (names.size() < 4000 || size >= (300 << 10)) names.push_back(entry.path + place + kind);
+        if (names.size() >= 8000) return names;
         skip = at + int64_t(p) + size;
         found = 1;
         break;

@@ -79,6 +79,7 @@ bool findWiiKey(const uint8_t* data, size_t size);
 std::unique_ptr<Container> openFolder(const std::string& path);
 // cue / gdi sheets with their track files next to them.
 std::unique_ptr<Container> openSheet(const std::string& path);
+std::unique_ptr<Container> openDiscJuggler(std::shared_ptr<Source> image);  // (a Dreamcast disc as .cdi; null when it is none)
 // The same from a sheet's text, its track files found by [fileNamed] (a zip holding the sheet and its tracks).
 using TrackFiles = std::function<std::shared_ptr<Source>(const std::string& name)>;
 std::unique_ptr<Container> openSheetText(const std::string& kind, const std::string& text, const TrackFiles& fileNamed);
@@ -133,6 +134,7 @@ bool psxDisc(Container& disc);
 std::vector<uint8_t> squareUnpacked(const std::vector<uint8_t>& packed);
 // (`instruments`: where on the disc Square's sets of instruments lie, which are no sounds of their own.)
 void psxSongs(Container& disc, std::vector<Track>& tracks, std::vector<std::pair<int64_t, int64_t>>* instruments = nullptr);
+bool crystalFile(Container& container, const Entry& entry, std::vector<Track>& tracks);  // (Soul Reaver on the Dreamcast)
 std::string psxTitle(Container& disc, const std::string& said, const std::string& number);
 
 std::unique_ptr<Container> withArchives(std::unique_ptr<Container> base);
@@ -158,6 +160,11 @@ bool harmonixMix(Container& container, const std::string& path, int channels, st
 
 // --- Cartridges whose music is a program (chips.cpp) ------------------------------------------------------------------
 // kind: what its file's name says it is ("sms", "gg" …), for cartridges without a head of their own.
+bool stDisk(Source& image, const std::string& kind);
+std::unique_ptr<Container> openAtariStDisks(std::vector<std::pair<std::string, std::shared_ptr<Source>>> disks);  // one game's, with their names
+std::unique_ptr<Container> openAtariSt(const std::shared_ptr<Source>& image, const std::string& kind);
+bool vicPart(const std::string& kind);  // the ending of a VIC-20 cartridge's file: "60", "a0"
+std::unique_ptr<Container> openVic20(std::vector<std::pair<std::string, std::shared_ptr<Source>>> parts);
 std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& image, const std::string& kind = "");
 bool chipSongPath(const std::string& path);
 // A Game Boy Advance song played by its own game, from a file openChipSong gave.
@@ -195,6 +202,7 @@ struct RawSound {
                                  // that end in the next numbers (openParts); j = s, going on in those that end in the next
                                  // letters; v = the Nintendo 64's packed samples (coefAt: where their code book is);
                                  // q = the sound of Square's films on the PlayStation (block 0: at 48,000 Hz);
+                                 // h = d, the channels' last turn only as long as what is left (Keen Games);
                                  // m = 8-bit samples as the Sega CD's sound chip takes them: a sign and a size;
                                  // u = the same out of Digital Pictures' films (block: the voice's number, period: its samples)
   int rate = 44100, channels = 1;
@@ -215,6 +223,7 @@ bool rawFrom(const std::string& name, RawSound& sound);  // the part after "/@"
 bool gameCubeStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
 // A Dreamcast game's stream without a header, as the sound chip takes it (dreamcast.cpp). False: not one.
 bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool dreamcastPlain(Container& disc, const Entry& entry, std::vector<Track>& tracks);  // the second look at a disc that gave hardly anything
 bool isDreamcast(Container& container);
 // The same for the Saturn; and the ending a file there should have, when its name does not say what it is ("aiff").
 bool saturnStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
@@ -290,7 +299,7 @@ inline const char* const kWholeDisc = "@disc";
 // A PlayStation 1 song kept as notes: v Sony's, h its later kind, k Square's, t Konami's with several banks, c Sony's as Resident Evil 3 squeezes it, d as Dino Crisis has it, e Parasite Eve II's, w Sony's, packed (Wild Arms), m Metal Gear Solid's, b HeartBeat's, o Threads of Fate's, r Crash Team Racing's.
 inline bool psxNotes(const std::string& path) {
   const size_t at = path.find("/@score~notes~");
-  return at != std::string::npos && at + 14 < path.size() && std::string("vhktbcdewmxyor").find(path[at + 14]) != std::string::npos;
+  return at != std::string::npos && at + 14 < path.size() && std::string("vhktbcdewmxyorl").find(path[at + 14]) != std::string::npos;
 }
 
 // --- Discs of tracks -----------------------------------------------------------------------------------------------

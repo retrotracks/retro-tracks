@@ -262,6 +262,7 @@ std::shared_ptr<Ps2Score> foundScore(Container& disc, const std::string& file, c
   }
   if (kind == 'c' && read == 8) return seqScore(squeezedSong(notes), 0, squeezedHead(bank), piece(*source, int64_t(at[2]), int64_t(size[2]), 1 << 20));
   if (kind == 'o') return hosaScore(notes, std::move(bank));
+  if (kind == 'l' || kind == 'a') return crystalScore(crystalOpened(notes), bank, index, kind == 'a');
   if (kind == 'r') {
     // Naughty Dog's: the head, the song, then the banks with its sounds.
     std::vector<std::vector<uint8_t>> banks;

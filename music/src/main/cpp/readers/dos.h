@@ -34,6 +34,13 @@ bool dosZip(const std::vector<ZipEntry>& entries);
 // What a DOS game is known by: its biggest files, by name, size and check sum (saved games and settings change by playing).
 std::string dosSigns(const std::vector<ZipEntry>& entries);
 bool isDos(Container& container);
+// An Amiga's disks or CD, or a Jaguar's cartridge: their songs are tracker modules.
+bool isAmiga(Container& container);
+// Of a CD of the Amiga's (which is no DOS game above): the songs in these unpacked bytes.
+bool isAmigaCd(Container& container);
+std::vector<DosSong> amigaCdSongs(const Entry& entry, const std::vector<uint8_t>& bytes, const std::function<bool()>& stop);
+// Is this song's file read here?
+bool dosSongFile(Container& container, const std::string& file);
 std::vector<DosSong> dosSongs(Container& container, const Entry& entry, const std::function<bool()>& stop);
 std::unique_ptr<PackPlayer> openDosSong(Container& container, const Entry& entry, int number, bool forever, bool quick);
 

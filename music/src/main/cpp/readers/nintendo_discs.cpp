@@ -536,6 +536,75 @@ bool edgeOfReality(Container& disc, const Entry& entry, std::vector<Track>& trac
   return found > 0;
 }
 
+// Call of Duty on the Wii (Modern Warfare Reflex, World at War, Black Ops, Modern Warfare 3): sound.pak is every sound of
+// the game. Its head (low byte first): "PAK0", a number, how many, the unit places are counted in, where the sounds begin.
+// From 0x14 a line each: the sum of its name (sdbm's, begun at 5381, of "sound/<folder>/<name>.wds"), its place, its size.
+// A sound (high byte first): how many bytes, 4 with 1 for "goes round" and 2 for two channels, samples, rate, then each
+// channel's DSP head from its first address on, 0x3C bytes; the sound at 0xA0. Two channels take turns every 32 KB (every
+// 16 KB in World at War); the left one's last turn is filled up, which tells the two apart.
+bool callOfDuty(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  auto file = disc.open(entry);
+  uint8_t top[0x14];
+  if (!file || !file->read(0, top, sizeof top) || std::memcmp(top, "PAK0", 4) != 0) return false;
+  const int64_t count = le32(top + 8), unit = le32(top + 12), begin = le32(top + 16);
+  if (count < 1 || count > 100000 || unit < 16 || unit > 0x10000 || 0x14 + count * 12 > file->size()) return false;
+  std::vector<uint8_t> list(size_t(count) * 12);
+  if (!file->read(0x14, list.data(), list.size())) return false;
+  struct Piece { int64_t at, size, bytes; uint32_t kind, samples, rate; };
+  std::vector<Piece> pieces;
+  int wide = 0, narrow = 0;
+  auto left = [](const Piece& p, int64_t turn) { return 0xA0 + p.bytes + (turn - p.bytes / 2 % turn) % turn == p.size; };
+  for (int64_t i = 0; i < count; ++i) {
+    Piece p{begin + int64_t(le32(&list[size_t(i) * 12 + 4])) * unit, int64_t(le32(&list[size_t(i) * 12 + 8])), 0, 0, 0, 0};
+    // (Its thousands of short lines and shots are in one channel and are not looked at.)
+    uint8_t head[16];
+    if (p.size < 0x8000 || p.at + p.size > file->size() || !file->read(p.at, head, sizeof head)) continue;
+    p.bytes = be32(head), p.kind = be32(head + 4), p.samples = be32(head + 8), p.rate = be32(head + 12);
+    if (p.bytes < 1 || p.bytes + 0xA0 > p.size || p.kind < 4 || p.kind > 7 || p.rate < 8000 || p.rate > 48000 || !p.samples) continue;
+    if (p.samples / p.rate < 2 || (!(p.kind & 2) && p.samples / p.rate < 30)) continue;
+    if (p.kind & 2) {
+      const bool a = left(p, 0x8000), b = left(p, 0x4000);
+      wide += a && !b, narrow += b && !a;
+    }
+    pieces.push_back(p);
+  }
+  int number = 0;
+  for (const Piece& p : pieces) {
+    RawSound s;
+    s.codec = 'd', s.offset = p.at + 0xA0, s.rate = int(p.rate), s.channels = p.kind & 2 ? 2 : 1;
+    s.block = p.kind & 2 ? (narrow > wide ? 0x4000 : 0x8000) : 0, s.size = p.kind & 2 ? p.size - 0xA0 : p.bytes;
+    s.coefAt = p.at + 0x1C, s.coefStep = 0x3C, s.count = p.samples;
+    if (p.kind & 1) s.loopStart = 0, s.loopEnd = p.samples;
+    tracks.push_back(rawTrack(entry.path, s, "Song " + std::to_string(++number)));
+  }
+  return number > 0;
+}
+
+// Keen Games (Dawn of Discovery): one pack ("PAKb") of every sound: its name's number, where and how long; each a head with the bytes
+// of a turn ("RADP") and one of Nintendo's for each channel, 0x60 apart. The songs are the ones in stereo.
+bool keenPak(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  auto file = disc.open(entry);
+  uint8_t top[8];
+  if (!file || !file->read(0, top, sizeof top) || std::memcmp(top, "PAKb", 4) != 0) return false;
+  const int64_t count = be32(top + 4);
+  if (count < 1 || count > 100000 || 8 + count * 12 > file->size()) return false;
+  std::vector<uint8_t> list(size_t(count) * 12);
+  if (!file->read(8, list.data(), list.size())) return false;
+  int number = 0;
+  for (int64_t i = 0; i < count; ++i) {
+    const int64_t at = be32(&list[size_t(i) * 12 + 4]), size = be32(&list[size_t(i) * 12 + 8]);
+    uint8_t head[0x30];
+    // (Thousands of spoken lines are in one channel.)
+    if (size < 0x4000 || at + size > file->size() || !file->read(at, head, sizeof head) || std::memcmp(head, "RADP", 4) != 0 || head[4] != 2) continue;
+    RawSound s;
+    s.codec = 'h', s.offset = at + 0xE0, s.size = size - 0xE0, s.channels = 2, s.block = head[6] << 8 | head[7];
+    s.rate = int(be32(head + 0x28)), s.count = be32(head + 0x20), s.coefAt = at + 0x3C, s.coefStep = 0x60;
+    if (s.block < 0x100 || s.rate < 8000 || s.rate > 48000 || s.count < s.rate * 2 || s.count / 14 * 16 > s.size) continue;
+    tracks.push_back(rawTrack(entry.path, s, "Song " + std::to_string(++number)));
+  }
+  return number > 0;
+}
+
 } // namespace
 
 bool gameCubeStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
@@ -543,6 +612,7 @@ bool gameCubeStreams(Container& disc, const Entry& entry, std::vector<Track>& tr
   const std::string name = lowerCase(slash == std::string::npos ? entry.path : entry.path.substr(slash + 1));
   if (name == "strbgm.bin") return konamiStrbgm(disc, entry, tracks);
   if (name == "audiostr.arc") return edgeOfReality(disc, entry, tracks);
+  if (name == "sound.pak") return callOfDuty(disc, entry, tracks) || keenPak(disc, entry, tracks);
   return false;
 }
 

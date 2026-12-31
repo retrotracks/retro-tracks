@@ -13,7 +13,8 @@ namespace gamemusic {
 
 struct Ps2Score;  // the notes of one song and the instruments that play them
 
-std::shared_ptr<Ps2Score> squareScore(const std::vector<uint8_t>& song, std::vector<uint8_t> bank);
+// `circle`: Kingdom Hearts II's way of sharing a sound between the two sides.
+std::shared_ptr<Ps2Score> squareScore(const std::vector<uint8_t>& song, std::vector<uint8_t> bank, bool circle = false);
 // `index`: which of the sequences in the file.
 std::shared_ptr<Ps2Score> sonyScore(const std::vector<uint8_t>& sequence, int index, const std::vector<uint8_t>& head, std::vector<uint8_t> body);
 int sonySequences(const std::vector<uint8_t>& sequence);
@@ -65,6 +66,12 @@ std::vector<int> howlBank(const HowlHead& head, const std::vector<uint8_t>& bank
 struct HowlSong { std::vector<int> sounds; std::vector<size_t> songs; };
 HowlSong howlSong(const std::vector<uint8_t>& file);
 std::shared_ptr<Ps2Score> howlScore(const std::vector<uint8_t>& head, const std::vector<uint8_t>& file, int index, const std::vector<std::vector<uint8_t>>& banks, uint64_t* print = nullptr);
+// Crystal Dynamics' (Soul Reaver on the PlayStation, and with ordinary sounds on the Dreamcast): a bank of instruments and
+// songs (64 bytes are enough for the head; `size`: with its lists, without the songs), and its sounds.
+struct CrystalHead { uint32_t start = 0, programs = 0, tones = 0, sounds = 0, songs = 0, labels = 0, echo = 0, depth = 0; size_t size = 0; };
+std::vector<uint8_t> crystalOpened(const std::vector<uint8_t>& bank);  // (as it is when it is not packed)
+bool crystalHead(const std::vector<uint8_t>& bank, CrystalHead& said);
+std::shared_ptr<Ps2Score> crystalScore(const std::vector<uint8_t>& bank, const std::vector<uint8_t>& sounds, int index, bool plain, uint64_t* print = nullptr);
 // PlayStation 1, HeartBeat's own (Dragon Quest VII): a song's head (60 bytes), its banks, the song.
 struct HeartHead {
   struct Bank { int number = 0xFFFF; int64_t at = 0; uint32_t sounds = 0, tones = 0; };  // (at: behind the head's beginning)

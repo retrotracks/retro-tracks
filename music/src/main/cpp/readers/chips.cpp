@@ -21,6 +21,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <mutex>
 #include <set>
 #include <string>
@@ -46,12 +47,13 @@ int modeOf(const std::string& rom, const ChipRecipe& r) { return (twoMinds(rom) 
 // Is this cartridge for a European console only (which draws 50 pictures a second, and plays that much slower)?
 int palOf(Container& container, const std::string& rom, const std::vector<uint8_t>& bytes) {
   bool pal = ((hasSuffix(rom, ".md") || hasSuffix(rom, ".32x")) && genesisPal(bytes)) || (hasSuffix(rom, ".nes") && famicomPal(bytes));
-  if (hasSuffix(rom, ".sms")) {
-    // (Nothing in a Master System cartridge says so; the file's name does: "Sonic Chaos (Europe).sms".)
+  if (hasSuffix(rom, ".sms") || homeMachine(rom)) {
+    // (Nothing in a Master System or an Atari cartridge says so; the file's name does: "Sonic Chaos (Europe).sms".)
     std::lock_guard<std::mutex> hold(container.noteLock);
     const auto path = container.notes.find("path");
     const std::string name = path == container.notes.end() || !path->second ? "" : *static_cast<const std::string*>(path->second.get());
     for (const char* place : {"(Europe)", "(Europe, Australia)", "(Germany)", "(France)", "(Spain)", "(UK)", "(Australia)"}) pal = pal || name.find(place) != std::string::npos;
+    if (hasSuffix(rom, ".st")) pal = pal || name.find("(USA)") == std::string::npos;  // (nearly all ST games are European)
   }
   if (hasSuffix(rom, ".fds")) pal = true;  // (the disk is turned over when the game asks for it, and what it writes is kept)
   return pal ? 4 : 0;
@@ -59,7 +61,7 @@ int palOf(Container& container, const std::string& rom, const std::vector<uint8_
 
 std::shared_ptr<const std::vector<uint8_t>> wholeOf(const std::shared_ptr<Source>& rom) {
   // (SG-1000 cartridges can be as small as 8 KB; each machine checks its own sizes.)
-  if (!rom || rom->size() < 0x2000 || rom->size() > (32 << 20)) return nullptr;
+  if (!rom || rom->size() < 0x100 || rom->size() > (32 << 20)) return nullptr;
   auto bytes = std::make_shared<std::vector<uint8_t>>(size_t(rom->size()));
   return rom->read(0, bytes->data(), bytes->size()) ? bytes : nullptr;
 }
@@ -70,7 +72,7 @@ std::vector<uint8_t> colecoBios;  // the ColecoVision's
 
 // (mode: for the Genesis, which processor is watched; a song's recipe keeps it in its top bits, `modeOf`.)
 std::unique_ptr<ChipMachine> machineFor(const std::string& rom, std::shared_ptr<const std::vector<uint8_t>> bytes, int mode = 0) {
-  if (!bytes) return nullptr;
+  if (!bytes || (bytes->size() < 0x2000 && !homeMachine(rom))) return nullptr;
   if (hasSuffix(rom, ".gb")) return gameBoy(std::move(bytes), mode & kLate);
   if (hasSuffix(rom, ".nes")) return famicom(std::move(bytes), mode & 4);
   if (hasSuffix(rom, ".fds")) {
@@ -90,6 +92,7 @@ std::unique_ptr<ChipMachine> machineFor(const std::string& rom, std::shared_ptr<
     std::lock_guard<std::mutex> hold(biosLock);
     return colecoVision(std::move(bytes), colecoBios);
   }
+  if (homeMachine(rom)) return homeMachineFor(rom, std::move(bytes), mode);
   if (hasSuffix(rom, ".pce") || hasSuffix(rom, ".sgx")) return pcEngine(std::move(bytes), hasSuffix(rom, ".sgx"));
   return nullptr;
 }
@@ -230,7 +233,7 @@ Track trackOf(const std::string& rom, const std::string& recipe, const ChipSong&
   t.sampleRate = kRate, t.channels = 2;
   t.samples = std::llround(s.seconds * kRate);
   if (s.loop >= 0) t.loops = true, t.loopStart = std::llround(s.loop * kRate), t.loopEnd = t.samples;
-  t.codec = boardFile(rom) ? boardCodec(rom) : hasSuffix(rom, ".nes") ? "NES sequence" : hasSuffix(rom, ".fds") ? "Famicom Disk System sequence" : hasSuffix(rom, ".sms") ? "Master System sequence" : hasSuffix(rom, ".gg") ? "Game Gear sequence" : hasSuffix(rom, ".sg") ? "SG-1000 sequence" : hasSuffix(rom, ".md") ? "Genesis sequence" : hasSuffix(rom, ".32x") ? "32X sequence" : hasSuffix(rom, ".vb") ? "Virtual Boy sequence" : hasSuffix(rom, ".ws") ? "WonderSwan sequence" : hasSuffix(rom, ".ngp") ? "Neo Geo Pocket sequence" : hasSuffix(rom, ".pce") ? "PC Engine sequence" : hasSuffix(rom, ".sgx") ? "SuperGrafx sequence" : hasSuffix(rom, ".msx") ? "MSX sequence" : hasSuffix(rom, ".col") ? "ColecoVision sequence" : hasSuffix(rom, ".sfc") ? "Super Nintendo sequence" : hasSuffix(rom, ".gba") ? "Game Boy Advance program" : "Game Boy sequence";
+  t.codec = homeMachine(rom) ? homeMachine(rom)->codec : boardFile(rom) ? boardCodec(rom) : hasSuffix(rom, ".nes") ? "NES sequence" : hasSuffix(rom, ".fds") ? "Famicom Disk System sequence" : hasSuffix(rom, ".sms") ? "Master System sequence" : hasSuffix(rom, ".gg") ? "Game Gear sequence" : hasSuffix(rom, ".sg") ? "SG-1000 sequence" : hasSuffix(rom, ".md") ? "Genesis sequence" : hasSuffix(rom, ".32x") ? "32X sequence" : hasSuffix(rom, ".vb") ? "Virtual Boy sequence" : hasSuffix(rom, ".ws") ? "WonderSwan sequence" : hasSuffix(rom, ".ngp") ? "Neo Geo Pocket sequence" : hasSuffix(rom, ".pce") ? "PC Engine sequence" : hasSuffix(rom, ".sgx") ? "SuperGrafx sequence" : hasSuffix(rom, ".msx") ? "MSX sequence" : hasSuffix(rom, ".col") ? "ColecoVision sequence" : hasSuffix(rom, ".sfc") ? "Super Nintendo sequence" : hasSuffix(rom, ".gba") ? "Game Boy Advance program" : "Game Boy sequence";
   t.music = s.music;
   return t;
 }
@@ -274,6 +277,38 @@ Track xgmTrack(const std::string& rom, const XgmSong& x, size_t place) {
 } // namespace
 
 void setFdsBios(const std::string& bytes) {
+  // (The Commodore 64's three, one by one or two in one file.)
+  auto part = [&](size_t from, size_t size, const char* begins) {
+    return bytes.size() >= from + size && !bytes.compare(from, 3, begins, 3) ? std::vector<uint8_t>(bytes.begin() + long(from), bytes.begin() + long(from + size)) : std::vector<uint8_t>();
+  };
+  // (And its disk drive's: 16 KB, the processor begins at EAA0.)
+  if (bytes.size() == 0x4000 && !bytes.compare(0x3FFC, 2, "\xA0\xEA", 2)) { commodoreRoms()[3].assign(bytes.begin(), bytes.end()); return; }
+  // (Atari's 8-bit computers': the way to the drive stands at E459.)
+  if ((bytes.size() == 0x4000 && bytes[0x2459] == 0x4C && !bytes.compare(0x3FFC, 2, "\xAA\xC2", 2)) || (bytes.size() == 0x2800 && bytes[0xC59] == 0x4C)) {
+    atariComputerRoms()[bytes.size() == 0x2800].assign(bytes.begin(), bytes.end());
+    return;
+  }
+  // (The Atari ST's: 192 or 256 KB, a jump over its own head, which names the place it lies at.)
+  if ((bytes.size() == 0x30000 && bytes[0] == 0x60 && !bytes.compare(4, 2, std::string("\x00\xFC", 2))) || (bytes.size() == 0x40000 && bytes[0] == 0x60 && !bytes.compare(4, 2, std::string("\x00\xE0", 2)))) {
+    atariStRom().assign(bytes.begin(), bytes.end());
+    return;
+  }
+  if (bytes.size() == 0x2000 || bytes.size() == 0x4000) {
+    const size_t second = bytes.size() - 0x2000;
+    // (And the VIC-20's.)
+    for (size_t at = 0; at < bytes.size(); at += 0x2000) {
+      if (auto basic = part(at, 0x2000, "\x78\xE3\x67"); !basic.empty()) vicRoms()[0] = std::move(basic);
+      if (auto kernal = part(at, 0x2000, "\x0F\xDC\xA5"); !kernal.empty()) vicRoms()[1] = std::move(kernal);
+    }
+    if (!bytes.compare(0, 3, "\x78\xE3\x67", 3) || !bytes.compare(0, 3, "\x0F\xDC\xA5", 3)) return;
+    std::vector<uint8_t> basic = part(0, 0x2000, "\x94\xE3\x7B"), kernal = part(second, 0x2000, "\x85\x56\x20");
+    if (!basic.empty()) commodoreRoms()[0] = std::move(basic);
+    if (!kernal.empty()) commodoreRoms()[1] = std::move(kernal);
+    if (bytes.size() == 0x4000 || !bytes.compare(0, 3, "\x94\xE3\x7B", 3) || !bytes.compare(0, 3, "\x85\x56\x20", 3)) return;
+  }
+  if (bytes.size() == 0x1000) { commodoreRoms()[2].assign(bytes.begin(), bytes.end()); return; }
+  // (The Atari 5200's: 2 KB, an interrupt goes through the place 0200.)
+  if (bytes.size() == 0x800 && !bytes.compare(0x400, 3, std::string("\x6C\x00\x02", 3))) { atari5200Rom().assign(bytes.begin(), bytes.end()); return; }
   std::lock_guard<std::mutex> hold(biosLock);
   // (The ColecoVision's begins by putting its stack at 73B9.)
   if (bytes.size() == 0x2000) (bytes.compare(0, 3, "\x31\xB9\x73") == 0 ? colecoBios : fdsBios).assign(bytes.begin(), bytes.end());
@@ -314,6 +349,68 @@ std::shared_ptr<Source> plainGenesis(const std::shared_ptr<Source>& image) {
 }
 }  // namespace
 
+// An Atari ST's disk: one of the Preservation Society's that says so (those for an Amiga as well have no songs in files there), or a
+// plain copy by its name.
+bool stDisk(Source& image, const std::string& kind) {
+  if (image.size() < 1024 || image.size() > (8 << 20)) return false;
+  uint8_t h[88] = {};
+  if (!image.read(0, h, sizeof h)) return false;
+  bool is = kind == "msa" && h[0] == 0x0E && h[1] == 0x0F;
+  // (The Super Nintendo's Sufami Turbo cartridges are called the same.)
+  is |= kind == "st" && image.size() >= 300000 && image.size() <= 1100000 && image.size() % 512 == 0 && std::memcmp(h, "BANDAI SFC-ADX", 14);
+  if (!std::memcmp(h, "CAPS", 4) && !std::memcmp(h + 12, "INFO", 4)) {
+    for (int i = 0; i < 4; ++i) is |= h[72 + 4 * i + 3] == 2;
+  }
+  return is;
+}
+// Several disks of a game, one behind another: "STDISKS", how many, and before each its size.
+std::unique_ptr<Container> openAtariStDisks(std::vector<std::pair<std::string, std::shared_ptr<Source>>> disks) {
+  std::sort(disks.begin(), disks.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::vector<uint8_t> all{'S', 'T', 'D', 'I', 'S', 'K', 'S', 0, 0, 0, 0, 0};
+  auto l = [&](size_t v) { for (int i = 0; i < 4; ++i) all.push_back(uint8_t(v >> (8 * i))); };
+  for (const auto& [name, image] : disks) {
+    if (!image || !stDisk(*image, extensionOf(name)) || all[8] == 4) continue;
+    const size_t size = size_t(image->size()), at = all.size() + 4;
+    l(size), all.resize(at + size);
+    if (!image->read(0, &all[at], size)) return nullptr;
+    ++all[8];
+  }
+  if (all[8] < 2) return nullptr;
+  auto whole = std::make_shared<PlainCopy>(std::move(all));
+  const int64_t size = whole->size();
+  return std::make_unique<ListedContainer>("Atari ST", whole, std::vector<Entry>{{"rom.st", 0, size}});
+}
+// A VIC-20's cartridge: each of its parts is named after the place it lies at ("Name.60", "Name.a0"); one of them is at A000 and
+// begins with two addresses and "A0CBM".
+bool vicPart(const std::string& kind) { return kind.size() == 2 && ((kind[1] == '0' && std::strchr("2345678ab", kind[0])) != 0); }
+std::unique_ptr<Container> openVic20(std::vector<std::pair<std::string, std::shared_ptr<Source>>> parts) {
+  std::vector<uint8_t> all{'V', 'I', 'C', '2', '0', 'C', 'R', 'T', 0};
+  std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  bool begins = false;
+  for (const auto& [kind, image] : parts) {
+    if (!image || !vicPart(kind) || image->size() < 0x100 || image->size() > 0x4000 || image->size() % 0x100) return nullptr;
+    const size_t size = size_t(image->size()), page = size_t(std::strtoul(kind.c_str(), nullptr, 16));
+    std::vector<uint8_t> bytes(size);
+    if (!image->read(0, bytes.data(), size)) return nullptr;
+    const auto put = [&](size_t to, size_t from, size_t n) {
+      begins = begins || (to == 0xA0 && !std::memcmp(&bytes[from + 4], "A0\xC3\xC2\xCD", 5));
+      all.push_back(uint8_t(to)), all.push_back(uint8_t(n >> 8)), all.insert(all.end(), bytes.begin() + long(from), bytes.begin() + long(from + n));
+      ++all[8];
+    };
+    // (Two chips of 8 KB in one file: the second one is the one at A000.)
+    if (size == 0x4000 && page != 0xA0 && !std::memcmp(&bytes[0x2004], "A0\xC3\xC2\xCD", 5)) put(page, 0, 0x2000), put(0xA0, 0x2000, 0x2000);
+    else put(page, 0, size);
+  }
+  if (!begins) return nullptr;
+  auto whole = std::make_shared<PlainCopy>(std::move(all));
+  const int64_t size = whole->size();
+  return std::make_unique<ListedContainer>("VIC-20", whole, std::vector<Entry>{{"rom.v20", 0, size}});
+}
+std::unique_ptr<Container> openAtariSt(const std::shared_ptr<Source>& image, const std::string& kind) {
+  if (!image || !stDisk(*image, kind)) return nullptr;
+  return std::make_unique<ListedContainer>("Atari ST", image, std::vector<Entry>{{"rom.st", 0, image->size()}});
+}
+
 std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& given, const std::string& kind) {
   const std::shared_ptr<Source> copied = plainGenesis(given);
   const std::shared_ptr<Source>& image = copied ? copied : given;
@@ -328,6 +425,72 @@ std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& given, c
   // The Virtual Boy: by its name; a game's code, 0x205 bytes before the end, begins with a V.
   if (image && (kind == "vb" || kind == "vboy") && image->size() >= 0x10000 && image->size() <= (16 << 20))
     return std::make_unique<ListedContainer>("Virtual Boy", image, std::vector<Entry>{{"rom.vb", 0, image->size()}});
+  // The Lynx: "LYNX" at its head, or a program of its makers' own kind ("BS93"), or by its name.
+  if (image && image->size() >= 256 && image->size() <= (2 << 20) + 64) {
+    char h[10] = {};
+    if (image->read(0, reinterpret_cast<uint8_t*>(h), 10) && (std::memcmp(h, "LYNX", 4) == 0 || (std::memcmp(h, "\x80\x08", 2) == 0 && std::memcmp(h + 6, "BS93", 4) == 0) || (kind == "lyx" && uint8_t(h[0]) >= 0xFB)))
+      return std::make_unique<ListedContainer>("Atari Lynx", image, std::vector<Entry>{{"rom.lnx", 0, image->size()}});
+  }
+  // The Commodore 64: a cassette's pulses, or a cartridge.
+  if (image && image->size() >= 0x1000 && image->size() <= (16 << 20)) {
+    char h[14] = {};
+    if (image->read(0, reinterpret_cast<uint8_t*>(h), 13)) {
+      if (std::memcmp(h, "C64-TAPE-RAW", 12) == 0) return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.tap", 0, image->size()}});
+      if (std::memcmp(h, "C64 CARTRIDGE", 13) == 0) return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.crt", 0, image->size()}});
+      // (Or a disk: as a copying machine read it, or its sectors alone.)
+      const bool sectors = kind == "d64" && (image->size() == 174848 || image->size() == 175531 || image->size() == 196608 || image->size() == 197376);
+      if (sectors || std::memcmp(h, "MNIB-1541-RAW", 13) == 0 || std::memcmp(h, "GCR-1541", 8) == 0)
+        return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.d64", 0, image->size()}});
+    }
+  }
+  // The Atari 5200: by its name.
+  if (image && kind == "a52" && image->size() >= 0x800 && image->size() <= 0xA010)
+    return std::make_unique<ListedContainer>("Atari 5200", image, std::vector<Entry>{{"rom.a52", 0, image->size()}});
+  // The Atari 2600: by its name.
+  if (image && kind == "a26" && image->size() >= 0x400 && image->size() <= 0x80000)
+    return std::make_unique<ListedContainer>("Atari 2600", image, std::vector<Entry>{{"rom.a26", 0, image->size()}});
+  // The Atari 7800: "ATARI7800" at its head, or by its name, or by what the console looks for.
+  if (image && image->size() >= 0x1080 && image->size() <= (1 << 20) + 128) {
+    char h[10] = {};
+    // (A copy without a head: the console itself looks at two bytes near the end, the place its program begins and a mark. Two of
+    // Activision's boards have their last bank elsewhere.)
+    auto marked = [&](int64_t at) {
+      uint8_t t[8] = {}, op = 0;
+      if (!image->read(at, t, 8) || t[0] < 0xF0 || t[0] == 0 || ((t[1] & 15) != 3 && (t[1] & 15) != 7) || t[1] < 0x40 || t[5] < 0x40 || (t[3] < 0x18 && t[3])) return false;
+      const int64_t start = at + 8 - 0x10000 + (t[5] << 8 | t[4]);
+      return t[5] < 0xC0 || start < 0 || !image->read(start, &op, 1) || (op != 0 && op != 0xFF);
+    };
+    const bool plain = kind == "bin" && image->size() % 0x1000 == 0 && (marked(image->size() - 8) || (image->size() == 0x20000 && marked(0x1DFF8)));
+    if (kind == "a78" || plain || (image->read(1, reinterpret_cast<uint8_t*>(h), 9) && std::memcmp(h, "ATARI7800", 9) == 0))
+      return std::make_unique<ListedContainer>("Atari 7800", image, std::vector<Entry>{{"rom.a78", 0, image->size()}});
+  }
+  // Atari's 8-bit computers: disks by their heads, programs by their names, cartridges by what the system looks for at BFFA.
+  if (image && image->size() >= 0x100 && image->size() <= (16 << 20)) {
+    uint8_t h[6] = {}, t[6] = {};
+    const int64_t size = image->size();
+    bool is = image->read(0, h, 6) && ((h[0] == 0x96 && h[1] == 2 && kind == "atr") || !std::memcmp(h, "AT8X", 4) || (h[0] == 0xFF && h[1] == 0xFF && (kind == "xex" || kind == "com" || kind == "exe")));
+    if (!is && (kind == "bin" || kind == "rom" || kind == "car" || kind == "atx") && size >= 0x2000 && size <= 0x20010 && size % 0x2000 <= 16 && image->read(size - 6, t, 6)) {
+      auto place = [&](int i) { return t[i + 1] >= (size > 0x2010 ? 0x80 : 0xA0) && t[i + 1] < 0xC0; };
+      // (Not another console's: MSX "AB", at the front or 16 KB on; ColecoVision AA 55 or 55 AA; Sega's name at 0x100 or 0x7FF0.)
+      uint8_t x[8] = {}, y[4] = {}, z[8] = {};
+      const bool other = !std::memcmp(h, "AB", 2) || ((h[0] ^ h[1]) == 0xFF && (h[0] == 0xAA || h[0] == 0x55)) || (size > 0x4000 && image->read(0x4000, x, 2) && !std::memcmp(x, "AB", 2)) ||
+        (image->read(0x100, y, 4) && !std::memcmp(y, "SEGA", 4)) || (size >= 0x8000 && image->read(0x7FF0, z, 8) && !std::memcmp(z, "TMR SEGA", 8));
+      is = !std::memcmp(h, "CART", 4) || (!other && size % 0x2000 == 0 && !t[2] && !(t[3] & 0x7A) && place(4) && (t[1] >= 4 || !(t[3] & 4)));
+    }
+    if (is) return std::make_unique<ListedContainer>("Atari 8-bit", image, std::vector<Entry>{{"rom.a80", 0, size}});
+  }
+  // An Atari 2600 game under a name that says nothing: it waits for the end of the line again and again, and sets the two figures' shapes.
+  if (image && kind == "bin" && (image->size() == 0x800 || image->size() == 0x1000 || image->size() == 0x2000 || image->size() == 0x4000 || image->size() == 0x8000)) {
+    std::vector<uint8_t> b(size_t(image->size()));
+    if (image->read(0, b.data(), b.size()) && b[b.size() - 3] & 0x10 && !(b[0] == 0xAA && b[1] == 0x55) && !(b[0] == 0x55 && b[1] == 0xAA)) {
+      int lines = 0, shapes = 0;
+      for (size_t i = 0; i + 1 < b.size(); ++i) {
+        const bool store = b[i] >= 0x84 && b[i] <= 0x86;
+        lines += store && b[i + 1] == 2, shapes += (store || b[i] == 0x95) && ((b[i + 1] >= 0x0D && b[i + 1] <= 0x0F) || b[i + 1] == 0x1B || b[i + 1] == 0x1C);
+      }
+      if (lines >= 2 && shapes) return std::make_unique<ListedContainer>("Atari 2600", image, std::vector<Entry>{{"rom.a26", 0, image->size()}});
+    }
+  }
   // The WonderSwan and the WonderSwan Color: by their names; the last 16 bytes begin with a far jump.
   if (image && (kind == "ws" || kind == "wsc" || kind == "pc2") && image->size() >= 0x10000 && image->size() <= (16 << 20)) {
     uint8_t jump = 0;
@@ -605,7 +768,63 @@ void snesTracks(Container& container, const Entry& entry, std::vector<Track>& tr
 
 } // namespace
 
-void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tracks) {
+// Machines whose games leave little to go by (home computers, the 7800, the Lynx) give two kinds of long lists: one tune with
+// an effect over it under four and more numbers, all with the same short round, of which one stays; and numbers past the end
+// of the list, that play on and on without going round. Where those take over, the list ends; its first song always stays.
+// far (Commodore 64, Lynx): numbers may also mean nothing at all, or be places in memory rather than songs.
+void looseEnds(std::vector<ChipSong>& songs, bool far) {
+  const auto music = [](const ChipSong& s) { return s.notes && (s.loop >= 0 ? s.seconds - s.loop >= 3 || s.loop >= 20 : s.seconds >= 7.5); };
+  std::vector<uint8_t> gone(songs.size());
+  std::map<int, std::vector<size_t>> rounds;
+  for (size_t k = 0; k < songs.size(); ++k) if (const double r = songs[k].seconds - songs[k].loop; songs[k].loop >= 0 && r >= 2 && r <= 12) rounds[int(std::lround(r * 500))].push_back(k);
+  for (const auto& [r, first] : rounds) {
+    std::vector<size_t> all = first;
+    if (const auto next = rounds.find(r + 1); next != rounds.end()) all.insert(all.end(), next->second.begin(), next->second.end());
+    if (all.size() < 4) continue;
+    std::sort(all.begin(), all.end());
+    size_t keep = all[0];
+    bool sung = false;
+    for (const size_t k : all) if (music(songs[k]) && (!sung || songs[k].loop < songs[keep].loop)) keep = k, sung = true;
+    for (const size_t k : all) gone[k] |= k != keep;
+  }
+  std::vector<size_t> left;
+  for (size_t k = 0; k < songs.size(); ++k) if (!gone[k] && music(songs[k])) left.push_back(k);
+  const auto endless = [&](size_t k) { return songs[k].loop < 0 && songs[k].seconds >= 170; };
+  if (std::count_if(left.begin(), left.end(), endless) >= 4) {
+    double score = 0, best = 0;
+    size_t stop = 1;
+    for (size_t k = 0; k < left.size(); ++k) if ((score += endless(left[k]) ? -1.5 : 1) > best) best = score, stop = k + 1;
+    const int last = songs[left[stop - 1]].number;
+    for (size_t k = 0; k < songs.size(); ++k) gone[k] |= songs[k].number > last;
+  }
+  if (far) {
+    // Five and more equally long that don't go round: one tune whatever the number, the first stays.
+    std::map<long, std::vector<size_t>> same;
+    for (size_t k = 0; k < songs.size(); ++k) if (!gone[k] && songs[k].loop < 0 && songs[k].seconds > 5 && songs[k].seconds < 170) same[std::lround(songs[k].seconds)].push_back(k);
+    for (const auto& [length, first] : same) {
+      std::vector<size_t> all;
+      for (const size_t k : first) if (!gone[k]) all.push_back(k);
+      if (const auto next = same.find(length + 1); next != same.end()) for (const size_t k : next->second) if (!gone[k]) all.push_back(k);
+      std::sort(all.begin(), all.end());
+      if (all.size() >= 5) for (size_t i = 1; i < all.size(); ++i) gone[all[i]] = 1;
+    }
+    // Eight and more, far apart and without a common step: only what goes round for a good while is a song.
+    left.clear();
+    for (size_t k = 0; k < songs.size(); ++k) if (!gone[k] && music(songs[k])) left.push_back(k);
+    int step = 0, low = 0, high = 0, near = 0;
+    if (!left.empty()) low = high = songs[left[0]].number;
+    for (const size_t k : left) step = std::gcd(step, songs[k].number - low), high = std::max(high, songs[k].number), near += songs[k].number - low <= 16;
+    if (left.size() >= 8 && step < 4 && high - low + 1 > int(left.size()) * 3) {
+      std::vector<size_t> keep;
+      for (const size_t k : left) if ((songs[k].loop >= 0 && songs[k].seconds - songs[k].loop >= 14) || (near >= 4 && songs[k].number - low <= 16 && songs[k].seconds < 170)) keep.push_back(k);
+      if (keep.empty()) keep.push_back(left[0]);
+      for (const size_t k : left) gone[k] |= std::find(keep.begin(), keep.end(), k) == keep.end();
+    }
+  }
+  for (size_t k = songs.size(); k-- > 0;) if (gone[k]) songs.erase(songs.begin() + long(k));
+}
+
+static void searchedTracks(Container& container, const Entry& entry, std::vector<Track>& tracks, const std::vector<uint32_t>& barred) {
   if (hasSuffix(entry.path, ".sfc")) return snesTracks(container, entry, tracks);
   if (hasSuffix(entry.path, ".gba")) return gbaTracks(container, entry, tracks);
   const std::string rom = lowerCase(entry.path);
@@ -621,6 +840,7 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
   int pal = bytes ? palOf(container, rom, *bytes) : 0;
   auto machine = machineFor(rom, bytes, pal);
   if (!machine) return;
+  const size_t before = tracks.size();
   const auto sounds = [&](ChipMachine& m, int hands) {
     size_t n = 0;
     m.sit(hands, 0);
@@ -645,6 +865,12 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
       }
       if (late) machine = machineFor(rom, bytes, pal);
     }
+  }
+  // A Commodore 64's disk that loads nothing that sounds: the loaders are clocked for one kind of console, and "(USA, Europe)" does
+  // not say for which.
+  if (hasSuffix(rom, ".d64") && !sounds(*machine, 0) && !scanStopped()) {
+    auto other = machineFor(rom, bytes, pal ^ 4);
+    if (other && sounds(*other, 0)) pal ^= 4, machine = std::move(other);
   }
   // (CHIPTIME=<seconds>: a longer search, for the study on a computer; the Genesis's are slow.)
   static const double budget = std::getenv("CHIPTIME") ? std::clamp(std::atof(std::getenv("CHIPTIME")), 30.0, 1200.0) : 120.0;
@@ -679,7 +905,22 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
   const bool board = boardFile(rom);
   if (board) finds = chipNumbers(*machine, more, tell ? say : nullptr);
   if (hasSuffix(rom, ".fds")) finds = chipDisk(*machine, more, tell ? say : nullptr, left);
-  else if (!mode && !board) finds = chipSearch(*machine, more, tell ? say : nullptr, left);
+  else if (!mode && !board) finds = chipSearch(*machine, more, tell ? say : nullptr, left, barred);
+  // An Atari 2600 game has its tunes woven into its course.
+  if ((hasSuffix(rom, ".a26") || hasSuffix(rom, ".v20")) && !scanStopped()) {
+    until = std::max(until, worked() + budget / 4);
+    ChipFinds own = chipOwnTunes(*machine, {{1, 100}, {2, 120}, {3, 120}, {0, 240}}, more, tell ? say : nullptr);
+    // (What was found by asking may be any place in its tones: more songs than a cartridge of this size has are none.)
+    size_t all = 0;
+    for (const auto& songs : finds.songs) all += songs.size();
+    if (musicOf(own) >= musicOf(finds) || musicOf(finds) > 12 || all > 30) finds = std::move(own);
+  }
+  // An Atari ST may play recordings, often for its title.
+  if (hasSuffix(rom, ".st") && musicOf(finds) < 4 && !scanStopped()) {
+    until = std::max(until, worked() + budget / 4);
+    ChipFinds own = atariStRecordings(*machine, more, tell ? say : nullptr);
+    for (size_t i = 0; i < own.recipes.size(); ++i) finds.recipes.push_back(own.recipes[i]), finds.songs.push_back(own.songs[i]);
+  }
   // A game that never sounds. On Sega's 8-bit machines it may wait for the beam or for a line's interrupt right before the
   // picture's; on a Game Boy for one of the finer points of the console, or for another button.
   const bool boy = hasSuffix(rom, ".gb");
@@ -707,6 +948,8 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
     if (musicOf(quick) > musicOf(finds)) finds = std::move(quick), machine = std::move(its), mode = 1;
   }
   until = std::max(until, worked() + budget / 2);  // (how long the songs are takes time of its own)
+  size_t sung = 0;
+  bool weak = false;
   for (size_t i = 0; i < finds.recipes.size(); ++i) {
     // (As it will be read back from the name.)
     ChipRecipe& recipe = finds.recipes[i];
@@ -737,6 +980,8 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
     {
       const auto same = [&](size_t a, size_t b) {
         const double x = plain[a].seconds - plain[a].loop, y = plain[b].seconds - plain[b].loop;
+        // (To the thousandth as long, from the same place on: the number's upper bits only change a voice.)
+        if (machine->loose() && plain[a].loop >= 0 && plain[b].loop >= 0 && y >= 8 && std::fabs(plain[a].seconds - plain[b].seconds) < 0.0005 && std::fabs(plain[a].loop - plain[b].loop) < 0.0005) return true;
         if (rounds[a].size() < 4 || rounds[b].size() < 4 || std::fabs(x - y) > 0.01 + y * 0.0015) return false;
         int all = 0, off = 0;
         for (const auto& [note, n] : rounds[a]) { const auto k = rounds[b].find(note); all += n, off += std::abs(n - (k == rounds[b].end() ? 0 : k->second)); }
@@ -771,16 +1016,22 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
       };
       std::vector<uint8_t> again(plain.size());
       size_t round = 0, known = 0;
+      std::map<int, int> apart;  // how far from its twin
       for (size_t k = 0; k < plain.size(); ++k) {
         round += !rounds[k].empty() || !ends[k].empty();
         for (size_t l = 0; l < k && !again[k]; ++l) {
           if (again[l]) continue;
-          if (same(l, k)) again[opens(k, l) ? l : k] = 1;
+          if (same(l, k)) again[opens(k, l) ? l : k] = 1, ++apart[plain[k].number - plain[l].number];
           else again[k] = tail(l, k);
         }
       }
+      // (Two songs that come again 32 numbers on: the player looks at the lower bits only, and the list is no longer than that.)
+      if (machine->loose()) for (const int n : {8, 16, 32, 64, 128}) if (apart.count(n) && apart[n] >= 2) {
+        for (size_t k = 0; k < plain.size(); ++k) again[k] |= plain[k].number >= n;
+        break;
+      }
       for (const uint8_t a : again) known += a;
-      if (known >= 4 && known * 4 >= round) {
+      if (known >= 4 && known * 4 >= round || (machine->loose() && known)) {
         if (tell) say("  " + std::to_string(known) + " of " + std::to_string(plain.size()) + " are an earlier one begun further on");
         for (size_t k = plain.size(); k-- > 0;) if (again[k]) plain.erase(plain.begin() + long(k)), finds.songs[i].erase(finds.songs[i].begin() + long(k));
       }
@@ -812,6 +1063,7 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
         }
       }
     }
+    if (machine->loose()) looseEnds(plain, hasSuffix(rom, ".tap") || hasSuffix(rom, ".crt") || hasSuffix(rom, ".d64") || hasSuffix(rom, ".lnx") || hasSuffix(rom, ".lyx"));
     finds.songs[i] = std::move(plain);
     size_t place = 0;
     for (ChipSong& s : finds.songs[i]) {
@@ -819,6 +1071,7 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
       // A song goes round, or has an end after more than a moment; an alarm goes round too, but quickly.
       // (Twenty seconds of a tune that then holds its last chord for ever are a song too.)
       s.music = s.notes && (s.loop >= 0 ? s.seconds - s.loop >= 3 || s.loop >= 20 : s.seconds >= 7.5);
+      sung += s.music, weak = weak || (s.music && recipe.poke);
       s.seconds = std::min(660.0, std::round(s.seconds * 1000) / 1000);
       if (s.after == recipe.quiet) s.after = -1;
       if (tell) say("  " + songText(s));
@@ -826,7 +1079,28 @@ void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tr
       if (mode == 1 && !recipe.poke && recipe.in == 8 && bytes) if (std::string name = filedName(*bytes, size_t(s.number)); !name.empty()) tracks.back().title = name;
     }
   }
+  // (Commodore 64: only effects? Then once more without the ways they came by, as Giana Sisters' music has a function of its own.)
+  // (And then only what it plays by itself: the search may have used up its time before it came to that. The Last Ninja.)
+  // (A single tune got by changing a place proves nothing either.)
+  if (machine->loose() == 2 && (!sung || (sung == 1 && weak)) && barred.empty() && !scanStopped()) {
+    std::vector<uint32_t> ways;
+    for (const ChipRecipe& r : finds.recipes) if (!r.free()) ways.push_back(r.where << 4 | uint32_t(r.poke ? r.once ? 14 : 15 : r.in));
+    std::vector<Track> others;
+    const auto sings = [&] { return std::any_of(others.begin(), others.end(), [](const Track& t) { return t.music; }); };
+    if (!ways.empty() && !sung) {
+      if (tell) say("no music: once more without " + std::to_string(ways.size()) + " ways");
+      searchedTracks(container, entry, others, ways);
+    }
+    if (!sings() && !scanStopped()) {
+      if (tell) say("no music: only what it plays by itself");
+      others.clear();
+      searchedTracks(container, entry, others, {kItself});
+    }
+    if (sings()) tracks.erase(tracks.begin() + long(before), tracks.end()), tracks.insert(tracks.end(), others.begin(), others.end());
+  }
 }
+
+void chipTracks(Container& container, const Entry& entry, std::vector<Track>& tracks) { searchedTracks(container, entry, tracks, {}); }
 
 // --- The database ---
 

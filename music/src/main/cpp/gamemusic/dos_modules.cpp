@@ -396,7 +396,7 @@ std::shared_ptr<Module> psmModule(const uint8_t* b, size_t size) {
             if (p + 2 <= end && begins >= 0 && le16(p) >= begins && first) m->restart = le16(p) - begins;
             p += 2;
           } else if (what == 7 || what == 8) {
-            if (p < end && first && *p) (what == 7 ? m->speed : m->tempo) = *p;
+            if (p < end && first && *p) { if (what == 7) m->speed = *p; else m->tempo = *p; }
             ++p;
           } else if (what == 0x0D) {
             if (p + 3 <= end && first && p[0] < channels && p[2] == 0) m->pan[p[0]] = float(p[1] ^ 128) / 255.0f;
@@ -596,15 +596,169 @@ std::shared_ptr<Module> stmModule(const uint8_t* b, size_t size) {
   return m->order.empty() ? nullptr : m;
 }
 
+namespace {
+
+// One of these samples: where it lies, how loud it is, its round (a beginning in bytes, a length in words).
+ModuleSample amigaSample(const uint8_t* data, size_t length, int volume, int fine, int64_t from, int64_t span) {
+  ModuleSample q;
+  q.volume = std::min(volume, 64);
+  q.middle = 8363 * std::pow(2.0, ((fine & 8) ? (fine & 7) - 8 : fine & 7) / 96.0);
+  q.data.resize(length);
+  for (size_t k = 0; k < length; ++k) q.data[k] = float(int8_t(data[k])) / 128.0f;
+  if (length >= 2) q.data[0] = q.data[1] = 0;
+  if (span > 2 && from < int64_t(length)) q.loopStart = from, q.loopEnd = std::min<int64_t>(from + span, int64_t(length));
+  return q;
+}
+
+struct SfxHead { int samples = 0, patterns = 0, length = 0; size_t lists = 0; };
+
+bool sfxHead(const uint8_t* b, size_t size, SfxHead& h) {
+  if (size < 660 + 1024) return false;
+  h.samples = std::memcmp(b + 60, "SONG", 4) == 0 ? 15 : std::memcmp(b + 124, "SO31", 4) == 0 ? 31 : 0;
+  if (!h.samples) return false;
+  h.lists = size_t(h.samples) * 4 + 20 + size_t(h.samples) * 30;
+  if (h.lists + 130 > size) return false;
+  h.length = b[h.lists];
+  if (!h.length || h.length > 128) return false;
+  for (int i = 0; i < h.length; ++i) { if (b[h.lists + 2 + size_t(i)] > 127) return false; h.patterns = std::max(h.patterns, b[h.lists + 2 + size_t(i)] + 1); }
+  const int delay = big16(b + h.samples * 4 + 4);
+  return delay >= 2000 && delay < 60000 && h.lists + 130 + size_t(h.patterns) * 1024 < size;
+}
+
+struct OldHead { int patterns = 0, length = 0; size_t samples = 0; bool first = false; };  // first: the very first tracker's effects
+
+bool oldHead(const uint8_t* b, size_t size, OldHead& h) {
+  if (size < 600 + 1024) return false;
+  h.length = b[470];
+  if (!h.length || h.length > 128) return false;
+  for (int i = 0; i < 20; ++i) if (b[i] && (b[i] < 32 || b[i] > 126)) return false;
+  int named = 0;
+  for (int i = 0; i < 15; ++i) {
+    const uint8_t* s = b + 20 + i * 30;
+    if (s[24] || s[25] > 64) return false;
+    for (int k = 0; k < 22; ++k) if (s[k] && s[k] < 32) return false;
+    const size_t length = size_t(big16(s + 22)) * 2;
+    if (length > 65534 || (length && size_t(big16(s + 26)) > length)) return false;
+    h.samples += length, named += length > 2;
+  }
+  if (!named) return false;
+  for (int i = 0; i < 128; ++i) { if (b[472 + i] > 63) return false; h.patterns = std::max(h.patterns, b[472 + i] + 1); }
+  const size_t whole = 600 + size_t(h.patterns) * 1024;
+  if (whole > size || whole + h.samples > size + 1024 + h.samples / 4 || whole + h.samples + 4096 < size) return false;
+  int notes = 0;
+  bool later = false, bent = false;
+  for (const uint8_t* p = b + 600; p < b + whole; p += 4) {
+    const int period = (p[0] & 15) << 8 | p[1];
+    if (p[0] > 15 || (period && (period < 100 || period > 1712))) return false;
+    notes += period != 0;
+    const int e = p[2] & 15;
+    later = later || e > 2 || (e == 0 && p[3]), bent = bent || e;
+  }
+  h.first = bent && !later;
+  return notes >= 8;
+}
+
+} // namespace
+
+size_t sfxSize(const uint8_t* b, size_t size) {
+  SfxHead h;
+  if (!sfxHead(b, size, h)) return 0;
+  size_t whole = h.lists + 130 + size_t(h.patterns) * 1024;
+  for (int i = 0; i < h.samples; ++i) {
+    const size_t n = size_t(big16(b + i * 4)) << 16 | size_t(big16(b + i * 4 + 2));
+    if (n > (1u << 20)) return 0;
+    whole += n;
+  }
+  return whole <= size + 2048 ? std::min(whole, size) : 0;
+}
+
+// SoundFX: four voices as in ProTracker, a speed set by the timer, and effects with numbers of their own.
+std::shared_ptr<Module> sfxModule(const uint8_t* b, size_t size) {
+  SfxHead h;
+  if (!sfxSize(b, size) || !sfxHead(b, size, h)) return nullptr;
+  auto m = std::make_shared<Module>();
+  m->kind = "SFX", m->amiga = true, m->pan = {0.3f, 0.7f, 0.7f, 0.3f};
+  m->tempo = std::clamp(int(std::lround(14565.0 * 122 / big16(b + h.samples * 4 + 4))), 32, 255);
+  for (int i = 0; i < h.length; ++i) m->order.push_back(b[h.lists + 2 + size_t(i)]);
+  const uint8_t* p = b + h.lists + 130;
+  std::vector<int> volume(32);
+  for (int i = 0; i < h.samples; ++i) volume[size_t(i + 1)] = std::min<int>(b[h.samples * 4 + 20 + i * 30 + 25], 64);
+  for (int i = 0; i < h.patterns; ++i) {
+    std::vector<ModuleCell> cells(256);
+    int last[4] = {};
+    for (size_t k = 0; k < cells.size(); ++k, p += 4) {
+      ModuleCell& c = cells[k];
+      const int said = big16(p), v = p[3];
+      if (said >= 0xFF00) { if (said == 0xFFFE) c.note = 254; continue; }
+      c.instrument = uint8_t(p[2] >> 4 | (h.samples > 15 ? p[0] & 0x10 : 0));
+      c.note = uint8_t(noteOf(said & 0xFFF));
+      if (c.instrument) last[k & 3] = c.instrument;
+      switch (p[2] & 15) {
+        case 1: c.effect = 0, c.value = uint8_t(v); break;
+        case 2: c.effect = v >> 4 ? 2 : 1, c.value = uint8_t(v >> 4 ? v >> 4 : v & 15); break;
+        case 5: c.effect = 12, c.value = uint8_t(std::min(64, volume[size_t(last[k & 3])] + v)); break;
+        case 6: c.effect = 12, c.value = uint8_t(std::max(0, volume[size_t(last[k & 3])] - v)); break;
+      }
+    }
+    m->patterns.push_back(std::move(cells));
+  }
+  m->samples.emplace_back();
+  for (int i = 0; i < h.samples; ++i) {
+    const uint8_t* s = b + h.samples * 4 + 20 + i * 30;
+    const size_t whole = size_t(big16(b + i * 4)) << 16 | size_t(big16(b + i * 4 + 2)), left = p < b + size ? size_t(b + size - p) : 0;
+    m->samples.push_back(amigaSample(p, std::min({size_t(big16(s + 22)) * 2, whole, left}), s[25], s[24] & 15, big16(s + 26), int64_t(big16(s + 28)) * 2));
+    p += std::min(whole, left);
+  }
+  return m;
+}
+
+size_t oldModSize(const uint8_t* b, size_t size) {
+  OldHead h;
+  return oldHead(b, size, h) ? size : 0;
+}
+
+std::shared_ptr<Module> oldModule(const uint8_t* b, size_t size) {
+  OldHead h;
+  if (!oldHead(b, size, h)) return nullptr;
+  auto m = std::make_shared<Module>();
+  m->kind = "MOD", m->amiga = true, m->pan = {0.3f, 0.7f, 0.7f, 0.3f};
+  for (int i = 0; i < 20 && b[i] >= 32; ++i) m->title += char(b[i]);
+  // (The first tracker kept its speed where later ones have a place to go back to; 120 was the usual one.)
+  if (h.first && b[471] > 20 && b[471] < 220 && b[471] != 120) m->tempo = std::clamp(int(std::lround(709379.0 / ((240 - b[471]) * 122) * 2.5)), 32, 255);
+  for (int i = 0; i < h.length; ++i) m->order.push_back(b[472 + i]);
+  const uint8_t* p = b + 600;
+  for (int i = 0; i < h.patterns; ++i) {
+    std::vector<ModuleCell> cells(256);
+    for (ModuleCell& c : cells) {
+      c.instrument = p[2] >> 4, c.note = uint8_t(noteOf((p[0] & 15) << 8 | p[1])), c.effect = p[2] & 15, c.value = p[3];
+      if (h.first && c.effect == 1) c.effect = 0;
+      else if (h.first && c.effect == 2) c.effect = p[3] >> 4 ? 2 : 1, c.value = uint8_t(p[3] >> 4 ? p[3] >> 4 : p[3] & 15);
+      p += 4;
+    }
+    m->patterns.push_back(std::move(cells));
+  }
+  m->samples.emplace_back();
+  for (int i = 0; i < 15; ++i) {
+    const uint8_t* s = b + 20 + i * 30;
+    const size_t whole = size_t(big16(s + 22)) * 2, left = p < b + size ? size_t(b + size - p) : 0;
+    m->samples.push_back(amigaSample(p, std::min(whole, left), s[25], 0, big16(s + 26), int64_t(big16(s + 28)) * 2));
+    p += std::min(whole, left);
+  }
+  return m;
+}
+
 size_t moduleSize(const uint8_t* b, size_t size) {
   if (const size_t n = modSize(b, size)) return n;
   if (const size_t n = s3mSize(b, size)) return n;
   if (const size_t n = amfSize(b, size)) return n;
   if (const size_t n = stmSize(b, size)) return n;
-  return psmSize(b, size);
+  if (const size_t n = sfxSize(b, size)) return n;
+  if (const size_t n = medSize(b, size)) return n;
+  if (const size_t n = psmSize(b, size)) return n;
+  return oldModSize(b, size);
 }
 
-std::shared_ptr<Module> moduleOf(const uint8_t* b, size_t size) { return modSize(b, size) ? modModule(b, size) : s3mSize(b, size) ? s3mModule(b, size) : amfSize(b, size) ? amfModule(b, size) : stmSize(b, size) ? stmModule(b, size) : psmModule(b, size); }
+std::shared_ptr<Module> moduleOf(const uint8_t* b, size_t size) { return medSize(b, size) ? medModule(b, size) : sfxSize(b, size) ? sfxModule(b, size) : modSize(b, size) ? modModule(b, size) : s3mSize(b, size) ? s3mModule(b, size) : amfSize(b, size) ? amfModule(b, size) : stmSize(b, size) ? stmModule(b, size) : psmSize(b, size) ? psmModule(b, size) : oldModule(b, size); }
 
 // The player ----------------------------------------------------------------------------------------------------------
 
@@ -620,15 +774,22 @@ struct ModulePlayer::State {
     int slide = 0, glide = 0, porta = 0, vibratoSpeed = 0, vibratoDepth = 0, vibratoAt = 0, tremoloSpeed = 0, tremoloDepth = 0, tremoloAt = 0;
     int offset = 0, arpeggio = 0, retrigger = 0, memory = 0, vibratoShape = 0, tremoloShape = 0, tremor = 0, tremorAt = 0;
     int loopRow = 0, loopCount = 0, note = 0;
+    // OctaMED: how long the note still stays, how fast it fades, and where a synthesized sound is in its lists.
+    int hold = -1, fade = 0, decayNow = 0;
+    const ModuleSynth* synth = nullptr;
+    int vAt = 0, vCount = 0, vSpeed = 1, vWait = 0, vChange = 0, vNow = 64, wAt = 0, wCount = 0, wSpeed = 1, wWait = 0, wChange = 0, bend = 0;
+    int shakeDepth = 0, shakeSpeed = 0, shakeAt = 0, shakeWave = -1, chordFrom = -1, chordAt = 0, bow = -1, bowAt = 0;
+    bool bowOnce = false;
   };
 
   std::shared_ptr<const Module> m;
   std::vector<Channel> ch;
-  int order = 0, row = 0, tick = 0, speed = 6, tempo = 125, global = 64, delay = 0;
+  int order = 0, row = 0, tick = 0, speed = 6, global = 64, delay = 0;
+  double tempo = 125;
   int nextOrder = -1, nextRow = -1, loopTo = -1;
   double left = 0;  // samples until the next tick
   double gain = 0.5;
-  bool ended = false;
+  bool ended = false, stopping = false;
 
   explicit State(std::shared_ptr<const Module> module) : m(std::move(module)) { start(); }
 
@@ -637,7 +798,7 @@ struct ModulePlayer::State {
     for (size_t i = 0; i < ch.size(); ++i) ch[i].pan = i < m->pan.size() ? m->pan[i] : 0.5f;
     order = m->first, row = tick = 0, speed = m->speed, tempo = m->tempo, global = m->global, delay = 0;
     nextOrder = nextRow = loopTo = -1;
-    left = 0, ended = false;
+    left = 0, ended = stopping = false;
     int used = 0;
     if (m->screamer) {
       std::vector<bool> has(size_t(m->channels));
@@ -646,7 +807,7 @@ struct ModulePlayer::State {
     } else {
       used = m->channels;
     }
-    gain = 0.62 / std::sqrt(std::max(4, used) / 4.0);
+    gain = 0.62 * m->level / std::sqrt(std::max(4, used) / 4.0);
     settle();
   }
 
@@ -705,11 +866,13 @@ struct ModulePlayer::State {
       Channel& c = ch[i];
       c.cell = pattern[size_t(row) * ch.size() + i];
       const ModuleCell& q = c.cell;
+      if (m->med) { medStart(c); continue; }
       const bool gliding = m->screamer ? q.effect == 7 || q.effect == 12 : q.effect == 3 || q.effect == 5;
       const bool late = !m->screamer ? q.effect == 14 && q.value >> 4 == 13 && (q.value & 15) : q.effect == 19 && q.value >> 4 == 13 && (q.value & 15);
       if (late) continue;
       begin(c, gliding);
     }
+    if (m->med) return;
     if (m->screamer) for (size_t i = 0; i < ch.size(); ++i) screamStart(ch[i]);
     else for (size_t i = 0; i < ch.size(); ++i) proStart(ch[i]);
   }
@@ -898,14 +1061,209 @@ struct ModulePlayer::State {
     }
   }
 
+  // OctaMED: a row's beginning.
+  void medBegin(Channel& c, bool gliding) {
+    const ModuleSample* before = c.sample;
+    begin(c, gliding);
+    const ModuleSample* own = c.instrument && size_t(c.instrument) < m->samples.size() ? &m->samples[size_t(c.instrument)] : nullptr;
+    if (!own || !c.sample) { if (!c.sample) c.synth = nullptr; return; }
+    if (c.cell.note && !gliding) {
+      c.hold = own->hold ? own->hold : -1, c.fade = 0;
+      c.synth = own->synth.get();
+      if (c.synth) {
+        c.vAt = c.vCount = c.vWait = c.vChange = c.wAt = c.wCount = c.wWait = c.wChange = c.bend = 0, c.vNow = 64;
+        c.vSpeed = c.synth->volumeSpeed, c.wSpeed = c.synth->waveSpeed;
+        c.shakeDepth = c.shakeSpeed = c.shakeAt = 0, c.shakeWave = c.chordFrom = c.bow = -1;
+        c.sample = &c.synth->waves[0];
+      }
+    } else if (c.cell.instrument) {
+      if (c.hold >= 0) c.hold = own->hold;
+      if (c.synth && before) c.sample = before;
+    }
+  }
+
+  void medStart(Channel& c) {
+    ModuleCell& q = c.cell;
+    int e = q.effect, v = q.value;
+    // Its later commands are ProTracker's under other numbers.
+    switch (e) {
+      case 0x11: e = 14, v = 0x10 | (v & 15); break;
+      case 0x12: e = 14, v = 0x20 | (v & 15); break;
+      case 0x14: e = 4; break;
+      case 0x16: e = 14, v = 0x60 | (v & 15); break;
+      case 0x18: e = 14, v = 0xC0 | (v & 15); break;
+      case 0x19: e = 19; break;
+      case 0x1A: e = 14, v = 0xA0 | (v & 15); break;
+      case 0x1B: e = 14, v = 0xB0 | (v & 15); break;
+      case 0x1D: e = 15, v = 0; break;
+      case 0x1E: e = 14, v = 0xE0 | (v & 15); break;
+      case 0x1F: e = 14, v = v >> 4 ? 0xD0 | v >> 4 : 0x90 | (v & 15); break;
+      case 15: if (v == 0xF1) e = 14, v = 0x93; else if (v == 0xF2) e = 14, v = 0xD3; else if (v == 0xF3) e = 14, v = 0x92; break;
+    }
+    q.effect = uint8_t(e), q.value = uint8_t(v);
+    const int x = v >> 4, y = v & 15;
+    if (e == 14 && x == 13 && y) { c.shown = c.period, c.heard = c.volume; return; }
+    medBegin(c, e == 3 || e == 5);
+    switch (e) {
+      case 1: case 2: case 13: case 10: if (m->everyTick) medSlide(c); break;
+      case 3: if (v) c.porta = v; break;
+      case 4: if (x) c.vibratoSpeed = x; if (y) c.vibratoDepth = y; break;
+      case 8: c.fade = 0, c.hold = y ? y : -1; if (c.instrument) c.decayNow = x; break;
+      case 9: if (v & 31) speed = v & 31; break;
+      case 11: jump(v, nextRow < 0 ? 0 : -1); break;
+      case 12: if (v <= 64) c.volume = v; break;
+      case 19: if (q.note && c.sample && !c.synth) c.at = std::min<double>(v * 256.0, double(c.sample->data.size())); break;
+      case 14:
+        switch (x) {
+          case 1: c.period = std::max(113.0 * 4, c.period - y * 4); break;
+          case 2: c.period = std::min(856.0 * 4 * 2, c.period + y * 4); break;
+          case 6: rowLoop(c, y); break;
+          case 10: c.volume = std::min(64, c.volume + y); break;
+          case 11: c.volume = std::max(0, c.volume - y); break;
+          case 14: if (!delay) delay = y; break;
+        }
+        break;
+      case 15:
+        if (v == 0) jump(nextOrder < 0 ? order + 1 : -1, 0);
+        else if (v <= 0xF0) { if (m->ticksOf) tempo = std::max(8.0, m->ticksOf(v)); }
+        else if (v == 0xFE) stopping = true;
+        else if (v == 0xFF) c.volume = 0, c.sample = nullptr, c.synth = nullptr;
+        break;
+    }
+    if (q.note && !(e == 8)) c.decayNow = c.instrument && size_t(c.instrument) < m->samples.size() ? m->samples[size_t(c.instrument)].decay : 0;
+    c.shown = c.period, c.heard = c.volume;
+  }
+
+  void medSlide(Channel& c) {
+    const int v = c.cell.value;
+    if (c.cell.effect == 1) c.period = std::max(113.0 * 4, c.period - v * 4);
+    else if (c.cell.effect == 2) c.period = std::min(1712.0 * 8, c.period + v * 4);
+    else slideVolume(c, v);
+  }
+
+  void medTick(Channel& c) {
+    const int v = c.cell.value, x = v >> 4, y = v & 15;
+    c.shown = c.period, c.heard = c.volume;
+    const auto glide = [&] {
+      if (c.period < c.target) c.period = std::min(c.target, c.period + c.porta * 4);
+      else if (c.period > c.target) c.period = std::max(c.target, c.period - c.porta * 4);
+      c.shown = c.period;
+    };
+    const auto shake = [&] {
+      c.vibratoAt += c.vibratoSpeed;
+      c.shown = c.period + wave(0, c.vibratoAt) * c.vibratoDepth * 255 / 128 * 4 * 2;
+    };
+    switch (c.cell.effect) {
+      case 0: if (v && c.period > 0) c.shown = c.period * std::pow(2.0, -(tick % 3 == 1 ? x : tick % 3 == 2 ? y : 0) / 12.0); break;
+      case 1: case 2: case 10: case 13: medSlide(c), c.shown = c.period, c.heard = c.volume; break;
+      case 3: glide(); break;
+      case 4: shake(); break;
+      case 5: glide(), slideVolume(c, v), c.heard = c.volume; break;
+      case 6: shake(), slideVolume(c, v), c.heard = c.volume; break;
+      case 14:
+        if (x == 9 && y && tick % y == 0) c.at = 0;
+        else if (x == 12 && tick == y) c.volume = c.heard = 0;
+        else if (x == 13 && tick == y) medBegin(c, false), c.shown = c.period, c.heard = c.volume;
+        break;
+    }
+  }
+
+  // At every step: a note that has stayed long enough fades, and a synthesized sound goes on in its lists.
+  void medAfter(Channel& c) {
+    if (c.hold > 0 && --c.hold == 0) {
+      c.hold = -1;
+      if (c.synth) { if (c.decayNow) c.vAt = c.decayNow, c.vWait = c.vCount = c.vChange = 0; else c.vNow = 0, c.vAt = 1000; }
+      else c.fade = c.decayNow ? c.decayNow : 64;
+    }
+    if (c.fade) c.volume = std::max(0, c.volume - c.fade), c.heard = std::min(c.heard, c.volume);
+    if (!c.synth) return;
+    const ModuleSynth& y = *c.synth;
+    const auto at = [](const std::vector<uint8_t>& list, int i) { return i >= 0 && size_t(i) < list.size() ? int(list[size_t(i)]) : 0xFF; };
+    if (--c.vCount <= 0) {
+      c.vCount = c.vSpeed;
+      c.vNow = std::clamp(c.vNow + c.vChange, 0, 64);
+      if (c.bow >= 0 && size_t(c.bow) < y.waves.size() && !y.waves[size_t(c.bow)].data.empty()) {
+        const auto& d = y.waves[size_t(c.bow)].data;
+        c.vNow = std::clamp(int((d[size_t(c.bowAt) % d.size()] * 128 + 128) / 4), 0, 64);
+        if (++c.bowAt >= std::min<int>(128, int(d.size()))) { c.bowAt = 0; if (c.bowOnce) c.bow = -1; }
+      }
+      if (!(c.vWait > 0 && --c.vWait > 0)) for (int tries = 0; tries < 140; ++tries) {
+        const int q = at(y.volume, c.vAt);
+        if (q < 0x80) { c.vNow = std::min(q, 64), ++c.vAt; break; }
+        const int n = at(y.volume, c.vAt + 1);
+        if (q == 0xF0) c.vSpeed = std::max(1, n), c.vCount = c.vSpeed, c.vAt += 2;
+        else if (q == 0xF1) { c.vWait = n, c.vAt += 2; break; }
+        else if (q == 0xF2) c.vChange = -n, c.vAt += 2;
+        else if (q == 0xF3) c.vChange = n, c.vAt += 2;
+        else if (q == 0xF4 || q == 0xF5) c.bow = n, c.bowAt = 0, c.bowOnce = q == 0xF4, c.vAt += 2;
+        else if (q == 0xF6) c.bow = -1, ++c.vAt;
+        else if (q == 0xFA) c.wAt = n, c.wWait = 0, c.vAt += 2;
+        else if (q == 0xFE) c.vAt = n;
+        else break;
+      }
+    }
+    if (--c.wCount <= 0) {
+      c.wCount = c.wSpeed;
+      if (!(c.wWait > 0 && --c.wWait > 0)) for (int tries = 0; tries < 140; ++tries) {
+        const int q = at(y.wave, c.wAt);
+        if (q < 0x80) {
+          if (size_t(q) < y.waves.size()) {
+            c.sample = &y.waves[size_t(q)];
+            if (c.sample->loopEnd > 0) c.at = std::fmod(c.at, double(c.sample->loopEnd));
+          }
+          ++c.wAt;
+          break;
+        }
+        const int n = at(y.wave, c.wAt + 1);
+        if (q == 0xF0) c.wSpeed = std::max(1, n), c.wCount = c.wSpeed, c.wAt += 2;
+        else if (q == 0xF1) { c.wWait = n, c.wAt += 2; break; }
+        else if (q == 0xF2) c.wChange = n, c.wAt += 2;
+        else if (q == 0xF3) c.wChange = -n, c.wAt += 2;
+        else if (q == 0xF4) c.shakeDepth = n, c.wAt += 2;
+        else if (q == 0xF5) c.shakeSpeed = n, c.wAt += 2;
+        else if (q == 0xF6) c.bend = 0, ++c.wAt;
+        else if (q == 0xF7) c.shakeWave = n, c.wAt += 2;
+        else if (q == 0xFA) c.vAt = n, c.vWait = 0, c.wAt += 2;
+        else if (q == 0xFC) { c.chordFrom = c.chordAt = ++c.wAt; while (at(y.wave, c.wAt) < 0x80) ++c.wAt; }
+        else if (q == 0xFD) ++c.wAt;
+        else if (q == 0xFE) c.wAt = n;
+        else break;
+      }
+    }
+    // Its own chord, vibrato and slide.
+    if (c.chordFrom >= 0) {
+      int n = at(y.wave, c.chordAt);
+      if (n >= 0x80) c.chordAt = c.chordFrom, n = at(y.wave, c.chordAt);
+      if (n < 0x80) c.shown *= std::pow(2.0, -n / 12.0), ++c.chordAt;
+    }
+    c.bend += c.wChange;
+    if (c.shakeDepth) {
+      const size_t place = size_t(c.shakeAt >> 4 & 31);
+      double s = wave(0, int(place) * 2);
+      if (c.shakeWave >= 0 && size_t(c.shakeWave) < y.waves.size() && !y.waves[size_t(c.shakeWave)].data.empty()) { const auto& d = y.waves[size_t(c.shakeWave)].data; s = d[place % d.size()]; }
+      c.shown += s * 127 * c.shakeDepth / 256 * 4;
+      c.shakeAt += c.shakeSpeed;
+    }
+    c.shown = std::max(100.0 * 4, c.shown + c.bend * 4);
+    c.heard = c.heard * c.vNow / 64;
+  }
+
+  int rows() const {
+    const auto& p = m->patterns[size_t(m->order[size_t(order)])];
+    return m->med ? int(p.size() / ch.size()) : 64;
+  }
+
   void step() {
     if (ended) return;
     if (tick == 0) rowStarts();
-    else for (Channel& c : ch) m->screamer ? screamTick(c) : proTick(c);
+    else for (Channel& c : ch) m->med ? medTick(c) : m->screamer ? screamTick(c) : proTick(c);
+    if (m->med) for (Channel& c : ch) medAfter(c);
+    if (stopping) { ended = true; return; }
     for (Channel& c : ch) {
       c.step = hertz(c.shown) / kRate;
       const float loud = float(c.heard) / 64.0f * float(global) / 64.0f * float(gain);
       c.left = loud * std::sqrt(1 - c.pan), c.right = loud * std::sqrt(c.pan);
+      if (const size_t k = size_t(&c - ch.data()); k < m->loud.size()) c.left *= m->loud[k], c.right *= m->loud[k];
     }
     left += 2.5 * kRate / tempo;
     if (++tick < speed * (1 + delay)) return;
@@ -917,7 +1275,7 @@ struct ModulePlayer::State {
       settle();
     } else if (loopTo >= 0) {
       row = loopTo, loopTo = -1;
-    } else if (++row >= 64) {
+    } else if (++row >= rows()) {
       row = 0, ++order;
       for (Channel& c : ch) c.loopRow = 0;
       settle();
@@ -1008,7 +1366,7 @@ void ModulePlayer::walk(const std::shared_ptr<Module>& m, std::set<int>& visited
       const auto [place, first] = seen.emplace(std::make_pair(s.order, s.row), at);
       if (!first && !looping) { m->loop = place->second; break; }
     }
-    at += 2.5 / std::max(32, s.tempo);
+    at += 2.5 / (m->med ? s.tempo : std::max(32.0, s.tempo));
     s.step();
   }
   m->seconds = at;

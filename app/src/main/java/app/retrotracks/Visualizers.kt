@@ -380,7 +380,10 @@ object Visualizers {
             ?: listOfNotNull(runCatching { Show.valueOf(p(c).getString("viz_show", null) ?: "") }.getOrNull())
         return said + ORDER.filter { it !in said }
     }
-    fun setOrder(c: Context, v: List<Show>) = p(c).edit().putString("viz_order", v.joinToString(",") { it.name }).apply()
+    fun setOrder(c: Context, v: List<Show>) = p(c).edit().putString("viz_order", v.joinToString(",") { it.name }).remove("viz_picked").apply()
+    /** What was picked on Now playing itself: it stays for the next songs, and goes before the order (user, 31 Dec). */
+    fun picked(c: Context): Show? = p(c).getString("viz_picked", null)?.let { n -> Show.entries.firstOrNull { it.name == n } }
+    fun setPicked(c: Context, v: Show) = p(c).edit().putString("viz_picked", v.name).apply()
     val ORDER = listOf(Show.COVER, Show.VIDEO, Show.VISUALIZER)
     fun chosen(c: Context): String = p(c).getString("viz_id", null)?.takeIf { kind(it) != null } ?: all.first().id
     fun setChosen(c: Context, id: String) = p(c).edit().putString("viz_id", id).apply()
@@ -499,9 +502,9 @@ private fun DrawScope.scanLines(step: Float) {
 // ---- the picture on Now playing -----------------------------------------------------------------------------------------
 
 /**
- * Now playing's picture: the box art, the game's video or a visualizer: the first of the user's order the game has. A tap
- * (A with a controller) goes to the next of them, for this game; on a visualizer a swipe (left / right with a controller)
- * changes it. Its name and place show for a moment after a change.
+ * Now playing's picture: the box art, the game's video or a visualizer. A tap (A with a controller) goes to the next of
+ * them, and that one stays for the songs after it too; a game that doesn't have it shows the first of the user's order it
+ * has. On a visualizer a swipe (left / right with a controller) changes it. Its name and place show for a moment after a change.
  */
 @Composable
 fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus: Modifier, cover: @Composable BoxScope.() -> Unit) {
@@ -520,13 +523,13 @@ fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus
     val video = has?.takeIf { it.album == album.id }?.video
     val there = has?.takeIf { it.album == album.id }?.let { h ->
         order.filter { it == Visualizers.Show.VISUALIZER || it == Visualizers.Show.COVER && h.art || it == Visualizers.Show.VIDEO && h.video != null } }
-    var tapped by remember { mutableStateOf(PictureControl.tapped) }
+    var picked by remember { mutableStateOf(Visualizers.picked(c)) }
     var before by remember { mutableStateOf<Visualizers.Show?>(null) }
-    val shown = if (there == null) before ?: order.first().takeIf { it != Visualizers.Show.VIDEO } ?: Visualizers.Show.COVER
-        else tapped?.takeIf { it.first == album.id && it.second in there }?.second ?: there.first()
+    val shown = if (there == null) before ?: (picked ?: order.first()).takeIf { it != Visualizers.Show.VIDEO } ?: Visualizers.Show.COVER
+        else picked?.takeIf { it in there } ?: there.first()
     LaunchedEffect(shown) { before = shown }
     val videoOk = video != null
-    fun put(s: Visualizers.Show) { tapped = album.id to s; PictureControl.tapped = tapped; bySong = false; label++ }
+    fun put(s: Visualizers.Show) { picked = s; Visualizers.setPicked(c, s); bySong = false; label++ }
     // A new song: keep the visualizer, take the next or a random one (Visualizer settings); Match the console goes first.
     var lastSong by remember { mutableLongStateOf(songId) }
     LaunchedEffect(songId, album.system) {
@@ -630,8 +633,6 @@ object PictureControl {
     var vizId = ""
     /** What the game playing has, in the user's order. */
     var there: List<Visualizers.Show> = emptyList()
-    /** What a tap chose, for that game only (its album): the next one goes by the order again. */
-    var tapped: Pair<Long, Visualizers.Show>? = null
 
     /** The Start menu's rows for the picture. */
     fun menu(): List<NavItem> {
@@ -655,11 +656,10 @@ fun PictureOrderRow() {
         if (to !in order.indices) return
         order = order.toMutableList().apply { add(to, removeAt(i)) }
         Visualizers.setOrder(c, order)
-        PictureControl.tapped = null
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
         Text(tr("Picture on Now playing"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        Text(tr("Shows the first one the game has."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(tr("The first one the game has. One you pick on Now playing goes first."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         order.forEachIndexed { i, s ->
             // (By its name: the highlight goes along with the one being moved.)
             key(s) {

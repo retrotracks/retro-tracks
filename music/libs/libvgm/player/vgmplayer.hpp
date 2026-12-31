@@ -284,9 +284,9 @@ protected:
 	
 	enum
 	{
-		_HDR_BUF_SIZE = 0x100,
-		_OPT_DEV_COUNT = 0x30,
-		_CHIP_COUNT = 0x30,
+		_HDR_BUF_SIZE = 0x120,	// (past 0x100: chips the format has no place for)
+		_OPT_DEV_COUNT = 0x33,
+		_CHIP_COUNT = 0x33,
 		_PCM_BANK_COUNT = 0x40
 	};
 	

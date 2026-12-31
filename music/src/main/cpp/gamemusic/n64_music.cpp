@@ -4910,4 +4910,6 @@ std::vector<uint8_t> unpackLzo(const uint8_t* packed, size_t available, size_t s
   return lzo(whole.data(), whole.size());
 }
 
+std::vector<uint8_t> rncPlain(const uint8_t* packed, size_t available, size_t& end) { return rncUnpack(packed, available, end); }
+
 } // namespace gamemusic

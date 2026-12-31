@@ -182,6 +182,13 @@ fun NowPlayingScreen(shell: Shell) {
             // (Shuffle, repeat and favourite are buttons on the page; the game's name under the song opens its soundtrack.)
             NavItem("Add to a playlist", action = { listing = true }),
             NavItem("Export", action = { saveSongs(c, listOf(now.song)) }),
+        ) + listOfNotNull(
+            // (Only once it is over: moved at once, the song would be taken from under the listener.)
+            when {
+                now.song.id in SoundtrackPlayer.leaving -> NavItem("Don't move to Sounds", action = { SoundtrackPlayer.toSounds(c, now.song, false); toast(c, tr("It stays")) })
+                now.song.kind == SOUND -> null
+                else -> NavItem("Move to Sounds", action = { SoundtrackPlayer.toSounds(c, now.song, true); toast(c, tr("Goes to Sounds when it's over")) })
+            },
             NavItem("Stop and close the player", action = { SoundtrackPlayer.close(); shell.back() }),
             NavItem("Visualizer settings", action = { shell.open(Screen.Visualizers) }),
         )
@@ -412,6 +419,29 @@ fun SoundtrackSettingsScreen(shell: Shell) {
     Column(Modifier.fillMaxSize()) {
         TopBar(tr("Settings"), shell::back)
         WrapColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+            item { SettingsGroup(tr("Updates")) }
+            item {
+                val due by SoundUpdates.due.collectAsState()
+                SettingRow(tr("Check for updates"), due?.takeIf { it > 0 }?.let { trPlural(it, "{1} game to rescan", "{1} games to rescan", it) } ?: tr("The app and its music database")) { shell.open(Screen.SoundUpdates) }
+            }
+            if (NewVersions.address(c).isNotEmpty()) item {
+                var ask by remember { mutableStateOf(NewVersions.asks(c)) }
+                ChoiceRow(tr("Check when the app opens"), switch, onOff(ask), default = "on", inset = false,
+                    note = tr("Asks before anything is downloaded.")) { ask = it == "on"; NewVersions.setAsks(c, ask) }
+            }
+            item {
+                val t = tracked
+                SettingRow(tr("Scan tracker"), t?.let { trPlural(it.games, "{1} game scanned", "{1} games scanned", it.games) + "  ·  " + tr("{1} new to the database", it.new) } ?: tr("Counting…"),
+                    value = if (trackerOpen) tr("Close") else tr("Show")) { trackerOpen = !trackerOpen }
+            }
+            if (trackerOpen) item {
+                Text(tr("Your scans, song names, favourites and playlists. They come back after an update, a new install, or when a game returns.") + "\n" +
+                    tr("Copy: {1}", SoundTracker.copyFile(c).path), Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (awayShown) item {
+                SettingRow(tr("Forget removed games"), if ((tracked?.waiting ?: 0) > 0) trPlural(tracked!!.waiting, "Names, favourites and playlists of {1} game that isn't here", "Names, favourites and playlists of {1} games that aren't here", tracked!!.waiting)
+                    else tr("Forgotten")) { if ((tracked?.waiting ?: 0) > 0) forgetting = true }
+            }
             item { SettingsGroup(tr("Your games")) }
             item { SettingRow(tr("Game folders"), tr("Where your games are, and which console each folder is for")) { shell.open(Screen.Folders) } }
             item { SettingRow(tr("Keys"), tr("Your own files, for the consoles that need them")) { shell.open(Screen.KeyFiles) } }
@@ -507,24 +537,6 @@ fun SoundtrackSettingsScreen(shell: Shell) {
                     } ?: tr("Which consoles, and whether to scan games again")) {
                     if (looking) Soundtracks.stop() else shell.open(Screen.SoundtrackScan)
                 }
-            }
-            item { SettingsGroup(tr("Updates")) }
-            item {
-                val due by SoundUpdates.due.collectAsState()
-                SettingRow(tr("Check for updates"), due?.takeIf { it > 0 }?.let { trPlural(it, "{1} game to rescan", "{1} games to rescan", it) } ?: tr("The app and its music database")) { shell.open(Screen.SoundUpdates) }
-            }
-            item {
-                val t = tracked
-                SettingRow(tr("Scan tracker"), t?.let { trPlural(it.games, "{1} game scanned", "{1} games scanned", it.games) + "  ·  " + tr("{1} new to the database", it.new) } ?: tr("Counting…"),
-                    value = if (trackerOpen) tr("Close") else tr("Show")) { trackerOpen = !trackerOpen }
-            }
-            if (trackerOpen) item {
-                Text(tr("Your scans, song names, favourites and playlists. They come back after an update, a new install, or when a game returns.") + "\n" +
-                    tr("Copy: {1}", SoundTracker.copyFile(c).path), Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (awayShown) item {
-                SettingRow(tr("Forget removed games"), if ((tracked?.waiting ?: 0) > 0) trPlural(tracked!!.waiting, "Names, favourites and playlists of {1} game that isn't here", "Names, favourites and playlists of {1} games that aren't here", tracked!!.waiting)
-                    else tr("Forgotten")) { if ((tracked?.waiting ?: 0) > 0) forgetting = true }
             }
             item { SettingsGroup(tr("Shared music finds")) }
             item {

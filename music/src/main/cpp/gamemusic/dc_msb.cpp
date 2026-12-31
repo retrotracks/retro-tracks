@@ -60,8 +60,23 @@ Bytes take(Source& source, int64_t at, int64_t size) {
   Bytes b(static_cast<size_t>(size));
   return source.read(at, b.data(), b.size()) ? b : Bytes();
 }
+// Enough of a bank to see what its instruments are: its beginning, or all of it when the sounds stand between the instruments.
+Bytes instrumentsOf(Source& source, int64_t at, int64_t size) {
+  constexpr int64_t kBegins = 0x8000;
+  size = std::min(size, source.size() - at);
+  Bytes b = take(source, at, std::min(size, kBegins));
+  if (size <= kBegins || b.size() < size_t(kBegins) || std::memcmp(b.data(), "SMPB", 4)) return b;
+  const uint32_t list = le32(&b[0x10]), programs = le32(&b[0x14]);
+  for (uint32_t i = 0; i < programs && i < 128 && list + (i + 1) * 4 <= b.size(); ++i) {
+    const uint32_t program = le32(&b[list + i * 4]);
+    if (program + 0x400 > uint32_t(kBegins) && program < size) return take(source, at, std::min(size, kMost));
+  }
+  return b;
+}
 bool is(const Bytes& b, const char* mark, size_t at = 0) { return b.size() >= at + 4 && !std::memcmp(&b[at], mark, 4); }
 void banksAsked(const Bytes& bank, std::set<int>& numbers);
+size_t fittest(const Bytes& notes, const std::vector<Unit>& banks);
+int songsIn(const Bytes& bank);
 
 // A game keeps in memory what one image brought when the next one comes: Skies of Arcadia's songs lean on a bank of
 // instruments that is loaded once, from another file. Where each kind and number can be had, for the whole disc:
@@ -80,7 +95,8 @@ std::shared_ptr<Shared> sharedOf(Container& container) {
   }
   auto all = std::make_shared<Shared>();
   for (const Entry& entry : container.files()) {
-    if (ending(entry.path) != "mlt" || msbBrowser(entry.path)) continue;
+    // (Pieces found by the carver stand in no disc's list, only in that of a kept file: Tricolore Crise.)
+    if (ending(entry.path) != "mlt" || msbBrowser(entry.path) || entry.path.find("/@0") != std::string::npos) continue;
     const auto file = container.open(entry);
     uint8_t h[0x20];
     if (!file || !file->read(0, h, sizeof h) || std::memcmp(h, "SMLT", 4)) continue;
@@ -110,7 +126,7 @@ Bytes borrowed(Container& container, const char* kind, int number, uint32_t room
   const Entry* entry = best ? container.find(best->file) : nullptr;
   const auto file = entry ? container.open(*entry) : nullptr;
   if (!file) return {};
-  Bytes b = take(*file, best->at, head ? std::min<uint32_t>(best->size, 0x8000) : best->size);
+  Bytes b = head ? instrumentsOf(*file, best->at, best->size) : take(*file, best->at, best->size);
   return is(b, kind) ? b : Bytes();
 }
 
@@ -170,6 +186,206 @@ std::vector<Pair> pairsOf(Source& file) {
   return pairs;
 }
 
+// Ordinary MIDI files stand beside the instrument banks as well (Silver, World Neverland Plus, everything written with
+// Windows CE). Here one becomes a sequence bank of one song, in steps of a quarter of a millisecond, so that no tempo is
+// left in it. Which bank of instruments (controllers 0 and 32) is left out: those are PC sound cards' numbers.
+bool midiEvents(const Bytes& m, Bytes& out) {
+  auto be = [&](size_t at, int n) {
+    uint32_t v = 0;
+    for (int i = 0; i < n; ++i) v = v << 8 | (at + size_t(i) < m.size() ? m[at + size_t(i)] : 0);
+    return v;
+  };
+  if (m.size() < 22 || std::memcmp(m.data(), "MThd", 4) || be(8, 2) > 1) return false;
+  const uint32_t parts = be(10, 2), beat = be(12, 2);
+  if (!beat || beat & 0x8000 || !parts || parts > 256) return false;
+  struct One {
+    int64_t tick;
+    int order, status, a, b;
+    int64_t until;
+  };
+  std::vector<One> all;
+  std::vector<std::pair<int64_t, uint32_t>> tempos;
+  int64_t end = 0, loop = -1;
+  size_t at = 8 + be(4, 4);
+  for (uint32_t t = 0; t < parts && at + 8 <= m.size(); ++t) {
+    const size_t size = be(at + 4, 4), stop = std::min(m.size(), at + 8 + size);
+    if (std::memcmp(&m[at], "MTrk", 4)) return false;
+    at += 8;
+    int64_t tick = 0;
+    int status = 0;
+    std::map<int, std::vector<size_t>> held;
+    auto number = [&] {
+      uint32_t v = 0;
+      for (int i = 0; i < 4 && at < stop; ++i) {
+        const uint8_t c = m[at++];
+        v = v << 7 | (c & 0x7F);
+        if (!(c & 0x80)) break;
+      }
+      return v;
+    };
+    while (at < stop) {
+      tick += number();
+      if (at >= stop) break;
+      if (m[at] & 0x80) status = m[at++];
+      if (status == 0xFF) {
+        const int kind = at < stop ? m[at++] : 0x2F;
+        const size_t n = number();
+        if (kind == 0x51 && n == 3) tempos.push_back({tick, be(at, 3)});
+        if (kind == 6 && n >= 9 && n < 32 && at + n <= stop && lower(std::string(m.begin() + int64_t(at), m.begin() + int64_t(at + n))).rfind("loopstart", 0) == 0) loop = tick;
+        at += n;
+        if (kind == 0x2F) break;
+        continue;
+      }
+      if (status >= 0xF0) {
+        at += number();
+        continue;
+      }
+      if (status < 0x80) return false;
+      const int kind = status >> 4, a = at < stop ? m[at++] & 0x7F : 0, second = kind == 0xC || kind == 0xD ? 0 : at < stop ? m[at++] & 0x7F : 0;
+      const int key = (status & 15) << 8 | a;
+      if (kind == 8 || (kind == 9 && !second)) {
+        auto& waiting = held[key];
+        if (!waiting.empty()) all[waiting.front()].until = tick, waiting.erase(waiting.begin());
+      } else if (kind == 9) {
+        held[key].push_back(all.size());
+        all.push_back({tick, int(all.size()), status, a, second, -1});
+      } else if (kind == 0xC || kind == 0xE || (kind == 0xB && a && a != 0x20)) {
+        all.push_back({tick, int(all.size()), status, a, second, 0});
+      }
+      if (all.size() > 400000) return false;
+    }
+    for (One& e : all) if (e.until < 0) e.until = tick;
+    end = std::max(end, tick);
+    at = stop;
+  }
+  if (all.empty()) return false;
+  std::stable_sort(all.begin(), all.end(), [](const One& x, const One& y) { return x.tick != y.tick ? x.tick < y.tick : ((x.status >> 4) == 9) < ((y.status >> 4) == 9); });
+  std::stable_sort(tempos.begin(), tempos.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+  // Ticks to quarters of a millisecond.
+  std::vector<std::pair<int64_t, double>> turns = {{0, 0}};
+  std::vector<double> each = {500000.0 / beat / 250};
+  for (const auto& [tick, micros] : tempos) {
+    const double here = turns.back().second + double(tick - turns.back().first) * each.back();
+    if (tick == turns.back().first) turns.pop_back(), each.pop_back();
+    turns.push_back({tick, here}), each.push_back(double(micros ? micros : 500000) / beat / 250);
+  }
+  auto when = [&](int64_t tick) {
+    size_t i = size_t(std::upper_bound(turns.begin(), turns.end(), tick, [](int64_t t, const auto& x) { return t < x.first; }) - turns.begin());
+    i = i ? i - 1 : 0;
+    return int64_t(turns[i].second + double(tick - turns[i].first) * each[i] + 0.5);
+  };
+  auto put = [&](uint32_t v, int n, bool low) { for (int i = 0; i < n; ++i) out.push_back(uint8_t(v >> 8 * (low ? i : n - 1 - i))); };
+  int64_t now = 0;
+  // What is left of a long pause goes behind an event that does nothing.
+  auto pause = [&](int64_t& left) {
+    while (left > 0xFFFF) out.push_back(0xD0), out.push_back(0x80), put(0xFFFF, 2, false), left -= 0xFFFF;
+    if (left) out.push_back(0xD0), out.push_back(0x80), put(uint32_t(left), 2, false), left = 0;
+  };
+  const int64_t from = loop > 0 ? when(loop) : -1;
+  bool turned = false;
+  auto reach = [&](int64_t to) {
+    int64_t left = to - now;
+    if (left > 0) pause(left), now = to;
+  };
+  for (size_t i = 0; i < all.size(); ++i) {
+    const One& e = all[i];
+    const int64_t t = when(e.tick);
+    if (from >= 0 && !turned && t >= from) reach(from), out.push_back(0x82), out.push_back(0), out.push_back(0), turned = true;
+    reach(t);
+    const int kind = e.status >> 4, ch = e.status & 15;
+    // (Short pauses fit into the event before them.)
+    const int64_t next = i + 1 < all.size() ? when(all[i + 1].tick) : t;
+    const int rest = from >= 0 && !turned ? 0 : int(std::min<int64_t>(next - t, 255));
+    now = t + rest;
+    if (kind == 9) {
+      const uint32_t gate = uint32_t(std::max<int64_t>(1, when(e.until) - t));
+      const int n = gate < 0x100 ? 1 : gate < 0x10000 ? 2 : 3;
+      out.push_back(uint8_t((n - 1) << 5 | ch)), out.push_back(uint8_t(e.a)), out.push_back(uint8_t(e.b)), put(gate, n, false);
+    } else {
+      out.push_back(uint8_t(e.status));
+      if (kind != 0xE) out.push_back(uint8_t(e.a));
+      if (kind != 0xC) out.push_back(uint8_t(e.b));
+    }
+    out.push_back(uint8_t(rest));
+  }
+  reach(when(end));
+  if (turned) out.push_back(0x82);
+  return true;
+}
+
+// The sequence bank: one song, `again` (if there is any) following it over and over.
+Bytes fromMidi(const Bytes& m, const Bytes& again = {}) {
+  Bytes out = {'S', 'M', 'S', 'B', 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'S', 'M', 'S', 'D', 16, 0, 0, 0, 0, 4, 0, 0};
+  if (!midiEvents(m, out)) return {};
+  if (!again.empty()) {
+    for (const int c : {0x82, 0, 0}) out.push_back(uint8_t(c));
+    if (!midiEvents(again, out)) return {};
+    out.push_back(0x82);
+  }
+  out.push_back(0x83);
+  const uint32_t size = uint32_t(out.size());
+  for (int i = 0; i < 4; ++i) out[8 + size_t(i)] = uint8_t(size >> 8 * i);
+  return out;
+}
+
+// The instruments for a MIDI file: the bank of its own name, or the only one the game has, or Windows CE's General MIDI.
+std::vector<Unit> banksFor(Container& container, const std::string& path, bool head) {
+  std::vector<const Entry*> own, common;
+  const std::string stem = lower(path.substr(0, path.rfind('.') + 1)) + "mpb", folder = lower(path.substr(0, path.rfind('/') + 1));
+  const Entry* same = nullptr;
+  for (const Entry& e : container.files()) {
+    const std::string low = lower(e.path);
+    if (ending(low) != "mpb" || msbBrowser(low)) continue;
+    const std::string name = low.substr(low.rfind('/') + 1);
+    if (low == stem) same = &e;
+    if (name.rfind("gmi_", 0) == 0 || name.rfind("gmd_", 0) == 0) common.push_back(&e);
+    else if (low.find("wince/") == std::string::npos) own.push_back(&e);
+  }
+  std::vector<Unit> units;
+  auto add = [&](const Entry& e) {
+    const auto file = container.open(e);
+    if (!file) return;
+    Unit u;
+    u.bytes = head ? instrumentsOf(*file, 0, file->size()) : take(*file, 0, std::min<int64_t>(file->size(), kMost));
+    const std::string name = lower(e.path.substr(e.path.rfind('/') + 1));
+    u.drums = is(u.bytes, "SMDB") || name.rfind("gmd", 0) == 0 || name.rfind("drum", 0) == 0;
+    if ((is(u.bytes, "SMPB") || u.drums) && std::none_of(units.begin(), units.end(), [&](const Unit& x) { return x.drums == u.drums; })) units.push_back(std::move(u));
+  };
+  if (same) return add(*same), units;
+  if (own.size() > 2) {
+    // (Several: those in the song's own folder.)
+    std::erase_if(own, [&](const Entry* e) { return lower(e->path.substr(0, e->path.rfind('/') + 1)) != folder; });
+    if (own.size() > 2) return units;
+  }
+  for (const Entry* e : own.empty() ? common : own) add(*e);
+  return units;
+}
+
+// Silver's MUSIC.NOB: every 2,048 bytes a group may begin, with a list of its instruments (1) and its songs (2).
+struct NobGroup {
+  uint32_t bank = 0, bankSize = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> songs;
+};
+std::vector<NobGroup> nobGroups(Source& file) {
+  std::vector<NobGroup> groups;
+  for (int64_t at = 0; at + 0x800 <= file.size() && groups.size() < 200; at += 0x800) {
+    uint8_t h[8 + 12 * 44];
+    if (!file.read(at, h, sizeof h) || le32(h) != 3 || le32(h + 4) < 1 || le32(h + 4) > 12) continue;
+    NobGroup g;
+    for (uint32_t i = 0; i < le32(h + 4); ++i) {
+      const uint8_t* e = h + 8 + i * 44;
+      const uint32_t from = le32(e), size = le32(e + 4), kind = le32(e + 40);
+      uint8_t mark[4];
+      if (int64_t(from) + size > file.size() - at || !file.read(at + from, mark, 4)) continue;
+      if (!std::memcmp(mark, "SMPB", 4)) g.bank = uint32_t(at) + from, g.bankSize = size;
+      if (!std::memcmp(mark, "MThd", 4)) g.songs.push_back({uint32_t(at) + from, size});
+      (void)kind;
+    }
+    if (g.bank && !g.songs.empty()) groups.push_back(std::move(g));
+  }
+  return groups;
+}
+
 // (Only the sequences are read whole when `notes` is asked for; `song`: the one that will be played.)
 Sound soundOf(Container& container, const Entry& entry, bool notes = false, int song = -1) {
   Sound s;
@@ -177,7 +393,7 @@ Sound soundOf(Container& container, const Entry& entry, bool notes = false, int 
   if (!file) return s;
   uint8_t h[0x20];
   if (!file->read(0, h, sizeof h)) return s;
-  if (!std::memcmp(h, "SMSB", 4)) {
+  if (!std::memcmp(h, "SMSB", 4) && ending(entry.path) != "msp") {
     s.sequences.push_back({0, false, 0, 0, take(*file, 0, std::min<int64_t>(file->size(), kMost))});
     const std::string stem = entry.path.substr(0, entry.path.rfind('.') + 1);
     const Entry* bank = container.find(stem + "MPB");
@@ -187,12 +403,65 @@ Sound soundOf(Container& container, const Entry& entry, bool notes = false, int 
       if (!from) return;
       Unit u;
       if (whose >= 0) u.from = u.to = whose;
-      u.bytes = take(*from, 0, notes ? std::min<int64_t>(from->size(), 0x8000) : std::min<int64_t>(from->size(), kMost));
+      u.bytes = notes ? instrumentsOf(*from, 0, from->size()) : take(*from, 0, std::min<int64_t>(from->size(), kMost));
       if (is(u.bytes, "SMPB")) s.banks.push_back(std::move(u));
     };
     if (bank) add(*bank, -1);
     else for (const auto& [whose, e] : numbered(container, entry.path)) if (song < 0 || song == whose) add(*e, whose);
     if (s.banks.empty()) return {};
+  } else if (!std::memcmp(h, "MThd", 4) && ending(entry.path) == "mid") {
+    s.banks = banksFor(container, entry.path, notes);
+    if (s.banks.empty()) return {};
+    s.sequences.push_back({0, false, 0, 0, fromMidi(take(*file, 0, std::min<int64_t>(file->size(), 0x100000)))});
+  } else if (ending(entry.path) == "msp") {
+    // (Found by the carver: the sequences and their instruments, whichever comes first.)
+    const Bytes all = take(*file, 0, std::min<int64_t>(file->size(), kMost));
+    for (size_t at = is(all, "SMLT") ? 0x20 + size_t(le32(&all[8])) * 0x20 : 0; at + 0x20 <= all.size(); at += 4) {
+      const bool notesHere = is(all, "SMSB", at);
+      if (!notesHere && !is(all, "SMPB", at)) continue;
+      const size_t size = std::min<size_t>(size_t(le32(&all[at + 8])) + 32, all.size() - at);
+      if (size < 0x20) continue;
+      Unit u;
+      u.bytes.assign(all.begin() + int64_t(at), all.begin() + int64_t(at + size));
+      (notesHere ? s.sequences : s.banks).push_back(std::move(u));
+      at += (size - 32) & ~size_t(3);
+    }
+    if (s.banks.empty() || s.sequences.empty()) return {};
+    std::set<int> asked;
+    for (const Unit& u : s.sequences) banksAsked(u.bytes, asked);
+    if (s.banks.size() > 1 && !asked.empty() && *asked.rbegin() > 0 && size_t(*asked.rbegin()) < s.banks.size()) {
+      // (The songs say by number which one: they are all there at once. Shiren.)
+      for (size_t i = 0; i < s.banks.size(); ++i) s.banks[i].number = int(i);
+      for (size_t i = 0; i < s.sequences.size(); ++i) s.sequences[i].number = int(i) + 1;
+    } else if (s.banks.size() > 1) {
+      std::vector<Unit> own;
+      for (size_t i = 0; i < s.sequences.size(); ++i) {
+        s.sequences[i].number = int(i) + 1;
+        if (song >= 0 && size_t(song / 1000) != i) continue;
+        Unit u = s.banks[fittest(s.sequences[i].bytes, s.banks)];
+        u.from = int(i) * 1000, u.to = u.from + 999;
+        own.push_back(std::move(u));
+      }
+      s.banks = std::move(own);
+    }
+  } else if (ending(entry.path) == "nob") {
+    int place = -1;
+    for (const NobGroup& g : nobGroups(*file)) {
+      // (Two songs: the beginning, and what is played again and again behind it.)
+      const bool pair = g.songs.size() == 2;
+      for (size_t i = 0; i < (pair ? 1 : g.songs.size()); ++i) {
+        const auto [at, size] = g.songs[i];
+        ++place;
+        Unit notesOf, bank;
+        notesOf.number = place + 1, bank.from = place * 1000, bank.to = place * 1000 + 999;
+        if (song < 0 || song / 1000 == place) {
+          notesOf.bytes = fromMidi(take(*file, at, size), pair ? take(*file, g.songs[1].first, g.songs[1].second) : Bytes());
+          bank.bytes = notes ? instrumentsOf(*file, g.bank, g.bankSize) : take(*file, g.bank, g.bankSize);
+        }
+        s.sequences.push_back(std::move(notesOf));
+        if (is(bank.bytes, "SMPB")) s.banks.push_back(std::move(bank));
+      }
+    }
   } else if (ending(entry.path) == "mdt") {
     int place = -1;
     for (const Pair& p : pairsOf(*file)) {
@@ -202,11 +471,30 @@ Sound soundOf(Container& container, const Entry& entry, bool notes = false, int 
       bank.from = place * 1000, bank.to = place * 1000 + 999;
       if (song < 0 || song / 1000 == place) {
         notesOf.bytes = take(*file, p.notes, p.notesSize);
-        bank.bytes = take(*file, p.bank, notes ? std::min<uint32_t>(p.bankSize, 0x8000) : p.bankSize);
+        bank.bytes = notes ? instrumentsOf(*file, p.bank, p.bankSize) : take(*file, p.bank, p.bankSize);
       }
       s.sequences.push_back(std::move(notesOf));
       if (is(bank.bytes, "SMPB")) bank.number = 0, s.banks.push_back(std::move(bank));
     }
+  } else if (ending(entry.path) == "seq") {
+    // Sakura Taisen's bundles ("SEQ_PACK"): how many parts at 12, then for each its place, size, kind and number.
+    const uint32_t count = le32(h + 12);
+    if (std::memcmp(h, "SEQ_PACK", 8) || count < 1 || count > 15) return s;
+    const Bytes list = take(*file, 0, 0x100);
+    for (size_t e = 0x10; e + 0x10 <= list.size() && e <= size_t(count) * 0x10; e += 0x10) {
+      const uint32_t at = le32(&list[e]), size = le32(&list[e + 4]);
+      Unit u;
+      u.number = int(le32(&list[e + 12]));
+      if (size < 0x20 || int64_t(at) + 0x20 > file->size()) continue;
+      const Bytes mark = take(*file, at, 0x20);
+      const bool song = is(mark, "SMSB"), bank = is(mark, "SMPB"), drums = is(mark, "SMDB");
+      if (is(mark, "SFPB") && !notes && s.effect.empty()) s.effect = take(*file, at, size);
+      if (!song && !bank && !drums) continue;
+      u.drums = drums;
+      u.bytes = notes && !song ? instrumentsOf(*file, at, size) : take(*file, at, size);
+      (song ? s.sequences : s.banks).push_back(std::move(u));
+    }
+    if (s.banks.empty()) return {};
   } else if (!std::memcmp(h, "SMLT", 4)) {
     const uint32_t count = le32(h + 8);
     if (count < 1 || count > 512) return s;
@@ -227,7 +515,7 @@ Sound soundOf(Container& container, const Entry& entry, bool notes = false, int 
       if (!here || (!song && !bank)) continue;
       Unit u;
       u.number = number, u.drums = drums;
-      u.bytes = take(*file, at, notes && !song ? std::min<uint32_t>(size, 0x8000) : size);
+      u.bytes = notes && !song ? instrumentsOf(*file, at, size) : take(*file, at, size);
       if (is(u.bytes, song ? "SMSB" : drums ? "SMDB" : "SMPB")) (song ? s.sequences : s.banks).push_back(std::move(u));
     }
     std::set<int> asked;
@@ -238,6 +526,27 @@ Sound soundOf(Container& container, const Entry& entry, bool notes = false, int 
       u.number = number;
       u.bytes = borrowed(container, "SMPB", number, room, notes);
       if (!u.bytes.empty()) s.banks.push_back(std::move(u));
+    }
+    if (s.banks.empty() && !missing.empty() && s.sequences.size() == 1) {
+      // (Prismaticallization: as many numbered instrument files beside it, M02.MPB to M15.MPB, as it has songs, one for each.)
+      const std::string folder = lower(entry.path.substr(0, entry.path.rfind('/') + 1));
+      std::map<std::string, const Entry*> row;
+      std::set<std::string> stems;
+      for (const Entry& e : container.files()) {
+        const std::string low = lower(e.path);
+        if (ending(low) != "mpb" || low.size() < folder.size() + 7 || low.compare(0, folder.size(), folder) || low.find('/', folder.size()) != std::string::npos) continue;
+        row[low] = &e, stems.insert(low.substr(0, low.size() - 6));
+      }
+      if (stems.size() == 1 && int(row.size()) == songsIn(s.sequences[0].bytes)) {
+        int place = 0;
+        for (const auto& [name, e] : row) {
+          const auto from = song < 0 || song == place ? container.open(*e) : nullptr;
+          Unit u;
+          u.from = u.to = place++;
+          if (from) u.bytes = notes ? instrumentsOf(*from, 0, from->size()) : take(*from, 0, std::min<int64_t>(from->size(), kMost));
+          if (is(u.bytes, "SMPB")) s.banks.push_back(std::move(u));
+        }
+      }
     }
   }
   if (!notes && s.effect.empty()) {
@@ -446,6 +755,21 @@ Outline outline(const Bytes& bank, int song) {
   return o;
 }
 
+// Which of several banks a sequence was written for: the smallest that has every instrument it asks for.
+size_t fittest(const Bytes& notes, const std::vector<Unit>& banks) {
+  std::set<int> wanted;
+  for (int i = 0; i < songsIn(notes); ++i) for (const auto& [p, n] : outline(notes, i).programs) wanted.insert(p.second);
+  size_t best = 0, most = 0, smallest = 0;
+  for (size_t i = 0; i < banks.size(); ++i) {
+    const Bytes& b = banks[i].bytes;
+    const uint32_t count = get32(b, 0x14);
+    const size_t has = size_t(std::count_if(wanted.begin(), wanted.end(), [&](int p) { return uint32_t(p) < count && get32(b, get32(b, 0x10) + size_t(p) * 4); }));
+    if (i && (has < most || (has == most && count >= smallest))) continue;
+    best = i, most = has, smallest = count;
+  }
+  return best;
+}
+
 void banksAsked(const Bytes& bank, std::set<int>& numbers) {
   const int songs = songsIn(bank);
   for (int i = 0; i < songs; ++i) for (const auto& p : outline(bank, i).programs) numbers.insert(p.first.first);
@@ -504,7 +828,25 @@ struct MsbPlayer::State {
     due = steps = produced = nextStep = born = 0;
     stopAt = fadeFrom = -1, gone = 0;
     ended = finished = false;
+    now.frames = 0, next.frames = -1, given = 0, from = to = 1;
     if (effects) effect.clear();
+  }
+
+  // What comes next, one piece ahead: a peak that would be cut off is played softer, from just before it until two seconds
+  // after. (Eve Zero, Black-Matrix Advanced: up to four times too loud, for moments. Songs that fit are not touched.)
+  struct Piece {
+    float sound[512];
+    int frames = -1;  // -1: not read yet; 0: the song is over
+    float most = 1;
+  } now, next;
+  int given = 0;
+  float from = 1, to = 1;
+
+  void read(Piece& p) {
+    p.frames = mix(p.sound, 256), p.most = 1;
+    float peak = 0;
+    for (int i = 0; i < p.frames * 2; ++i) p.sound[i] *= louder, peak = std::max(peak, std::abs(p.sound[i]));
+    if (peak > 32767) p.most = 32600 / peak;
   }
 
   void level(Voice& v) {
@@ -743,7 +1085,7 @@ struct MsbPlayer::State {
 bool msbFile(const std::string& path) {
   const std::string kind = ending(path);
   // (Resident Evil 3's MAIN.DAT is such a sound image, 59 times over.)
-  return kind == "msb" || kind == "mdt" || (kind == "dat" && lower(path) == "main.dat") || (kind == "mlt" && !msbBrowser(path));
+  return kind == "msb" || kind == "msp" || kind == "seq" || kind == "mdt" || kind == "nob" || (kind == "mid" && lower(path).find("dpwww") == std::string::npos) || (kind == "dat" && lower(path) == "main.dat") || (kind == "mlt" && !msbBrowser(path));
 }
 
 // How many of these keys one sample of the program plays: drums have one for each key.
@@ -800,6 +1142,12 @@ std::vector<MsbSong> msbSongs(Container& container, const Entry& entry) {
       MsbSong s;
       s.number = int(u) * 1000 + i;
       s.music = tune && most >= 8 && o.notes >= 24 && o.end >= int64_t(4096) * 2500;
+      // (A MIDI file is never an effect.)
+      if (const std::string kind = ending(entry.path); kind == "mid" || kind == "nob") {
+        std::set<int> all;
+        for (const auto& k : o.keys) all.insert(k.second.begin(), k.second.end());
+        s.music = o.notes >= 16 && all.size() >= 5 && o.end >= int64_t(4096) * 8000;
+      }
       s.maybe = tune && most >= 4 && o.notes >= 5;
       s.length = samplesAt(o.end) + (o.loopStart >= 0 ? 0 : MsbPlayer::kRate);  // (and the last notes dying away)
       if (o.loopStart >= 0) s.loopStart = samplesAt(o.loopStart), s.loopEnd = s.length;
@@ -848,18 +1196,26 @@ MsbPlayer::MsbPlayer(Container& container, const Entry& entry, int number, int l
 MsbPlayer::~MsbPlayer() = default;
 
 bool MsbPlayer::ok() const { return state_->ok; }
-int64_t MsbPlayer::position() const { return state_->produced; }
+int64_t MsbPlayer::position() const { return state_->produced - std::max(state_->now.frames - state_->given, 0) - std::max(state_->next.frames, 0); }
 
 int MsbPlayer::render(int16_t* stereo, int frames) {
   State& s = *state_;
   if (!s.ok) return 0;
-  float some[512];
   int done = 0;
   while (done < frames) {
-    const int n = s.mix(some, std::min(256, frames - done));
-    if (!n) break;
-    for (int i = 0; i < n * 2; ++i) stereo[done * 2 + i] = int16_t(std::clamp(some[i] * s.louder, -32768.f, 32767.f));
-    done += n;
+    if (s.given >= s.now.frames) {
+      if (s.next.frames < 0) s.read(s.next);
+      s.now = s.next, s.given = 0;
+      if (s.now.frames <= 0) break;
+      s.read(s.next);
+      s.from = s.to, s.to = std::min({s.from * 1.002f, 1.f, s.now.most, s.next.most});
+    }
+    const int n = std::min(frames - done, s.now.frames - s.given);
+    for (int i = 0; i < n; ++i) {
+      const float loud = s.from == 1 && s.to == 1 ? 1 : s.from + (s.to - s.from) * float(s.given + i + 1) / float(s.now.frames);
+      for (int side = 0; side < 2; ++side) stereo[(done + i) * 2 + side] = int16_t(std::clamp(s.now.sound[(s.given + i) * 2 + side] * loud, -32768.f, 32767.f));
+    }
+    done += n, s.given += n;
   }
   return done;
 }

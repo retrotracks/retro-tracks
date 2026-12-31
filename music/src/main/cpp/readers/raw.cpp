@@ -24,6 +24,11 @@ public:
     const int64_t end = std::min(sound.size, file_->size() - sound.offset);
     if (!keep_) data_ = end;
     else data_ = end / sound.period * keep_ + std::max<int64_t>(0, end % sound.period - sound.skip);
+    // The channels' last turn is as short as what is left of them ('h'): the player gets it filled up to a whole one.
+    if (sound.codec == 'h' && sound.channels > 1 && sound.block > 0) {
+      const int64_t round = int64_t(sound.block) * sound.channels, left = data_ % round;
+      if (left) short_ = left / sound.channels, data_ += round - left;
+    }
     auto put = [&](size_t at, uint32_t v) {
       for (int i = 0; i < 4; ++i) head_[at + size_t(i)] = uint8_t(v >> (i * 8));
     };
@@ -34,10 +39,10 @@ public:
     put(0x0C, uint32_t(sound.rate));
     put(0x10, sound.loopStart >= 0 ? uint32_t(sound.loopStart) : 0xFFFFFFFFu);
     put(0x14, uint32_t(sound.loopStart >= 0 ? std::min(sound.loopEnd, samples) : samples));
-    put(0x18, sound.codec == 's' ? 4 : sound.codec == 'e' ? 5 : sound.codec == 'b' ? 3 : sound.codec == 'd' ? 12 : sound.codec == 'a' ? 10 : 0);
+    put(0x18, sound.codec == 's' ? 4 : sound.codec == 'e' ? 5 : sound.codec == 'b' ? 3 : sound.codec == 'd' || sound.codec == 'h' ? 12 : sound.codec == 'a' ? 10 : 0);
     put(0x1C, uint32_t(kHead));
     put(0x20, uint32_t(kHead));
-    if (sound.codec == 'd') {
+    if (sound.codec == 'd' || sound.codec == 'h') {
       // The coefficients are copied into the header itself, from 0x80 on (32 bytes a channel).
       put(0x24, 0x80);
       put(0x28, sound.channels == 2 ? 0xA0 : 0x20);
@@ -59,6 +64,23 @@ public:
       out += take, offset += int64_t(take), length -= take;
     }
     offset -= kHead;
+    if (short_) {
+      const int64_t last = data_ - int64_t(sound_.block) * sound_.channels;
+      while (length > 0) {
+        if (offset < last) {
+          const size_t take = size_t(std::min<int64_t>(int64_t(length), last - offset));
+          if (!file_->read(sound_.offset + offset, out, take)) return false;
+          out += take, offset += int64_t(take), length -= take;
+          continue;
+        }
+        const int64_t channel = (offset - last) / sound_.block, within = (offset - last) % sound_.block;
+        const size_t take = size_t(std::min<int64_t>(int64_t(length), (within < short_ ? short_ : sound_.block) - within));
+        if (within >= short_) std::memset(out, 0, take);
+        else if (!file_->read(sound_.offset + last + channel * short_ + within, out, take)) return false;
+        out += take, offset += int64_t(take), length -= take;
+      }
+      return true;
+    }
     if (!keep_) return length == 0 || file_->read(sound_.offset + offset, out, length);
     while (length > 0) {
       const int64_t within = offset % keep_;
@@ -72,7 +94,7 @@ public:
 private:
   std::shared_ptr<Source> file_;
   RawSound sound_;
-  int64_t keep_ = 0, data_ = 0;
+  int64_t keep_ = 0, data_ = 0, short_ = 0;
   uint8_t head_[kHead] = {};
 };
 
@@ -315,7 +337,7 @@ int64_t RawSound::samples() const {
   if (codec == 's' && channels > 1 && block <= 0) return data / 2 / channels;
   if (codec == 'e' || codec == 'm') return channels > 1 && block <= 1 ? data / channels : data;
   if (codec == 'v') return data / 9 * 16;
-  return codec == 'p' ? data / 16 * 28 : codec == 'd' ? data / 8 * 14 : data / 2;
+  return codec == 'p' ? data / 16 * 28 : codec == 'd' || codec == 'h' ? data / 8 * 14 : data / 2;
 }
 
 std::string rawName(const std::string& file, const RawSound& s) {
@@ -325,7 +347,7 @@ std::string rawName(const std::string& file, const RawSound& s) {
   if (s.loopStart >= 0) n += std::snprintf(text + n, sizeof text - size_t(n), "l%lld-%lld", static_cast<long long>(s.loopStart), static_cast<long long>(s.loopEnd));
   if (s.count > 0) n += std::snprintf(text + n, sizeof text - size_t(n), "n%lld", static_cast<long long>(s.count));
   if (s.lips) n += std::snprintf(text + n, sizeof text - size_t(n), "h");
-  if ((s.codec == 'd' || s.codec == 'v') && s.coefAt >= 0) std::snprintf(text + n, sizeof text - size_t(n), "c%lld+%d", static_cast<long long>(s.coefAt), s.coefStep);
+  if ((s.codec == 'd' || s.codec == 'h' || s.codec == 'v') && s.coefAt >= 0) std::snprintf(text + n, sizeof text - size_t(n), "c%lld+%d", static_cast<long long>(s.coefAt), s.coefStep);
   return file + text + (s.guessed ? "g.genh" : ".genh");
 }
 
@@ -339,7 +361,7 @@ Track rawTrack(const std::string& file, const RawSound& sound, const std::string
   track.loops = sound.loopStart >= 0 && sound.loopEnd > sound.loopStart;
   track.loopStart = std::max<int64_t>(0, sound.loopStart);
   track.loopEnd = sound.loopEnd;
-  track.codec = sound.codec == 'p' || sound.codec == 'q' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' ? "Nintendo DSP 4-bit ADPCM" : sound.codec == 'a' || sound.codec == 'y' ? "Yamaha AICA 4-bit ADPCM" : sound.codec == 'v' ? "Nintendo 64 4-bit ADPCM" : sound.codec == 'e' || sound.codec == 'm' || sound.codec == 'u' ? "8-bit PCM" : "16-bit PCM";
+  track.codec = sound.codec == 'p' || sound.codec == 'q' ? "PlayStation 4-bit ADPCM" : sound.codec == 'd' || sound.codec == 'h' ? "Nintendo DSP 4-bit ADPCM" : sound.codec == 'a' || sound.codec == 'y' ? "Yamaha AICA 4-bit ADPCM" : sound.codec == 'v' ? "Nintendo 64 4-bit ADPCM" : sound.codec == 'e' || sound.codec == 'm' || sound.codec == 'u' ? "8-bit PCM" : "16-bit PCM";
   return track;
 }
 
@@ -357,7 +379,7 @@ bool rawFrom(const std::string& name, RawSound& s) {
   if (*rest == 'h') s.lips = true, ++rest;
   if (*rest == 'c' && std::sscanf(rest, "c%lld+%d", &coefAt, &coefStep) == 2) s.coefAt = coefAt, s.coefStep = coefStep;
   s.count = count;
-  if (s.codec == 'd' && (s.coefAt < 0 || s.channels > 4)) return false;
+  if ((s.codec == 'd' || s.codec == 'h') && (s.coefAt < 0 || s.channels > 4)) return false;
   if (s.codec == 'q' && (s.channels != 2 || (s.block && (s.block < 16 || s.block % 16 || s.block + skip > 2048)) || (!s.block && skip + 1840 > 2048) || period < 4096 || period % 2048 || period > 65536 || size < 4096)) return false;
   if (s.codec == 'v' && (s.coefAt < 0 || s.channels != 1)) return false;
   if (s.codec == 'u' && (s.channels != 1 || period < 1 || period > size || s.block > 255)) return false;

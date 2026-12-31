@@ -9,6 +9,8 @@
 #include <mutex>
 #include <set>
 
+#include "../gamemusic/amiga_songs.h"
+#include "amiga.h"
 #include "../gamemusic/dos_songs.h"
 
 namespace gamemusic {
@@ -200,7 +202,7 @@ const char* kindAt(const uint8_t* b, size_t size, size_t& whole) {
 
 const char* endingOf(const std::string& kind) {
   return kind == "XMI" ? "xmi" : kind == "MIDI" ? "mid" : kind == "MUS" ? "mus" : kind == "HMP" ? "hmp" : kind == "HMI" ? "hmi" : kind == "CMF" ? "cmf" : kind == "VOC" ? "voc" : kind == "WAV" ? "wav"
-      : kind == "MOD" ? "mod" : kind == "PSM" ? "psm" : kind == "AMF" ? "amf" : kind == "STM" ? "stm" : "s3m";
+      : kind == "MOD" ? "mod" : kind == "PSM" ? "psm" : kind == "AMF" ? "amf" : kind == "STM" ? "stm" : kind == "SFX" ? "sfx" : kind == "MED" ? "med" : "s3m";
 }
 
 // --- Names ---------------------------------------------------------------------------------------------------------------------
@@ -346,7 +348,10 @@ std::string dosSigns(const std::vector<ZipEntry>& entries) {
   return signs;
 }
 
-bool isDos(Container& container) { return std::strcmp(container.format(), "DOS") == 0; }
+bool isDos(Container& container) { return std::strcmp(container.format(), "DOS") == 0 || (isAmiga(container) && !isAmigaCd(container)); }
+bool isAmiga(Container& container) { return std::strcmp(container.format(), "Amiga") == 0 || std::strcmp(container.format(), "Jaguar") == 0 || isAmigaCd(container); }
+bool isAmigaCd(Container& container) { return container.notes.count("amigacd") != 0; }
+bool dosSongFile(Container& container, const std::string& file) { return isDos(container) || (isAmigaCd(container) && file.rfind(kAmigaCd, 0) == 0); }
 
 namespace {
 
@@ -368,7 +373,7 @@ std::vector<uint32_t> melodyOf(const NoteSong& song) {
   return list;
 }
 
-std::vector<DosSong> songsIn(const Entry& entry, const std::vector<uint8_t>& bytes, bool one, const std::function<bool()>& stop) {
+std::vector<DosSong> songsIn(const Entry& entry, const std::vector<uint8_t>& bytes, bool one, const std::function<bool()>& stop, bool amiga = false, bool jaguar = false) {
   std::vector<DosSong> songs;
   const size_t size = bytes.size();
   const uint8_t* b = bytes.data();
@@ -384,23 +389,45 @@ std::vector<DosSong> songsIn(const Entry& entry, const std::vector<uint8_t>& byt
     size_t whole = 0;
     const uint8_t c = b[at];
     const char* kind = c == 'F' || c == 'M' || c == 'H' || c == 'C' || c == 'R' ? kindAt(b + at, size - at, whole) : nullptr;
+    // (Notes as MIDI on the Jaguar are for the game's own instruments, which are not read.)
+    if (jaguar && kind && std::strcmp(kind, "WAV") != 0 && std::strcmp(kind, "VOC") != 0) kind = nullptr;
     size_t from = at;
     if (!kind && at >= 1080 && (c == 'M' || c == 'F' || c == 'N' || (c >= '1' && c <= '9')) && (whole = modSize(b + at - 1080, size - at + 1080))) kind = "MOD", from = at - 1080;
     if (!kind && at >= 0x2C && c == 'S' && b[at + 1] == 'C' && (whole = s3mSize(b + at - 0x2C, size - at + 0x2C))) kind = "S3M", from = at - 0x2C;
     if (!kind && c == 'P' && (whole = psmSize(b + at, size - at))) kind = "PSM";
     if (!kind && c == 'A' && b[at + 1] == 'M' && (whole = amfSize(b + at, size - at))) kind = "AMF";
     if (!kind && at >= 20 && (c == '!' || c == 'B') && (whole = stmSize(b + at - 20, size - at + 20))) kind = "STM", from = at - 20;
+    if (amiga && !kind && c == 'S' && at >= 60 && (std::memcmp(b + at, "SONG", 4) == 0 || (at >= 124 && std::memcmp(b + at, "SO31", 4) == 0))) {
+      const size_t back = b[at + 1] == 'O' && b[at + 2] == '3' ? 124 : 60;
+      if ((whole = sfxSize(b + at - back, size - at + back))) kind = "SFX", from = at - back;
+    }
+    if (amiga && !kind && c == 'M' && (whole = medSize(b + at, size - at))) kind = "MED";
+    if (amiga && !kind && at == 0 && c == 'A' && (whole = amigaSongSize(b, size))) {
+      for (auto tune = amigaTune(b, size); tune && int(songs.size()) < tune->songs();) {
+        DosSong song;
+        song.kind = "Amiga", song.file = entry.path, song.number = int(songs.size()), song.parts = tune->songs();
+        const auto l = AmigaPlayer::measure(*tune, song.number);
+        song.seconds = l.seconds, song.loop = l.loop, song.notes = l.notes;
+        songs.push_back(song);
+      }
+      return songs;
+    }
+    if (amiga && !kind && at == 0 && (whole = oldModSize(b, size))) kind = "MOD";
     if (!kind || whole < 16) { ++at; continue; }
     DosSong song;
     song.kind = kind;
     song.file = name(from, whole, kind);
-    if (song.kind == "MOD" || song.kind == "S3M" || song.kind == "PSM" || song.kind == "AMF" || song.kind == "STM") {
+    if (song.kind == "MOD" || song.kind == "S3M" || song.kind == "PSM" || song.kind == "AMF" || song.kind == "STM" || song.kind == "SFX" || song.kind == "MED") {
       if (auto m = moduleOf(b + from, whole)) {
         const auto starts = ModulePlayer::starts(m);
         for (size_t i = 0; i < starts.size(); ++i) {
           m->first = starts[i], m->notes = 0, m->loop = -1;
           ModulePlayer::measure(m);
           song.number = m->first, song.parts = int(starts.size());
+          if (amiga) {  // (the same song on several disks)
+            song.tune = 1469598103934665603ull ^ uint64_t(m->first);
+            for (size_t k = 0; k < whole; ++k) song.tune = (song.tune ^ b[from + k]) * 1099511628211ull;
+          }
           song.title = cleaned(m->title), song.seconds = m->seconds, song.loop = m->loop, song.notes = m->notes;
           if (!song.title.empty() && i) song.title += " " + std::to_string(i + 1);
           if (m->notes) songs.push_back(song);
@@ -442,6 +469,13 @@ std::vector<DosSong> songsIn(const Entry& entry, const std::vector<uint8_t>& byt
 
 } // namespace
 
+std::vector<DosSong> amigaCdSongs(const Entry& entry, const std::vector<uint8_t>& bytes, const std::function<bool()>& stop) {
+  // (Recordings in files are found on this disc as on any other.)
+  auto songs = songsIn(entry, bytes, false, stop, true);
+  songs.erase(std::remove_if(songs.begin(), songs.end(), [](const DosSong& s) { return s.kind == "VOC" || s.kind == "WAV"; }), songs.end());
+  return songs;
+}
+
 std::vector<DosSong> dosSongs(Container& container, const Entry& entry, const std::function<bool()>& stop) {
   if (dosList(entry.path)) if (auto listed = dosListed(container, entry, stop); !listed.empty()) return listed;
   if (dosAdlib(entry.path)) if (auto own = dosAdlibSongs(container, entry); !own.empty()) return own;
@@ -466,7 +500,7 @@ std::vector<DosSong> dosSongs(Container& container, const Entry& entry, const st
       return songs;
     }
   }
-  return songsIn(entry, bytes, false, stop);
+  return songsIn(entry, bytes, false, stop, isAmiga(container), std::strcmp(container.format(), "Jaguar") == 0);
 }
 
 std::unique_ptr<PackPlayer> openDosSong(Container& container, const Entry& entry, int number, bool forever, bool quick) {
@@ -482,10 +516,16 @@ std::unique_ptr<PackPlayer> openDosSong(Container& container, const Entry& entry
   const size_t size = bytes.size();
   if (size < 32) return nullptr;
   size_t whole = 0;
+  if (auto tune = amigaTune(b, size)) {
+    if (number < 0 || number >= tune->songs()) return nullptr;
+    const auto l = AmigaPlayer::measure(*tune, number);
+    return std::make_unique<SongPlayer<AmigaPlayer>>(std::make_unique<AmigaPlayer>(std::move(tune), number), l.seconds, l.loop, forever);
+  }
   if (moduleSize(b, size)) {
     auto m = moduleOf(b, size);
     if (!m || number < 0 || size_t(number) >= std::max<size_t>(1, m->order.size())) return nullptr;
     m->first = number;
+    if (isAmiga(container)) m->level = 0.36 / 0.62;
     ModulePlayer::measure(m);
     return std::make_unique<SongPlayer<ModulePlayer>>(std::make_unique<ModulePlayer>(m), m->seconds, m->loop, forever);
   }

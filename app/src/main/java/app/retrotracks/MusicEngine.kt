@@ -95,7 +95,7 @@ class MusicEngine(private val context: Context, private val name: String, privat
         start(); lock.notifyAll()
     }
     /** Gets [r] ready without sound (after a restart), at its place. */
-    fun ready(r: Request) = synchronized(lock) { want = r; running = false; heard = r.at; song = r.song }
+    fun ready(r: Request) = synchronized(lock) { want = r; running = false; seekTo = -1.0; heard = r.at; song = r.song }
     fun resume() = synchronized(lock) { running = true; stamp = System.nanoTime(); start(); lock.notifyAll() }
     /** Fades out over [seconds], then waits. */
     fun pause(seconds: Float = 0.25f) = synchronized(lock) { fadeSeconds = seconds; running = false; lock.notifyAll() }
@@ -171,6 +171,8 @@ class MusicEngine(private val context: Context, private val name: String, privat
 
         fun head(): Long = out?.let { it.playbackHeadPosition.toLong() and 0xffffffffL } ?: 0L
         fun place() {
+            // (Paused, and another song was asked for since: its place is the one shown.)
+            if (synchronized(lock) { !running && want != null }) return
             val h = head()
             while (marks.size > 1 && h >= marks[1].frame) {
                 marks.removeFirst()

@@ -350,7 +350,7 @@ public:
     if (notes.size() < 0x28) return nullptr;
     std::snprintf(name, sizeof name, two_ ? "bgm/wave%04d.wd" : "amusic/wave%04d.wd", le16(notes.data() + 6));
     auto bank = read(name);
-    return bank.empty() ? nullptr : squareScore(notes, std::move(bank));
+    return bank.empty() ? nullptr : squareScore(notes, std::move(bank), two_);
   }
   // The first game keeps the songs of its worlds apart: one pack for each, the notes and their instruments together. A pack begins
   // with how many pieces it holds; from its sixteenth byte on stand the place and the size of each.
@@ -457,7 +457,7 @@ void scoreTrack(const std::string& path, const std::shared_ptr<Ps2Score>& score,
   track.samples = length;
   track.loops = to > from && from >= 0;
   track.loopStart = from, track.loopEnd = to;
-  track.codec = psxNotes(path) ? "PS1 sequence" : "PS2 sequence";
+  track.codec = path.find("/@score~notes~a") != std::string::npos ? "Dreamcast sequence" : psxNotes(path) ? "PS1 sequence" : "PS2 sequence";
   track.about = "music/song";
   tracks.push_back(std::move(track));
 }
@@ -512,13 +512,36 @@ std::shared_ptr<Ps2Score> openScore(Container& disc, const std::string& path) {
 
 // ---- Koei (Dynasty Warriors, Samurai Warriors, Warriors Orochi, Dynasty Tactics, Kessen, Crimson Sea 2) ---------------------
 // Every song lies behind a head of 0x800 bytes: how long that is, the rate, the channels (sixteen bytes of each in turn), how many
-// frames of 28 samples there are, and from which of them it goes round (0 or 1: from its beginning, or not at all).
+// frames of 28 samples there are, and from which of them it goes round. 0 and 1 mean: it is played once. (Of 288 songs with a 1 in 24
+// games 286 end in silence. Two of Crimson Sea 2 end in full sound: those are taken to go round from their beginning.)
 namespace {
 
 constexpr int64_t kKoeiHead = 0x800;
 
-// The head at `at` of a file `length` bytes long; false: there is none.
-bool koeiHead(Source& file, int64_t length, int64_t at, RawSound& sound) {
+// Whether the last twentieth of a second is (nearly) silent.
+bool quietEnd(Source& file, const RawSound& sound) {
+  const int64_t line = 16 * sound.channels, frames = std::min<int64_t>(sound.count / 28, 100);
+  std::vector<uint8_t> d(size_t(frames * line));
+  if (frames < 8 || !file.read(sound.offset + (sound.count / 28 - frames) * line, d.data(), d.size())) return true;
+  static constexpr double kA[5] = {0, 60 / 64.0, 115 / 64.0, 98 / 64.0, 122 / 64.0}, kB[5] = {0, 0, -52 / 64.0, -55 / 64.0, -60 / 64.0};
+  double sum = 0;
+  for (int c = 0; c < sound.channels; ++c) {
+    double one = 0, two = 0;
+    for (int64_t f = 0; f < frames; ++f) {
+      const uint8_t* b = &d[size_t(f * line + c * 16)];
+      const int filter = std::min(b[0] >> 4, 4), shift = std::min(b[0] & 15, 12);
+      for (int i = 0; i < 28; ++i) {
+        const double x = double(int16_t((b[2 + i / 2] >> (i & 1 ? 4 : 0) & 15) << 12) >> shift) + one * kA[filter] + two * kB[filter];
+        two = one, one = x;
+        if (f >= 20) sum += x * x;  // (it begins in the middle of the sound: a moment until the numbers are right)
+      }
+    }
+  }
+  return sum < 700.0 * 700.0 * double(std::max<int64_t>(frames - 20, 1) * 28 * sound.channels);
+}
+
+// The head at `at` of a file `length` bytes long; false: there is none. `once`: the game says that it is played once.
+bool koeiHead(Source& file, int64_t length, int64_t at, RawSound& sound, bool* once = nullptr) {
   uint8_t h[kKoeiHead];
   if (at < 0 || at + kKoeiHead >= length || !file.read(at, h, 32) || le32(h) != kKoeiHead) return false;
   sound = RawSound();
@@ -527,8 +550,17 @@ bool koeiHead(Source& file, int64_t length, int64_t at, RawSound& sound) {
   if (sound.rate < 8000 || sound.rate > 48000 || sound.channels < 1 || sound.channels > 4 || (sound.channels > 1 && sound.block != 16) || !frames || round >= frames) return false;
   if (at + kKoeiHead + size > length + kKoeiHead || !file.read(at, h, sizeof h) || !std::all_of(h + 24, h + sizeof h, [](uint8_t v) { return !v; })) return false;
   sound.offset = at + kKoeiHead, sound.size = std::min(size, length - sound.offset), sound.count = frames * 28;
-  if (round > 0) sound.loopStart = round * 28, sound.loopEnd = frames * 28;
+  const bool ends = round == 1 && quietEnd(file, sound);
+  if (round && !ends) sound.loopStart = round * 28, sound.loopEnd = frames * 28;
+  if (once) *once = ends;
   return true;
+}
+
+// (A song that is played once keeps its place among the songs, however short: the tune of a battle won is one.)
+Track koeiTrack(const std::string& path, const RawSound& sound, const std::string& title, bool once) {
+  Track t = rawTrack(path, sound, title);
+  if (once) t.about = "music/once";
+  return t;
 }
 
 // Where the head after this song would be.
@@ -543,7 +575,8 @@ bool koeiStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks
   const std::string name = plainName(entry.path);
   std::vector<Track> found;
   RawSound sound;
-  const auto add = [&] { found.push_back(rawTrack(entry.path, sound, name + " " + std::to_string(found.size() + 1))); };
+  bool once = false;
+  const auto add = [&] { found.push_back(koeiTrack(entry.path, sound, name + " " + std::to_string(found.size() + 1), once)); };
   const bool link = le32(first) == 0x4B4E494C;  // "LINK" (Kessen III)
   if ((le32(first) == 0x33B59 || link) && le32(first + 8) == kKoeiHead) {
     // A table says where each is, in sectors, and how long. (Kessen III has two in a row for each: one of them may be empty.)
@@ -553,12 +586,12 @@ bool koeiStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks
     int misses = 0;
     for (size_t i = 0; i < count && found.size() < 2000; ++i) {
       if (!le32(&table[i * 8 + 4])) continue;
-      if (koeiHead(*file, entry.size, int64_t(le32(&table[i * 8])) * kKoeiHead, sound)) add();
+      if (koeiHead(*file, entry.size, int64_t(le32(&table[i * 8])) * kKoeiHead, sound, &once)) add();
       // (An archive of other things is left after a look at its first ones.)
       else if (++misses > 40 && found.empty()) return false;
     }
   } else {
-    for (int64_t at = 0; found.size() < 2000 && koeiHead(*file, entry.size, at, sound); at = koeiNext(sound)) add();
+    for (int64_t at = 0; found.size() < 2000 && koeiHead(*file, entry.size, at, sound, &once); at = koeiNext(sound)) add();
   }
   if (found.empty()) return false;
   tracks.insert(tracks.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
@@ -570,10 +603,11 @@ bool koeiAt(Container& disc, const std::string& path, const std::vector<int64_t>
   const auto file = entry ? disc.open(*entry) : nullptr;
   if (!file) return false;
   RawSound sound;
+  bool once = false;
   int number = 0;
   for (const int64_t at : heads) {
-    if (!koeiHead(*file, entry->size, at, sound)) return false;
-    tracks.push_back(rawTrack(path, sound, plainName(path) + " " + std::to_string(++number)));
+    if (!koeiHead(*file, entry->size, at, sound, &once)) return false;
+    tracks.push_back(koeiTrack(path, sound, plainName(path) + " " + std::to_string(++number), once));
   }
   return true;
 }
@@ -610,7 +644,12 @@ void koeiLying(Container& disc, std::vector<PsFound>& found, std::vector<Track>&
       if (heads.empty()) break;
     }
     int number = 0;
-    for (const auto& [at, sound] : heads) tracks.push_back(rawTrack(path, sound, plainName(path) + " " + std::to_string(++number)));
+    for (const auto& [at, sound] : heads) {
+      RawSound again;
+      bool once = false;
+      koeiHead(*file, entry->size, at, again, &once);
+      tracks.push_back(koeiTrack(path, sound, plainName(path) + " " + std::to_string(++number), once));
+    }
     for (PsFound* f : pieces) if (covered(f->at.start + (f->at.end - f->at.start) / 2)) f->file.clear();
   }
   std::erase_if(found, [](const PsFound& f) { return f.file.empty(); });

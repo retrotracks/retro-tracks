@@ -442,7 +442,7 @@ bool rumble(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
   return true;
 }
 
-bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+static bool dreamcastSound(Container& disc, const Entry& entry, std::vector<Track>& tracks, bool all_) {
   if (entry.size < 0x6000 || madeUp(entry.path) != std::string::npos || !isDreamcast(disc)) return false;
   const std::string kind = extensionOf(entry.path);
   if (kind == "dcz") return rayman(disc, entry, tracks);
@@ -454,9 +454,37 @@ bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& t
   if (!file) return false;
   uint8_t h[0x40];
   if (!file->read(0, h, sizeof h)) return false;
+  if (kind == "arc" && !std::memcmp(h, "RIFF", 4)) return false;  // (wave files one behind the other, with a list beside them: they are songs of their own)
   auto le = [&](size_t at) { return uint32_t(h[at]) | uint32_t(h[at + 1]) << 8 | uint32_t(h[at + 2]) << 16 | uint32_t(h[at + 3]) << 24; };
+  // Quantic Dream's songs (Omikron) have a player of their own.
+  if (kind == "adp" && int64_t(le(0) & 0xFFFFFF) + 16 == entry.size && !le(4) && !le(8) && !le(12)) return false;
+  // A bank that says everything (Yoshia no Oka's and Miss Moonlight's .ASD): 1, 16 bits, channels, rate, then where each begins, with a head of its own.
+  if (kind == "asd" && h[0] == 1 && h[1] == 16 && (h[2] == 1 || h[2] == 2) && !h[3] && le(4) >= 4000 && le(4) <= 48000) {
+    uint32_t first = 0xFFFFFFFFu;
+    for (size_t at = 16; at < sizeof h && first == 0xFFFFFFFFu; at += 4) first = le(at);
+    if (first < 0x20 || first > 0x10000 || first % 4) return false;
+    std::vector<uint8_t> t(first - 16);
+    if (!file->read(16, t.data(), t.size())) return false;
+    std::set<uint32_t> seen;
+    int number = 0;
+    for (size_t at = 0; at + 4 <= t.size(); at += 4) {
+      const uint32_t v = uint32_t(t[at]) | uint32_t(t[at + 1]) << 8 | uint32_t(t[at + 2]) << 16 | uint32_t(t[at + 3]) << 24;
+      uint8_t s[32];
+      if (v == 0xFFFFFFFFu || v < first || int64_t(v) + 32 > entry.size || !seen.insert(v).second || !file->read(v, s, sizeof s)) continue;
+      auto of = [&](size_t k) { return uint32_t(s[k]) | uint32_t(s[k + 1]) << 8 | uint32_t(s[k + 2]) << 16 | uint32_t(s[k + 3]) << 24; };
+      // (Its own size, twice, and then what a WAV file says of its samples.)
+      if (of(0) != of(4) || int64_t(v) + 32 + of(0) > entry.size + 32 || s[8] != 1 || s[9] || s[10] < 1 || s[10] > 2 || of(12) < 4000 || of(12) > 48000 || s[22] != 16) continue;
+      RawSound song;
+      song.codec = 's', song.rate = int(of(12)), song.channels = s[10], song.block = s[10] == 2 ? 2 : 0;
+      song.offset = int64_t(v) + 32, song.size = std::min<int64_t>(of(0), entry.size - song.offset) & ~int64_t(3);
+      ++number;
+      if (song.size >= int64_t(song.rate) * song.channels) tracks.push_back(rawTrack(entry.path, song, titled(entry.path) + " " + std::to_string(number)));
+    }
+    return true;
+  }
   // (Files of no kind of their own hold a character's voices or anything at all; streams have an ending that says so.)
-  const bool anything = kind.empty() || kind == "bin" || kind == "dat";
+  // (`all_`: a disc that gave nothing is looked through once more, those as well.)
+  const bool anything = !all_ && (kind.empty() || kind == "bin" || kind == "dat");
   RawSound sound;
   // A side's file with the other side beside it (Soulcalibur's GBGM01L.P16 and GBGM01R.P16): one song, listed for the left.
   auto twinOf = [&]() -> const Entry* {
@@ -534,7 +562,7 @@ bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& t
       }
       its = std::make_shared<Kind>();
       // (One file of its kind, and not a long one: a bank of short sounds, such as The Next Tetris's SOUND.WAD.)
-      its->bank = all.size() < 2 && entry.size < 0x180000;
+      its->bank = all.size() < 2 && entry.size < (all_ ? 0x400000 : 0x180000);
       its->shape = pair ? Shape{} : signs.shape();
       std::vector<double> tops;
       std::vector<Tone> tones;
@@ -563,6 +591,7 @@ bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& t
   return true;
 }
 
+bool dreamcastStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) { return dreamcastSound(disc, entry, tracks, false); }
 
 // --- The Saturn ---
 //
@@ -939,6 +968,83 @@ static bool plainStreams(Container& disc, const Entry& entry, const std::string&
   const int64_t round = sound.block > wide ? 2 * sound.block : 4;
   sound.size = std::min(entry.size - sound.offset, (sound.size + round - 1) / round * round);
   tracks.push_back(rawTrack(entry.path, sound, titled(entry.path)));
+  return true;
+}
+
+// A file of many songs one after another (Twinkle Star Sprites' TSS.STR, two and a half hours): cut where it is quite still for
+// a quarter of a second.
+static std::vector<RawSound> cutWhereStill(Source& file, const RawSound& whole) {
+  constexpr int64_t kSector = 2048;
+  std::vector<uint8_t> b(size_t(kSector) * 256);
+  std::vector<RawSound> parts;
+  const double aSecond = double(whole.rate) * whole.channels * (whole.codec == 'a' ? 0.5 : whole.codec == 'e' ? 1 : 2);
+  const int64_t turn = whole.channels > 1 && whole.block ? int64_t(whole.block) * 2 : 4, least = std::max<int64_t>(1, std::llround(aSecond / 4 / kSector));
+  int64_t begin = -1, still = 0;
+  const auto close = [&](int64_t end) {
+    if (begin < 0 || double(end - begin) < aSecond) return;
+    RawSound part = whole;
+    part.offset = whole.offset + (begin - whole.offset) / turn * turn, part.size = std::min(whole.offset + whole.size - part.offset, (end - part.offset + turn - 1) / turn * turn);
+    parts.push_back(part);
+  };
+  const int64_t end = whole.offset + whole.size;
+  for (int64_t at = whole.offset; at < end; at += int64_t(b.size())) {
+    const size_t have = size_t(std::min<int64_t>(int64_t(b.size()), end - at));
+    if (!file.read(at, b.data(), have)) return {};
+    for (size_t s = 0; s < have; s += size_t(kSector)) {
+      const size_t to = std::min(have, s + size_t(kSector));
+      size_t odd = 0;
+      if (whole.codec == 'a') for (size_t i = s; i < to; ++i) odd += (b[i] & 0x77) != 0;
+      else if (whole.codec == 'e') for (size_t i = s; i < to; ++i) odd += std::abs(int(int8_t(b[i]))) > 1;
+      else for (size_t i = s; i + 1 < to; i += 2) odd += std::abs(int(int16_t(b[i] | b[i + 1] << 8))) > 8;
+      const int64_t here = at + int64_t(s);
+      if (odd * 200 <= to - s) {
+        if (++still == least) close(here - (least - 1) * kSector), begin = -1;
+      } else {
+        if (begin < 0) begin = std::max(whole.offset, here - (still ? kSector : 0));
+        still = 0;
+      }
+    }
+  }
+  close(end - still * kSector);
+  return parts;
+}
+
+// A Dreamcast disc that gave hardly any music, looked through once more: ADPCM and plain samples in files of any name.
+bool dreamcastPlain(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  if (entry.size < 0x40000 || madeUp(entry.path) != std::string::npos || entry.path.rfind("CD-DA/", 0) == 0 || !isDreamcast(disc)) return false;
+  const std::string kind = extensionOf(entry.path);
+  for (const char* no : {"pvr", "exe", "dll", "ttf", "bmp", "jpg", "mpg", "sfd", "adx", "afs", "wav", "ahx", "mlt", "msb", "mpb", "osb", "drv", "pvm", "nj", "njm", "vq", "cpk", "wmv", "sml", "m1v", "smk", "avi", "gdf", "iso", "zip"}) if (kind == no) return false;
+  if (entry.path.find("1ST_READ") != std::string::npos || entry.path.find("WINCE") != std::string::npos) return false;
+  // (The spoken warning for CD players; commentators and voices.)
+  if (kind == "da" && entry.size < (16 << 20)) return false;
+  const std::string low = lowerCase(entry.path);
+  for (const char* no : {"comm", "chat", "pbp", "voice", "speech", "talk"}) if (low.find(no) != std::string::npos) return false;
+  const size_t before = tracks.size();
+  if (!dreamcastSound(disc, entry, tracks, true) && !plainStreams(disc, entry, kind, {Way::Low, Way::Eight}, tracks)) return false;
+  // (A few long stretches in a big file are a sports game's talk, not its songs: those fill their file.)
+  int64_t covered = 0;
+  for (size_t i = before; i < tracks.size(); ++i) {
+    RawSound part;
+    const size_t at = tracks[i].file.rfind("/@");
+    if (at != std::string::npos && rawFrom(tracks[i].file.substr(at + 2), part) && double(part.samples()) / part.rate >= 30) covered += part.size;
+  }
+  if (tracks.size() > before + 200 || (entry.size > (16 << 20) && covered < entry.size / 2)) return tracks.resize(before), false;
+  if (tracks.size() != before + 1 || tracks[before].sampleRate <= 0 || double(tracks[before].samples) / tracks[before].sampleRate < 900) return true;
+  RawSound whole;
+  const auto file = disc.open(entry);
+  const size_t at = tracks[before].file.rfind("/@");
+  if (!file || at == std::string::npos || !rawFrom(tracks[before].file.substr(at + 2), whole)) return true;
+  const std::vector<RawSound> parts = cutWhereStill(*file, whole);
+  if (parts.size() < 2) return true;
+  tracks.pop_back();
+  int64_t songs = 0;
+  for (const RawSound& part : parts) if (double(part.samples()) / part.rate >= 30) songs += part.size;
+  if (songs < whole.size / 2 || parts.size() > 200) return false;
+  int number = 0;
+  for (const RawSound& part : parts) {
+    ++number;
+    if (double(part.samples()) / part.rate >= 1) tracks.push_back(rawTrack(entry.path, part, titled(entry.path) + " " + std::to_string(number)));
+  }
   return true;
 }
 

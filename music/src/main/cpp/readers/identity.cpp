@@ -174,6 +174,11 @@ std::string gamePrint(Container& container) {
     hash.add(signs.data(), signs.size());
     return hash.text();
   }
+  if (const auto disk = container.notes.find("amiga"); disk != container.notes.end() && disk->second) {
+    const std::string& sign = *static_cast<const std::string*>(disk->second.get());
+    hash.add(sign.data(), sign.size());
+    return hash.text();
+  }
   const auto own = ownFiles(container);
   if (own.empty()) return {};
   for (const Entry* e : own) {
@@ -194,6 +199,8 @@ std::string gamePrint(Container& container) {
         if (step == 3) for (size_t i = 0; i < sizeof piece; i += 4) std::reverse(piece + i, piece + i + 4);
         hash.add(piece, sizeof piece);
       }
+      // (Atari 2600 games may be smaller than such a piece.)
+      if (source && e->path == "rom.a26" && e->size < int64_t(sizeof piece) && source->read(0, piece, size_t(e->size))) hash.add(piece, size_t(e->size));
     }
   }
   return hash.text();
@@ -202,8 +209,8 @@ std::string gamePrint(Container& container) {
 GameIdentity gameIdentity(Container& container) {
   GameIdentity id;
   id.print = gamePrint(container);
-  if (container.notes.count("dos")) {
-    id.console = "dos";
+  if (container.notes.count("dos") || container.notes.count("amiga")) {
+    id.console = !container.notes.count("amiga") ? "dos" : std::strcmp(container.format(), "Jaguar") == 0 ? "jaguar" : "amiga";
     return id;
   }
   if (const std::string boot = textOf(container, "SYSTEM.CNF", 512); !boot.empty()) {
@@ -318,6 +325,11 @@ GameIdentity gameIdentity(Container& container) {
   } else if (const Entry* card = container.find("rom.pce") ? container.find("rom.pce") : container.find("rom.sgx")) {
     id.console = card->path == "rom.pce" ? "pce" : "sgx";
     wholeCrc(container, card->path.c_str(), card->size % 0x2000 == 512 ? 512 : 0, id);  // (without what a copier put in front)
+  } else if (const auto& one = container.files(); one.size() == 1 && homeMachine(one[0].path)) {
+    const HomeMachine& home = *homeMachine(one[0].path);
+    id.console = home.console;
+    const std::string front = home.head ? textOf(container, home.file, home.head) : std::string();
+    wholeCrc(container, home.file, home.head && front.find(home.mark) != std::string::npos ? home.head : 0, id);
   } else if (container.find("rom.msx") || container.find("rom.col")) {
     id.console = container.find("rom.msx") ? "msx" : "coleco";
     wholeCrc(container, container.find("rom.msx") ? "rom.msx" : "rom.col", 0, id);

@@ -2,6 +2,7 @@
 #include "readers.h"
 #include "boards.h"
 #include "dos.h"
+#include "amiga.h"
 #include "pico8.h"
 
 #include <dirent.h>
@@ -211,6 +212,22 @@ std::unique_ptr<Container> openImage(std::shared_ptr<Source> image, const std::s
     }
     if (loose || (music > 0 && music * 2 > entries.size() - beside)) return openZipFiles(image, path);
     if (auto set = openBoard(image, entries, path)) return set;
+    auto stFile = [](const std::string& name) { const std::string k = extensionOf(name); return k == "ipf" || k == "st" || k == "msa"; };
+    if (std::count_if(entries.begin(), entries.end(), [&](const ZipEntry& e) { return stFile(e.name); }) > 1) {
+      std::vector<std::pair<std::string, std::shared_ptr<Source>>> disks;
+      for (const ZipEntry& e : entries) if (stFile(e.name)) disks.emplace_back(e.name, openZipEntry(image, e, path));
+      if (auto game = openAtariStDisks(disks)) return game;
+    }
+    if (std::count_if(entries.begin(), entries.end(), [](const ZipEntry& e) { return amigaDisk(e.name); }) > 1) {
+      std::vector<std::pair<std::string, std::shared_ptr<Source>>> disks;
+      for (const ZipEntry& e : entries) if (amigaDisk(e.name)) disks.emplace_back(e.name, openZipEntry(image, e, path));
+      if (auto game = openAmigaDisks(disks)) return game;
+    }
+    if (std::count_if(entries.begin(), entries.end(), [](const ZipEntry& e) { return vicPart(extensionOf(e.name)); }) > 0) {
+      std::vector<std::pair<std::string, std::shared_ptr<Source>>> parts;
+      for (const ZipEntry& e : entries) if (vicPart(extensionOf(e.name))) parts.emplace_back(extensionOf(e.name), openZipEntry(image, e, path));
+      if (auto game = openVic20(parts)) return game;
+    }
     if (dosZip(entries)) {
       auto game = openZipFiles(image, path, "DOS");
       if (game) game->notes["dos"] = std::make_shared<std::string>(dosSigns(entries));
@@ -251,7 +268,34 @@ std::unique_ptr<Container> openImage(std::shared_ptr<Source> image, const std::s
     }
   }
   if (auto cart = openPico(image)) return cart;
+  if (stDisk(*image, kind.empty() ? extensionOf(path) : kind)) {
+    // (A game's other disks lie beside its first one: "Name (Europe) (Disk 1).ipf", "... (Disk B).st".)
+    if (const size_t at = depth ? std::string::npos : path.rfind("Disk "); at != std::string::npos && at + 5 < path.size() && (path[at + 5] == '1' || path[at + 5] == 'A')) {
+      std::vector<std::pair<std::string, std::shared_ptr<Source>>> disks{{path, image}};
+      for (char k = char(path[at + 5] + 1); k <= path[at + 5] + 3; ++k) {
+        std::string other = path;
+        other[at + 5] = k;
+        if (auto more = openFile(other)) disks.emplace_back(other, more);
+        else break;
+      }
+      if (auto game = openAtariStDisks(disks)) return game;
+    }
+    return openAtariSt(image, kind.empty() ? extensionOf(path) : kind);
+  }
+  if (const std::string k = kind.empty() ? extensionOf(path) : kind; k == "bin" && image->size() == 0x2000) {
+    uint8_t head[9];
+    if (image->read(0, head, 9) && !std::memcmp(head + 4, "A0\xC3\xC2\xCD", 5)) if (auto game = openVic20({{"a0", image}})) return game;
+  }
+  if (const std::string k = kind.empty() ? extensionOf(path) : kind; vicPart(k)) {
+    // (The other parts lie beside it under the same name.)
+    std::vector<std::pair<std::string, std::shared_ptr<Source>>> parts{{k, image}};
+    if (!depth && path.size() > 3) for (const char* other : {"20", "30", "40", "50", "60", "70", "80", "a0", "b0"})
+      if (k != other) if (auto more = openFile(path.substr(0, path.size() - 2) + other)) parts.emplace_back(other, more);
+    if (auto game = openVic20(parts)) return game;
+  }
+  if (auto disk = openAmiga(image, kind.empty() ? extensionOf(path) : kind)) return disk;
   if (auto cartridge = openCartridge(image, kind.empty() ? extensionOf(path) : kind)) return cartridge;
+  if (auto cartridge = openJaguar(image, kind.empty() ? extensionOf(path) : kind)) return cartridge;
   auto plain = openContainer(image);
   if (plain && plain->find("PS3_GAME/USRDIR/EBOOT.BIN") && !ps3Open(*plain)) {
     auto disc = openPs3Disc(image, path);
@@ -388,6 +432,7 @@ std::unique_ptr<Container> openAny(const std::string& path, std::string& why) {
     return nullptr;
   }
   if (auto kept = openKept(image)) return kept;
+  if (kind == "cdi") if (auto disc = openDiscJuggler(image)) return withArchives(std::move(disc));
   if (kind == "wbfs") {
     std::vector<std::shared_ptr<Source>> parts{image};
     for (int i = 1; i < 10; ++i) {

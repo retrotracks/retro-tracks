@@ -111,6 +111,13 @@ contributed to the writing of them.
 - [VRC7 presets](https://siliconpr0n.org/archive/doku.php?id=vendor:yamaha:opl2#opll_vrc7_patch_format) by Nuke.YKT
 - YMF281B presets by Chabin
 
+== homechips.c ==
+
+license:AGPL-3.0-only
+The sound of Atari's TIA (2600, 7800), written for Retro Tracks from what is known of the chip:
+each of its two voices has a counter (AUDF, 1 to 32 steps of the line's half) that moves a five-bit shift register; what that
+shows decides whether the voice's own part moves: a flip-flop, a four-bit or a nine-bit shift register, or the five-bit one.
+
 == np_nes_apu.c ==
 
 NES 2A03

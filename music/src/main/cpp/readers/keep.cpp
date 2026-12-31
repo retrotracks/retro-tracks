@@ -6,6 +6,7 @@
 // The file: "RSMUSIC1", the place of the index (8 bytes), the pieces, the index (zlib). The index: what the app wrote
 // about it, the console's format, and the files: path, size, place on the disc, and their pieces (where in the file, how long, where here,
 // how long here; as long as before = as it is, shorter = zlib). What is missing reads as zeros.
+#include "amiga.h"
 #include "readers.h"
 
 #include "../packs/packs.h"
@@ -80,6 +81,8 @@ public:
     const std::lock_guard hold(game_->noteLock);
     const auto path = game_->notes.find("path");
     if (path != game_->notes.end()) notes["path"] = path->second;
+    // (An Amiga's CD: its songs are played as an Amiga's.)
+    if (const auto cd = game_->notes.find("amigacd"); cd != game_->notes.end()) notes["amigacd"] = cd->second;
   }
   const char* format() const override { return game_->format(); }
   const std::vector<Entry>& files() const override { return listed = true, game_->files(); }
@@ -372,6 +375,7 @@ public:
         if (!list->empty() && x.at < list->back().at + int64_t(list->back().size)) good = false;
         list->push_back(x);
       }
+      if (e.path.rfind(kAmigaCd, 0) == 0) out->notes["amigacd"] = std::make_shared<bool>(true);
       out->entries_.push_back(e), out->pieces_.emplace(e.path, std::move(list));
     }
     return good ? std::move(out) : nullptr;

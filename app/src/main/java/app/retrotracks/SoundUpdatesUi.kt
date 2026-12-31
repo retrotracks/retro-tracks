@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -35,8 +36,8 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * New versions of the app and of its music database (Settings → Check for updates). Asked for only when that page is open;
- * nothing is said of this phone. Each file has to have the checksum the list gives; the app is installed by Android itself,
+ * New versions of the app and of its music database (Settings → Check for updates). Asked for when that page is opened, and
+ * when the app is (a switch in the settings, user 31 Dec); nothing is said of this phone. Each file has to have the checksum the list gives; the app is installed by Android itself,
  * which takes only one signed by the same hand.
  */
 object NewVersions {
@@ -70,6 +71,33 @@ object NewVersions {
             listOf("music", "songs", "names").map { o.optInt(it) },
             (0 until minOf(news.length(), 30)).mapNotNull { news.optJSONObject(it) }.map { n ->
                 n.optString("name").take(40) to (n.optJSONArray("lines") ?: JSONArray()).let { l -> (0 until minOf(l.length(), 12)).map { l.optString(it).take(120) } } })
+    }
+
+    /** Whether the app looks for a new version when it is opened. */
+    fun asks(c: Context) = Soundtracks.prefs(c).getBoolean("updates_ask", true)
+    fun setAsks(c: Context, on: Boolean) { Soundtracks.prefs(c).edit().putBoolean("updates_ask", on).apply(); if (!on) offer.value = null }
+    /** What is new and was not skipped, to be asked about ([UpdateOffer]). */
+    val offer = MutableStateFlow<Found?>(null)
+    private var lookedAt = 0L
+
+    /** At the app's start, and when it comes back after half a day. Not for the main thread. */
+    fun lookAtStart(c: Context) {
+        val t = android.os.SystemClock.elapsedRealtime()
+        if (!asks(c) || address(c).isEmpty() || work.value != null || lookedAt != 0L && t - lookedAt < 12 * 3600_000L) return
+        val found = runCatching { look(c) }.onFailure { android.util.Log.i("Updates", "at the start: $it") }.getOrNull() ?: return
+        lookedAt = t
+        val p = Soundtracks.prefs(c)
+        val app = found.app?.takeIf { it.version > installed(c).first && it.version > p.getInt("skip_app", 0) }
+        val here = SoundBase.info(c)
+        // (A database for a reader that knows more comes with the app: not asked about by itself.)
+        val base = found.base?.takeIf { it.version > here.version && it.version > p.getInt("skip_base", 0) && (it.ways <= here.ways || app != null) }
+        if (app != null || base != null) offer.value = Found(app, base)
+    }
+
+    /** Not asked about these again; the next version is a new question. */
+    fun skip(c: Context, f: Found) {
+        Soundtracks.prefs(c).edit().apply { f.app?.let { putInt("skip_app", it.version) }; f.base?.let { putInt("skip_base", it.version) } }.apply()
+        offer.value = null
     }
 
     /** The app file of an update, once that version (or a newer one) runs. */
@@ -137,6 +165,17 @@ object NewVersions {
             android.os.Handler(android.os.Looper.getMainLooper()).post { done(said) }
         }
     }
+}
+
+/** When the app opens and something newer is there: Update goes to its page, Skip never asks about this version again, Back asks next time. */
+@Composable
+fun UpdateOffer(shell: Shell) {
+    val c = shell.activity
+    LaunchedEffect(shell.resumeTick) { delay(1200); withContext(Dispatchers.IO) { runCatching { NewVersions.lookAtStart(c) } } }
+    val f = NewVersions.offer.collectAsState().value ?: return
+    if (shell.screen == Screen.SoundUpdates) { LaunchedEffect(f) { NewVersions.offer.value = null }; return }
+    ConfirmDialog(tr("Update available"), listOfNotNull(f.app?.let { tr("Retro Tracks") + " " + it.name }, f.base?.let { tr("Music database") + " " + SoundBase.shown(it.version) }).joinToString("\n"),
+        tr("Update"), tr("Skip"), onYes = { NewVersions.offer.value = null; shell.open(Screen.SoundUpdates) }, onNo = { NewVersions.skip(c, f) }, onAway = { NewVersions.offer.value = null }, yesFirst = true)
 }
 
 /** "Rescan Updated Games (12)": on the page of the scans and on that of the updates. */

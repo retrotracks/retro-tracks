@@ -112,6 +112,7 @@ public:
   std::unordered_map<uint32_t, Caller> callers;
   // Look::Told: how often every function was called, and how often of those from an interrupt.
   std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> often;
+  bool counts = false;  // (the same in another look)
   // The longest time a function took until it returned (Look::Told and Look::Callers).
   std::unordered_map<uint32_t, uint64_t> lasted;
   std::unordered_map<uint16_t, Place> places;
@@ -225,6 +226,8 @@ public:
   virtual double pace() const { return 0; }        // clocks between two interrupts of the timer as the game has set it now; 0: none
   // Calls a function out of that rest; false when it did not come back in time.
   virtual bool call(uint32_t function, const uint8_t* registers, uint64_t mapper, uint64_t most) = 0;
+  virtual void near(uint32_t player) { (void)player; }  // places of 16 bits are those around it (Atari ST)
+  virtual int often() const { return 40; }  // an interrupt that comes more often than this in a picture's time plays recordings, not music
   virtual void poke(uint16_t address, uint8_t value) = 0;
   virtual uint8_t peek(uint16_t address) const = 0;
   virtual int registers() const = 0;               // how many of them may hold a number
@@ -246,6 +249,13 @@ public:
   // The other banks with the same function: how the cartridge has to stand for each of them.
   virtual std::vector<uint64_t> twins(uint32_t function, uint64_t mapper) = 0;
   // The place in memory a function reads before anything else (a song's number may wait there), or -1. In the program's order.
+  // Where the program itself calls a function, and what it hands over right there (a bit in `known` for each register it loads).
+  // `from`: where the loading begins; `to`: behind the call.
+  struct Site { uint32_t from, to, function; uint8_t known, registers[4]; };
+  virtual std::vector<Site> sites() const { return {}; }
+  virtual std::vector<uint32_t> callsOf(uint32_t function) const { (void)function; return {}; }  // whom it calls, read straight down to its end
+  virtual bool breaks(uint32_t from, uint32_t to) const { (void)from, (void)to; return false; }  // does the program leave between them?
+  virtual bool addressed() const { return false; }  // its games name a song by where it stands, voice by voice: see chipCalled
   virtual std::vector<int> asksAt(uint32_t function) const { return (void)function, std::vector<int>(); }
   virtual uint8_t cartridge(uint32_t where) const = 0;  // a byte of it, bank << 16 | address
   virtual bool farPlaces() const { return false; }  // lists hold places of four bytes: where, and in which bank
@@ -282,6 +292,7 @@ public:
   // Its games double a voice a little out of tune, for a fuller sound, and play drums as slides on the tune's voices: each
   // voice is in tune with itself only, and many leaps say little.
   virtual bool detunes() const { return false; }
+  virtual int loose() const { return 0; }  // 2: the program lies among everything else in memory; 1: its tones are too rough to tell what sings: see prune
   virtual std::vector<uint8_t> vgm(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop) const = 0;
 };
 
@@ -302,6 +313,35 @@ bool genesisPal(const std::vector<uint8_t>& rom);  // for a European console onl
 std::unique_ptr<ChipMachine> pcEngine(std::shared_ptr<const std::vector<uint8_t>> rom, bool super);  // pce.cpp; super: a SuperGrafx
 std::unique_ptr<ChipMachine> msx(std::shared_ptr<const std::vector<uint8_t>> rom);  // msx.cpp
 std::unique_ptr<ChipMachine> colecoVision(std::shared_ptr<const std::vector<uint8_t>> rom, const std::vector<uint8_t>& bios);  // coleco.cpp; bios: the console's own 8 KB
+// Atari's and Commodore's machines, one line for each (atari.cpp): the file a cartridge or disk is shown as, the console's id,
+// what its songs are called, and how many bytes a dumper put in front (`mark` says whether they are there).
+struct HomeMachine {
+  const char *file, *console, *codec;
+  int head;
+  const char* mark;
+};
+const HomeMachine* homeMachine(const std::string& file);  // null: none of them
+std::unique_ptr<ChipMachine> homeMachineFor(const std::string& file, std::shared_ptr<const std::vector<uint8_t>> rom, int mode = 0);
+std::unique_ptr<ChipMachine> atari2600(std::shared_ptr<const std::vector<uint8_t>> rom, bool pal);  // atari.cpp
+std::unique_ptr<ChipMachine> atari7800(std::shared_ptr<const std::vector<uint8_t>> rom, bool pal);  // atari.cpp
+std::unique_ptr<ChipMachine> atariLynx(std::shared_ptr<const std::vector<uint8_t>> rom);  // lynx.cpp
+std::unique_ptr<ChipMachine> commodore64(std::shared_ptr<const std::vector<uint8_t>> file, bool usa);  // commodore.cpp; a cassette or a cartridge
+// What the machine itself has inside, handed over by its owner: BASIC, KERNAL, the letters.
+std::array<std::vector<uint8_t>, 4>& commodoreRoms();
+// The VIC-20's BASIC and KERNAL (8 KB each, the user's), and the machine with a cartridge's parts: "VIC20CRT", how many, and before each its place and its size, in pages.
+std::array<std::vector<uint8_t>, 2>& vicRoms();
+std::unique_ptr<ChipMachine> vic20(std::shared_ptr<const std::vector<uint8_t>> file, bool pal);  // vic20.cpp
+// The Atari 5200's own program (2 KB, 5200.rom of the user's), and the machine.
+std::vector<uint8_t>& atari5200Rom();
+std::unique_ptr<ChipMachine> atari5200(std::shared_ptr<const std::vector<uint8_t>> rom);
+// Atari's 8-bit computers: their operating systems (the XL's 16 KB, the 800's 10 KB; the user's), and the machine.
+std::array<std::vector<uint8_t>, 2>& atariComputerRoms();
+std::unique_ptr<ChipMachine> atari800(std::shared_ptr<const std::vector<uint8_t>> file, bool pal);
+// Atari ST: its operating system (192 or 256 KB; the user's), and the machine with a disk in it.
+std::vector<uint8_t>& atariStRom();
+std::unique_ptr<ChipMachine> atariSt(std::shared_ptr<const std::vector<uint8_t>> disk, bool pal);
+struct ChipFinds;
+ChipFinds atariStRecordings(ChipMachine& m, const std::function<bool()>& more, const std::function<void(const std::string&)>& say);  // songs that are one long recording
 std::unique_ptr<ChipMachine> virtualBoy(std::shared_ptr<const std::vector<uint8_t>> rom);  // vb.cpp
 std::unique_ptr<ChipMachine> wonderSwan(std::shared_ptr<const std::vector<uint8_t>> rom);  // wswan.cpp
 std::unique_ptr<ChipMachine> neoGeoPocket(std::shared_ptr<const std::vector<uint8_t>> rom, int mode = 0);  // ngp.cpp; mode: as for the Genesis
@@ -327,7 +367,10 @@ ChipFinds chipOrders(ChipMachine& machine, const std::function<bool()>& more, co
 // The songs of a game whose main processor only tells the other one what to play: the function that does so is called.
 ChipFinds chipTold(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left = nullptr);
 // `left`: how much of the time there is remains, 1 to 0.
-ChipFinds chipSearch(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left = nullptr);
+// `barred`: functions and places not to ask (as in `refused`): they gave nothing but effects. {kItself}: only the tunes the game begins by itself.
+inline constexpr uint32_t kItself = 0xFFFFFFFF;
+ChipFinds chipSearch(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left = nullptr,
+  const std::vector<uint32_t>& barred = {});
 // A disk's game: with whoever gets furthest at the buttons, and once more with every file that goes where its songs' data lies.
 ChipFinds chipDisk(ChipMachine& machine, const std::function<bool()>& more, const std::function<void(const std::string&)>& say, const std::function<double()>& left = nullptr);
 // Which numbers of a known way lie behind the end of the game's list: what they start is no song. `songs`: the numbers known, sounds too;
@@ -363,6 +406,9 @@ std::vector<ChipWrite> asLoudAsItStood(const std::vector<ChipWrite>& before, con
 std::vector<uint8_t> vgmOf(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop, double clocks, int clockAt,
                            uint32_t chipClock, uint8_t command, const std::function<bool(const ChipWrite&, std::vector<uint8_t>&)>& memory);
 bool chipRound(const std::vector<std::pair<double, uint32_t>>& notes, double& start, double& length);
+// For a machine whose games have their tunes woven into their course (Atari 2600): the game is left to run, with this or that button
+// pressed, and what sings is cut out of it.
+ChipFinds chipOwnTunes(ChipMachine& m, const std::vector<std::pair<int, double>>& hands, const std::function<bool()>& more, const std::function<void(const std::string&)>& say);
 bool chipRepeats(const std::vector<uint64_t>& row, size_t least, size_t& from, size_t& period);
 
 } // namespace gamemusic

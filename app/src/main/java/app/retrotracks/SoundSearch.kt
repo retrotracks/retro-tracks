@@ -208,7 +208,8 @@ object SoundSearch {
         "n64dd" to "n64dd", "psx" to "psx ps1 psone ps one", "ps2" to "ps2", "ps3" to "ps3", "psp" to "psp", "psvita" to "vita", "sg1000" to "sg1000", "sms" to "sms mark iii", "gg" to "gg",
         "genesis" to "md megadrive", "segacd" to "scd megacd", "32x" to "32x sega", "saturn" to "ss", "dreamcast" to "dc", "neocd" to "neogeo", "neogeo" to "neogeo aes mvs", "pce" to "pce tg16 tg 16", "pcecd" to "pce tgcd",
         "ngp" to "ngp neogeo", "ngpc" to "ngpc neogeo", "ws" to "ws", "wsc" to "wsc", "nds" to "nds", "n3ds" to "3ds n3ds", "gc" to "gc ngc", "switch" to "ns", "switch2" to "ns2", "xbox360" to "x360",
-        "arcade" to "mame fbneo", "coleco" to "coleco", "cd32" to "amiga", "cdtv" to "amiga")
+        "arcade" to "mame fbneo", "coleco" to "coleco", "cd32" to "amiga", "cdtv" to "amiga",
+        "c64" to "c64 cbm", "amiga" to "amiga", "a2600" to "a2600 vcs", "a5200" to "a5200", "a7800" to "a7800", "lynx" to "lynx", "jaguar" to "jaguar", "atari800" to "atari800 a800 800xl 130xe", "atarist" to "atari st", "vic20" to "vic20 vic-20")
 
     // ---- what there is ----------------------------------------------------------------------------------------------
 

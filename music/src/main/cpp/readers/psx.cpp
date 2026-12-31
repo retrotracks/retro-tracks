@@ -503,6 +503,72 @@ void howlTracks(Container& container, Source& disc, int64_t from, std::vector<Tr
   }
 }
 
+// Crystal Dynamics' banks (Soul Reaver): each with the sounds that lie behind it. Many areas share their songs.
+void crystalTracks(Container& container, Source& file, const std::string& name, const std::vector<int64_t>& banks, bool plain, std::vector<Track>& tracks) {
+  const bool say = std::getenv("PSXSAY");
+  std::set<uint64_t> seen;
+  int number = 0;
+  for (size_t b = 0; b < banks.size(); ++b) {
+    if (scanStopped()) return;
+    const int64_t at = banks[b];
+    CrystalHead h;
+    auto bank = piece(file, at, 512 << 10);
+    if (const auto open = crystalOpened(bank); !crystalHead(open, h) || h.size > open.size()) continue;
+    // Its sounds begin on a round place behind it, before the next bank does.
+    const int64_t next = b + 1 < banks.size() ? banks[b + 1] : INT64_MAX;
+    int64_t from = 0, size = 0;
+    for (size_t p = 2048; p + 64 <= bank.size() && at + int64_t(p) < next; p += 2048) {
+      if (std::memcmp(&bank[p], "PMSa", 4) == 0) { from = at + int64_t(p), size = int64_t(le32(&bank[p + 4])) + 8, bank.resize(p); break; }
+      // (Gex: Enter the Gecko has no word there: how long they are, an empty block, then sound.)
+      const uint32_t long_ = le32(&bank[p]);
+      if (!plain && long_ >= 0x1000 && long_ <= 0x80000 && !(long_ & 15) && std::all_of(&bank[p + 4], &bank[p + 20], [](uint8_t c) { return !c; }) && soundBlock(&bank[p + 20]) && soundBlock(&bank[p + 36])) {
+        from = at + int64_t(p), size = int64_t(long_) + 4, bank.resize(p);
+        break;
+      }
+    }
+    if (size < 64 || size > (4 << 20) || from + size > file.size()) continue;
+    const auto sounds = piece(file, from, size), opened = crystalOpened(bank);
+    for (uint32_t i = 0; i < h.songs; ++i) {
+      uint64_t print = 0;
+      if (!crystalScore(opened, sounds, int(i), plain, &print) || !seen.insert(print).second) continue;
+      char text[120];
+      std::snprintf(text, sizeof text, "%c%u~%llx-%zx~%llx-%llx", plain ? 'a' : 'l', i, static_cast<long long>(at), bank.size(), static_cast<long long>(from), static_cast<long long>(size));
+      const std::string path = name + "/@score~notes~" + text + ".ps2score";
+      const auto score = openScore(container, path);
+      double played = 0, share = 0;
+      if (score) scoreFit(*score, played, share);
+      ++number;
+      if (say) std::fprintf(stderr, "crystal song %d (%u of the bank at %llx): %s, %.2f of its notes\n", number, i, static_cast<long long>(at), score ? "read" : "NOT READ", played);
+      if (score && played >= 0.7) scoreTrack(path, score, plain ? "Song " + std::to_string(number) : psxTitle(container, text, std::to_string(number)), tracks);
+    }
+  }
+}
+
+} // namespace
+
+// The same in a file of the Dreamcast's: a list of what lies in it at its beginning (where, how long), everything on round places.
+bool crystalFile(Container& container, const Entry& entry, std::vector<Track>& tracks) {
+  if (lowerCase(entry.path.substr(entry.path.rfind('/') + 1)) != "bigfile.dat") return false;
+  const auto file = container.open(entry);
+  if (!file) return false;
+  const auto head = piece(*file, 0, 4);
+  const uint32_t count = head.size() == 4 ? le32(head.data()) : 0;
+  if (!count || count > 20000) return false;
+  const auto list = piece(*file, 4, int64_t(count) * 16);
+  std::vector<int64_t> banks;
+  uint8_t word[4];
+  for (size_t p = 0; p + 16 <= list.size(); p += 16) {
+    const int64_t at = le32(&list[p + 8]);
+    if (at + 64 <= file->size() && file->read(at, word, 4) && std::memcmp(word, "DNSa", 4) == 0) banks.push_back(at);
+  }
+  std::sort(banks.begin(), banks.end());
+  const size_t before = tracks.size();
+  if (!banks.empty()) crystalTracks(container, *file, entry.path, banks, true, tracks);
+  return tracks.size() > before;
+}
+
+namespace {
+
 // Threads of Fate: every room has its song's pack along (the same one up to dozens of times), its sounds in the file before.
 void hosaTracks(Container& container, Source& disc, const std::vector<int64_t>& packs, std::vector<Track>& tracks) {
   const bool say = std::getenv("PSXSAY");
@@ -673,7 +739,7 @@ std::string psxTitle(Container& disc, const std::string& said, const std::string
   if (std::sscanf(said.c_str(), "%c%d~%llx", &kind, &index, &at) != 3) return "Music " + number;
   const Entry* in = Places(disc).at(at);
   // (Square's songs have numbers of their own.)
-  if (kind == 'k' || kind == 'b' || kind == 'm' || kind == 'o' || kind == 'r') return "Song " + number;
+  if (kind == 'k' || kind == 'b' || kind == 'm' || kind == 'o' || kind == 'r' || kind == 'l') return "Song " + number;
   if (kind == 'x') {
     // (These have a title in them, if only the name of the file they were made from.)
     const auto disc_ = disc.image();
@@ -753,7 +819,7 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
   std::vector<Akao> akaoSongs, akaoSets;
   std::vector<int64_t> akaoLists;  // (lists of sound effects)
   std::vector<Heart> heartSongs, heartBanks;
-  std::vector<int64_t> hmpk, hosa, howls;
+  std::vector<int64_t> hmpk, hosa, howls, crystal;
   std::vector<Smds> smdsSongs, wdsBanks, aceSongs, aceBanks;
   std::vector<FilmHead> films;
   std::vector<int64_t> begins;  // where a sound may begin: sixteen empty bytes, then sound
@@ -862,6 +928,8 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
         aceBanks.push_back({bank, bank + long_ <= disc->size() ? long_ : 0, 0});
       } else if (v == 0x4C574F48 && !((at + int64_t(i)) & 2047)) {  // "HOWL"
         if (howls.size() < 40) howls.push_back(at + int64_t(i));
+      } else if ((v == 0x61534E44 || (v == 0x4E440000 && part[i + 4] == 'S' && part[i + 5] == 'a')) && !((at + int64_t(i)) & 2047)) {  // "DNSa", as it is or packed
+        if (crystal.size() < 400) crystal.push_back(at + int64_t(i));
       } else if (v == 0x504D4742 && !((at + int64_t(i)) & 2047)) {  // "BGMPACK "
         if (hosa.size() < 2000) hosa.push_back(at + int64_t(i));
       } else if (v == 0x4B504D68 && !((at + int64_t(i)) & 2047)) {  // "hMPK"
@@ -942,6 +1010,7 @@ void psxSongs(Container& container, std::vector<Track>& tracks, std::vector<std:
     }
   }
   for (const int64_t from : howls) howlTracks(container, *disc, from, tracks);
+  if (!crystal.empty()) crystalTracks(container, *disc, kWholeDisc, crystal, false, tracks);
   if (!hosa.empty()) hosaTracks(container, *disc, hosa, tracks);
   gianSongs(container, *disc, places, tracks);
   gearTracks(container, *disc, places, tracks);

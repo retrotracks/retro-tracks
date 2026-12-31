@@ -2,6 +2,7 @@
 // processor's program and its samples are put together into one image (chips/board.h), which chips.cpp then asks for songs.
 #pragma once
 
+#include "../chips/watch.h"
 #include "readers.h"
 
 namespace gamemusic {

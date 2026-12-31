@@ -34,7 +34,7 @@ object Catalogue {
         fun JSONArray?.texts() = this?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
         return (0 until systems.length()).map { i ->
             val o = systems.getJSONObject(i)
-            ConsoleEntry(o.getString("id"), o.getString("name"), o.optString("group"), o.optJSONArray("extensions").texts().map { it.lowercase() },
+            ConsoleEntry(o.getString("id"), o.getString("name"), o.optString("group"), o.optJSONArray("extensions").texts().map { it.lowercase() } + if (o.getString("id") == "lynx") listOf("lyx") else emptyList(),  // (.lyx: a cartridge without the head)
                 o.optJSONArray("folders").texts(), o.optJSONArray("databases").texts(), i)
         }
     }

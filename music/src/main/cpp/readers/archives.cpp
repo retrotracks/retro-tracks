@@ -1,6 +1,7 @@
 // Archives games keep their sound in: CRI's AFS, CPK and CVM, and Audiokinetic's packages. Only the lists are read;
 // the sound files themselves lie in them unpacked.
 #include "readers.h"
+#include "amiga.h"
 
 #include <algorithm>
 #include <array>
@@ -165,9 +166,30 @@ void addAfs(Source& file, const std::string& path, std::vector<Entry>& inside) {
     if (given.empty() || !std::all_of(given.begin(), given.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x20; })) given.clear();
     return given;
   };
+  // Sega's sequences without a name (the Dreamcast games of KID: Memories Off, Never 7, Ever 17) have their instruments in the
+  // file before them: both get the sequence's number, as if they were called alike.
+  std::map<uint32_t, std::string> songs;
+  if (names.empty() && count < 2000) {
+    uint32_t bank = 0;
+    bool waits = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint8_t mark[4];
+      const int64_t at = le32(table.data() + i * 8), size = le32(table.data() + i * 8 + 4);
+      if (at == 0 || size < 0x20 || at + size > file.size() || !file.read(at, mark, 4)) continue;
+      if (!std::memcmp(mark, "SMPB", 4)) bank = i, waits = true;
+      if (std::memcmp(mark, "SMSB", 4) || !waits) continue;
+      char number[16];
+      std::snprintf(number, sizeof number, "%05u", i);
+      songs[i] = std::string(number) + ".msb", songs[bank] = std::string(number) + ".mpb", waits = false;
+    }
+  }
   std::map<std::string, int> uses;
   for (uint32_t i = 0; i < count; ++i) {
     const int64_t at = le32(table.data() + i * 8), size = le32(table.data() + i * 8 + 4);
+    if (const auto song = songs.find(i); song != songs.end()) {
+      inside.push_back({path + "/" + song->second, at, size});
+      continue;
+    }
     if (at == 0 || size < 0x800 || at + size > file.size()) continue;
     char number[16];
     std::snprintf(number, sizeof number, "%05u", i);
@@ -645,15 +667,525 @@ void addVolume(Source& file, const std::string& path, std::vector<Entry>& inside
   }
 }
 
+// Another Japanese studio's (Yukigatari, Fragrance Tale): the files stand one behind another in an .ARC, each packed by itself (the
+// more often a byte occurs, the fewer bits it has; the bits of every byte are used from the lowest up), and the .BIN of the same name
+// lists them: "LSDARC V.100", how many, then for each whether it is packed, its place, both its sizes and its name.
+struct Lsd {
+  int64_t at = 0, packed = 0, size = 0;
+  bool isPacked = false;
+};
+std::vector<uint8_t> unLsd(Source& file, const Lsd& member, size_t most) {
+  if (!member.isPacked) {
+    std::vector<uint8_t> out(std::min(most, size_t(member.size)));
+    if (!file.read(member.at, out.data(), out.size())) out.clear();
+    return out;
+  }
+  std::vector<uint8_t> b(size_t(std::min<int64_t>(member.packed, int64_t(most) * 4 + 1100)));
+  if (b.size() < 300 || !file.read(member.at, b.data(), b.size()) || std::memcmp(b.data(), "LSD\x1ANH", 6)) return {};
+  const size_t size = std::min<size_t>(most, le32(b.data() + 6));
+  // (Two numbers for each step of the walk: the next step, or -1 - the byte.)
+  std::vector<std::array<int, 2>> steps(1, {0, 0});
+  size_t at = 14;
+  for (int value = 0; value < 256; ++value) {
+    if (at + 4 > b.size()) return {};
+    const int bits = b[at++];
+    if (!bits) continue;
+    const int bytes = bits < 8 ? 1 : bits < 16 ? 2 : 3;
+    if (bits > 23) return {};
+    const uint32_t code = b[at] | (bytes > 1 ? uint32_t(b[at + 1]) << 8 : 0) | (bytes > 2 ? uint32_t(b[at + 2]) << 16 : 0);
+    at += size_t(bytes);
+    int step = 0;
+    for (int i = 0; i < bits; ++i) {
+      const int side = int(code >> i & 1);
+      if (i + 1 == bits) {
+        if (steps[size_t(step)][size_t(side)]) return {};
+        steps[size_t(step)][size_t(side)] = -1 - value;
+      } else {
+        int next = steps[size_t(step)][size_t(side)];
+        if (next < 0) return {};
+        if (!next) next = int(steps.size()), steps.push_back({0, 0}), steps[size_t(step)][size_t(side)] = next;
+        step = next;
+      }
+    }
+  }
+  std::vector<uint8_t> out;
+  out.reserve(size);
+  for (int step = 0; at < b.size() && out.size() < size; ++at) {
+    for (int i = 0; i < 8 && out.size() < size; ++i) {
+      const int next = steps[size_t(step)][size_t(b[at] >> i & 1)];
+      if (!next) return out;
+      if (next < 0) out.push_back(uint8_t(-1 - next)), step = 0;
+      else step = next;
+    }
+  }
+  return out;
+}
+// (Only recordings and scores are listed; voices, thousands of them, stay where they are.)
+std::vector<std::pair<std::string, Lsd>> lsdMembers(Source& list, Source& file) {
+  std::vector<std::pair<std::string, Lsd>> out;
+  std::vector<uint8_t> b(size_t(std::min<int64_t>(list.size(), 1 << 16)));
+  if (b.size() < 32 || !list.read(0, b.data(), b.size()) || std::memcmp(b.data(), "LSDARC V.100", 12)) return out;
+  const uint32_t count = le32(b.data() + 12);
+  if (!count || count > 600) return out;
+  size_t at = 16;
+  for (uint32_t i = 0; i < count && at + 17 < b.size(); ++i) {
+    Lsd m;
+    m.isPacked = le32(b.data() + at) != 0, m.at = le32(b.data() + at + 4), m.size = le32(b.data() + at + 8);
+    m.packed = le32(b.data() + at + 12);
+    const auto name = b.begin() + long(at) + 16, end = std::find(name, b.end(), 0);
+    if (end == b.end() || !liesIn(m.at, size_t(m.isPacked ? m.packed : m.size), file.size()) || m.size > (64 << 20)) return {};
+    const std::vector<uint8_t> begins = unLsd(file, m, 12);
+    // (The list rounds some sizes up; a packed file says its own.)
+    if (uint8_t own[10]; m.isPacked && file.read(m.at, own, sizeof own) && le32(own + 6) <= uint32_t(m.size)) m.size = le32(own + 6);
+    const char* kind = begins.size() < 12 ? "" : !std::memcmp(begins.data(), "RIFF", 4) && !std::memcmp(begins.data() + 8, "WAVE", 4) ? ".wav" : !std::memcmp(begins.data(), "MThd", 4) ? ".mid" : "";
+    if (*kind) out.emplace_back(std::string(name, end) + kind, m);
+    at = size_t(end - b.begin()) + 1;
+  }
+  return out;
+}
+
+// The whole game in one image (Mercurius Pretty, Dreamcast): "PACK", then only the places of its files, the highest byte first.
+// Its songs are Sega's sound bundles; what else lies there has no name either and stays where it is.
+void addPackImage(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[8];
+  if (!file.read(0, head, sizeof head)) return;
+  const int64_t first = be32(head + 4);
+  if (first < 0x40 || first > (1 << 20) || (first & 3) || first > file.size()) return;
+  std::vector<uint8_t> list(size_t(first) - 4);
+  if (!file.read(4, list.data(), list.size())) return;
+  std::vector<int64_t> places;
+  for (size_t i = 0; i + 4 <= list.size(); i += 4) {
+    const int64_t at = be32(list.data() + i);
+    if (!at) continue;
+    if (at > file.size() || (!places.empty() && at < places.back())) return;
+    places.push_back(at);
+  }
+  places.push_back(file.size());
+  for (size_t i = 0; i + 1 < places.size(); ++i) {
+    const int64_t size = places[i + 1] - places[i];
+    if (size < 0x8000 || !file.read(places[i], head, 4) || std::memcmp(head, "SMLT", 4)) continue;
+    char name[32];
+    std::snprintf(name, sizeof name, "/%05zu.mlt", i);
+    inside.push_back({path + name, places[i], size});
+  }
+}
+
+// Tenky's archives (.RQL, Hanagumi Taisen Columns 2 on the Dreamcast): how many sectors the head has, how many files there are, then
+// for each its name, sector, length in sectors and date. Every sound file has 32 bytes of its own before it.
+void addRql(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[32];
+  if (!file.read(0, head, sizeof head) || std::memcmp(head + 8, "Copyright by TENKY", 18)) return;
+  const int64_t first = int64_t(le32(head)) * 2048;
+  const uint32_t count = le32(head + 4);
+  if (!count || count > 4096 || first < 32 + int64_t(count) * 32 || first > file.size()) return;
+  std::vector<uint8_t> list(size_t(count) * 32);
+  if (!file.read(32, list.data(), list.size())) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint8_t* e = &list[size_t(i) * 32];
+    const std::string name(reinterpret_cast<const char*>(e), strnlen(reinterpret_cast<const char*>(e), 20)), low = lowerCase(name);
+    const int64_t at = first + int64_t(le32(e + 20)) * 2048, size = int64_t(le32(e + 24)) * 2048;
+    if ((!hasSuffix(low, ".msb") && !hasSuffix(low, ".mpb")) || size <= 32 || !liesIn(at, size_t(size), file.size())) continue;
+    inside.push_back({path + "/" + name, at + 32, size - 32});
+  }
+}
+
+// Kita e. White Illumination's cabinets (.CB, Dreamcast): "/CAB", "/FCB", "INFO" with twenty bytes a file (date, size, place,
+// number), then ".STR" with their names. A file begins with "ENC0" when it is kept as it is.
+void addCabinet(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[28];
+  if (!file.read(0, head, sizeof head) || std::memcmp(head, "/CAB", 4) || std::memcmp(head + 8, "/FCB", 4) || std::memcmp(head + 16, "INFO", 4)) return;
+  const uint32_t count = le32(head + 24), length = le32(head + 20);
+  if (!count || count > 5000 || length < 4 + count * 20) return;
+  std::vector<uint8_t> list(size_t(length) + 8 + size_t(count) * 64);
+  if (file.size() < 24 + int64_t(list.size()) || !file.read(24, list.data(), list.size()) || std::memcmp(&list[length], ".STR", 4)) return;
+  auto name = list.begin() + long(length) + 12;
+  for (uint32_t i = 0; i < count && name < list.end(); ++i) {
+    const auto end = std::find(name, list.end(), 0);
+    const std::string called(name, end);
+    name = end + (end != list.end());
+    const int64_t size = le32(&list[4 + size_t(i) * 20 + 8]), at = le32(&list[4 + size_t(i) * 20 + 12]);
+    uint8_t h[12];
+    if (size < 0x8000 || !liesIn(at, size_t(size) + 8, file.size()) || !hasSuffix(lowerCase(called), ".wav")) continue;
+    if (file.read(at, h, sizeof h) && !std::memcmp(h, "ENC0", 4) && !std::memcmp(h + 8, "RIFF", 4)) inside.push_back({path + "/" + called, at + 8, size});
+  }
+}
+
+// Izumo's ARCDIR.BIN (Dreamcast): how many folders at 4; for each 32 bytes: name, how many files, where their list is; there
+// 32 bytes a file: name, size, place. What isn't used is filled with CC. Only the songs are listed.
+void addArcDir(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[32];
+  if (!file.read(0, head, sizeof head) || le32(head + 12) != 0x800 || le32(head + 16) != 0xCCCCCCCCu || le32(head + 28) != 0xCCCCCCCCu) return;
+  const uint32_t folders = le32(head + 4);
+  if (!folders || folders > 100) return;
+  const auto text = [](const uint8_t* e) { return std::string(reinterpret_cast<const char*>(e), strnlen(reinterpret_cast<const char*>(e), 24)); };
+  std::vector<uint8_t> top(size_t(folders) * 32);
+  if (!file.read(32, top.data(), top.size())) return;
+  for (uint32_t f = 0; f < folders; ++f) {
+    const uint32_t count = le32(&top[f * 32 + 24]), from = le32(&top[f * 32 + 28]);
+    const std::string folder = text(&top[f * 32]);
+    if (folder != "music") continue;
+    std::vector<uint8_t> list(size_t(std::min<uint32_t>(count, 20000)) * 32);
+    if (list.empty() || !file.read(from, list.data(), list.size())) continue;
+    for (size_t e = 0; e < list.size(); e += 32) {
+      const std::string name = text(&list[e]);
+      const int64_t size = le32(&list[e + 24]), at = le32(&list[e + 28]);
+      // (Its songs are called .wav and are the sound chip's own four bits a sample without any head.)
+      if (size >= 0x8000 && liesIn(at, size_t(size), file.size()) && hasSuffix(lowerCase(name), ".wav")) inside.push_back({path + "/" + folder + "/" + name.substr(0, name.size() - 4), at, size});
+    }
+  }
+}
+
+// The archives of the same Japanese adventures ("SARC"): the list of files is packed, the files lie behind it, each at a sector's
+// beginning. Their voices, thousands of them, stay where they are.
+void addSarc(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[32];
+  if (!file.read(0, head, sizeof head) || head[4] != 1 || head[5]) return;
+  const uint32_t count = head[6] | head[7] << 8, packed = le32(head + 8), size = le32(head + 12);
+  if (!count || count > 600 || packed > (1 << 20) || size > (1 << 20) || size < count * 12) return;
+  std::vector<uint8_t> in(packed), list;
+  if (!file.read(32, in.data(), in.size())) return;
+  std::vector<uint8_t> ring(4096);
+  size_t to = 0xFEE, i = 0;
+  const auto put = [&](uint8_t c) { list.push_back(c), ring[to] = c, to = (to + 1) & 0xFFF; };
+  while (list.size() < size && i < in.size()) {
+    const uint8_t flags = in[i++];
+    for (int k = 0; k < 8 && list.size() < size && i < in.size(); ++k) {
+      if (flags >> k & 1) { put(in[i++]); continue; }
+      if (i + 1 >= in.size()) return;
+      const size_t from = in[i] | (in[i + 1] & 0xF0) << 4, n = (in[i + 1] & 15) + 3;
+      i += 2;
+      for (size_t q = 0; q < n && list.size() < size; ++q) put(ring[(from + q) & 0xFFF]);
+    }
+  }
+  if (list.size() < size) return;
+  const int64_t data = (32 + int64_t(packed) + 2047) & ~int64_t(2047);
+  for (uint32_t n = 0; n < count; ++n) {
+    const uint8_t* e = list.data() + n * 12;
+    const uint32_t name = le32(e), at = le32(e + 4), bytes = le32(e + 8);
+    if (at >> 24 || name >= size || name + 1 + list[name] > size || !bytes) continue;  // (a folder)
+    const std::string said(reinterpret_cast<const char*>(list.data() + name + 1), strnlen(reinterpret_cast<const char*>(list.data() + name + 1), list[name]));
+    if (data + int64_t(at) * 2048 + bytes > file.size()) continue;
+    inside.push_back({path + "/" + said, data + int64_t(at) * 2048, int64_t(bytes)});
+  }
+}
+
+// The songs of some Japanese adventures on the Dreamcast (Kimi ga Nozomu Eien, Princess Holiday: BGM.ARC) are Ogg Vorbis whose
+// first page says "sneo" where the format's version (nothing) belongs; in the newer ones it also lacks the bit rates and the
+// sizes of the blocks, which are the usual ones. What a decoder has to know about the tables is missing as well: only their name
+// stands there ("S3", or one name for each table), and the game's program holds them, made ready for its own decoder. They are
+// brought back into the form every player knows, and the song gets them in front.
+uint32_t oggSum(const uint8_t* p, size_t n) {
+  uint32_t c = 0;
+  for (size_t i = 0; i < n; ++i) {
+    c ^= uint32_t(p[i]) << 24;
+    for (int k = 0; k < 8; ++k) c = c & 0x80000000u ? c << 1 ^ 0x04C11DB7u : c << 1;
+  }
+  return c;
+}
+class VorbisBits {
+public:
+  std::vector<uint8_t> out{5, 'v', 'o', 'r', 'b', 'i', 's'};
+  void put(uint32_t value, int bits) {
+    for (int i = 0; i < bits; ++i, ++at_) {
+      if (!(at_ & 7)) out.push_back(0);
+      out.back() |= uint8_t((value >> i & 1) << (at_ & 7));
+    }
+  }
+  static int bitsOf(uint32_t v) {
+    int n = 0;
+    for (; v; v >>= 1) ++n;
+    return n;
+  }
+  // A table: how long each entry's code is, and the values it stands for (in parts of 2 to the power of `parts`).
+  void book(int dimensions, const std::vector<uint8_t>& lengths, const std::vector<int>& values, int parts = 0) {
+    put(0x564342, 24), put(uint32_t(dimensions), 16), put(uint32_t(lengths.size()), 24), put(0, 1);
+    const bool gaps = std::find(lengths.begin(), lengths.end(), 0) != lengths.end();
+    put(gaps, 1);
+    for (const uint8_t l : lengths) {
+      if (gaps) put(l != 0, 1);
+      if (l) put(l - 1u, 5);
+    }
+    put(values.empty() ? 0 : 1, 4);
+    if (values.empty()) return;
+    const int least = *std::min_element(values.begin(), values.end()), most = *std::max_element(values.begin(), values.end());
+    const int bits = std::max(1, bitsOf(uint32_t(most - least)));
+    number(least, parts), number(1, parts), put(uint32_t(bits - 1), 4), put(0, 1);
+    for (const int v : values) put(uint32_t(v - least), bits);
+  }
+
+private:
+  size_t at_ = 0;
+  void number(int v, int parts) {  // (21 bits of a number and the power of two it is multiplied with)
+    uint32_t m = uint32_t(v < 0 ? -v : v);
+    int power = 788 - parts;
+    for (; m && m < 0x100000; m <<= 1) --power;
+    put(m | uint32_t(m ? power : 0) << 21 | (v < 0 ? 0x80000000u : 0), 32);
+  }
+};
+// The values an entry stands for are all made of the same few numbers, one for each place of the entry's number written with
+// as many digits as it has values.
+std::vector<int> fewValues(int dimensions, uint32_t entries, const std::vector<std::pair<uint32_t, const int16_t*>>& used) {
+  uint32_t base = 1;
+  const auto power = [&](uint32_t b) {
+    uint64_t n = 1;
+    for (int d = 0; d < dimensions; ++d) n *= b;
+    return n;
+  };
+  while (power(base + 1) <= entries) ++base;
+  std::vector<int> out(base);
+  for (const auto& [entry, values] : used) {
+    uint32_t rest = entry;
+    for (int d = 0; d < dimensions; ++d, rest /= base) out[rest % base] = values[d];
+  }
+  return out;
+}
+std::vector<uint8_t> tablesNamed(const std::vector<uint8_t>& program, const char name[3]) {
+  constexpr uint32_t kAt = 0x8C010000;
+  const size_t size = program.size() & ~size_t(3);
+  const auto word = [&](size_t at) { return at + 4 <= size ? le32(program.data() + at) : 0; };
+  const auto place = [&](uint32_t pointer, size_t bytes) -> size_t { return pointer >= kAt && !(pointer & 1) && uint64_t(pointer - kAt) + bytes <= size ? pointer - kAt : 0; };
+  for (size_t at = 0; at + 200 <= size; at += 4) {
+    const size_t said = place(word(at), 3);
+    if (!said || std::memcmp(program.data() + said, name, 3)) continue;
+    std::vector<size_t> parts;
+    for (size_t k = at + 4; parts.size() < 264; k += 4) {
+      const size_t part = place(word(k), 40);
+      if (!part) break;
+      parts.push_back(part);
+    }
+    // (Two kinds of block, two maps, two floors, two residues, the tables.)
+    if (parts.size() < 9) continue;
+    VorbisBits b;
+    b.put(uint32_t(parts.size() - 9), 8);
+    bool good = true;
+    for (size_t k = 8; k < parts.size() && good; ++k) {
+      const size_t e = parts[k];
+      const uint32_t dimensions = word(e), entries = word(e + 4), used = word(e + 8);
+      const size_t values = place(word(e + 12), size_t(used) * dimensions * 2), index = place(word(e + 20), size_t(used) * 2), lengths = place(word(e + 24), size_t(used) * 2);
+      if (!dimensions || dimensions > 16 || !entries || entries > 0x10000 || !used || used > entries || !index || !lengths) { good = false; break; }
+      std::vector<uint8_t> l(entries);
+      std::vector<std::vector<int16_t>> kept(used);
+      std::vector<std::pair<uint32_t, const int16_t*>> v;
+      for (uint32_t i = 0; i < used; ++i) {
+        const uint32_t entry = le16(program.data() + index + 2 * i), n = le16(program.data() + lengths + 2 * i);
+        if (entry >= entries || !n || n > 32) { good = false; break; }
+        l[entry] = uint8_t(n);
+        if (values) {
+          for (uint32_t d = 0; d < dimensions; ++d) kept[i].push_back(int16_t(le16(program.data() + values + 2 * (i * dimensions + d))));
+          v.emplace_back(entry, kept[i].data());
+        }
+      }
+      if (good) b.book(int(dimensions), l, v.empty() ? std::vector<int>{} : fewValues(int(dimensions), entries, v));
+    }
+    if (!good) continue;
+    b.put(0, 6), b.put(0, 16);
+    b.put(1, 6);
+    for (size_t k = 4; k < 6; ++k) {
+      const size_t f = parts[k];
+      const auto of = [&](size_t i) { return word(f + 4 * i); };
+      b.put(1, 16), b.put(of(0), 5);
+      uint32_t most = 0, posts = 0;
+      if (of(0) > 31) return {};
+      for (uint32_t i = 0; i < of(0); ++i) b.put(of(1 + i), 4), most = std::max(most, of(1 + i) & 15), posts += of(32 + (of(1 + i) & 15));
+      for (uint32_t c = 0; c <= most; ++c) {
+        b.put(of(32 + c) - 1, 3), b.put(of(48 + c), 2);
+        if (of(48 + c)) b.put(of(64 + c), 8);
+        for (uint32_t i = 0; i < 1u << (of(48 + c) & 3); ++i) b.put(of(80 + 8 * c + i) + 1, 8);
+      }
+      const int bits = VorbisBits::bitsOf(of(210) - 1);
+      b.put(of(208) - 1, 2), b.put(uint32_t(bits), 4);
+      for (uint32_t i = 0; i < posts && i < 63; ++i) b.put(of(211 + i), bits);
+    }
+    b.put(1, 6);
+    for (size_t k = 6; k < 8; ++k) {
+      const size_t r = parts[k];
+      const auto of = [&](size_t i) { return word(r + 4 * i); };
+      b.put(of(0), 16), b.put(of(1), 24), b.put(of(2), 24), b.put(of(3) - 1, 24), b.put(of(4) - 1, 6), b.put(of(5), 8);
+      uint32_t books = 0;
+      if (of(4) > 64) return {};
+      for (uint32_t i = 0; i < of(4); ++i) {
+        const uint32_t s = of(6 + i);
+        b.put(s & 7, 3), b.put(s > 7, 1);
+        if (s > 7) b.put(s >> 3, 5);
+        books += uint32_t(__builtin_popcount(s & 0xFF));
+      }
+      for (uint32_t i = 0; i < books; ++i) b.put(of(70 + i), 8);
+    }
+    b.put(1, 6);
+    for (size_t k = 2; k < 4; ++k) {
+      const size_t m = parts[k];
+      const auto of = [&](size_t i) { return word(m + 4 * i); };
+      if (of(0) != 1 || of(289) > 1) return {};
+      b.put(0, 16), b.put(0, 1), b.put(of(289), 1);
+      if (of(289)) b.put(0, 8), b.put(of(290), 1), b.put(of(546), 1);
+      b.put(0, 2), b.put(0, 8), b.put(of(257), 8), b.put(of(273), 8);
+    }
+    b.put(1, 6);
+    for (size_t k = 0; k < 2; ++k) b.put(word(parts[k]), 1), b.put(word(parts[k] + 4), 16), b.put(word(parts[k] + 8), 16), b.put(word(parts[k] + 12), 8);
+    b.put(1, 1);
+    return b.out;
+  }
+  return {};
+}
+// The older kind: each table by its own name, and in the program a list of them, with a tree to be walked bit by bit.
+std::vector<uint8_t> tablesListed(const std::vector<uint8_t>& program, const std::vector<uint8_t>& said) {
+  constexpr uint32_t kAt = 0x8C010000;
+  const size_t size = program.size() & ~size_t(3);
+  const auto place = [&](uint32_t pointer, size_t bytes) -> size_t { return pointer >= kAt && !(pointer & 1) && uint64_t(pointer - kAt) + bytes <= size ? pointer - kAt : 0; };
+  VorbisBits b;
+  size_t at = 8;
+  const int count = said[7] + 1;
+  b.put(said[7], 8);
+  for (int k = 0; k < count; ++k) {
+    const size_t end = std::find(said.begin() + long(std::min(at, said.size())), said.end(), 0) - said.begin();
+    if (end >= said.size() || end < at + 8 || std::memcmp(&said[at], "BCV", 3)) return {};
+    std::vector<uint8_t> name(said.begin() + long(at) + 2, said.begin() + long(end) + 1);
+    name[0] = 0, at = end + 1;
+    bool found = false;
+    for (auto here = program.begin(); !found && (here = std::search(here, program.end(), name.begin(), name.end())) != program.end(); ++here) {
+      const uint32_t pointer = kAt + uint32_t(here - program.begin()) + 1;
+      for (size_t e = 0; e + 36 <= size && !found; e += 4) {
+        if (le32(program.data() + e) != pointer) continue;
+        const uint32_t dimensions = le32(program.data() + e + 4), entries = le32(program.data() + e + 8);
+        if (!dimensions || dimensions > 16 || !entries || entries > 0x7FFF) continue;
+        const size_t values = place(le32(program.data() + e + 16), size_t(entries) * dimensions * 4), zero = place(le32(program.data() + e + 28), 2), one = place(le32(program.data() + e + 32), 2);
+        if (!zero || !one) continue;
+        std::vector<uint8_t> lengths(entries);
+        std::vector<std::pair<int, int>> open{{0, 0}};
+        bool good = true;
+        while (!open.empty() && good) {
+          const auto [node, depth] = open.back();
+          open.pop_back();
+          for (const size_t side : {zero, one}) {
+            const size_t w = side + 2 * size_t(node);
+            const int next = w + 2 <= size ? int16_t(le16(program.data() + w)) : 0x7FFF;
+            if (next > 0) { good = good && next < int(entries) && depth < 31 && next > node; if (good) open.emplace_back(next, depth + 1); }
+            else if (-next < int(entries)) lengths[size_t(-next)] = uint8_t(depth + 1);
+            else good = false;
+          }
+        }
+        if (!good) continue;
+        std::vector<int> few;
+        int parts = 0;
+        if (values) {
+          uint32_t base = 1;
+          const auto power = [&](uint32_t n) {
+            uint64_t all = 1;
+            for (uint32_t d = 0; d < dimensions; ++d) all *= n;
+            return all;
+          };
+          while (power(base + 1) <= entries) ++base;
+          std::vector<float> v(base);
+          for (uint32_t i = 0; i < base; ++i) std::memcpy(&v[i], program.data() + values + size_t(i) * dimensions * 4, 4);
+          const auto whole = [&] {
+            for (const float f : v) if (std::ldexp(f, parts) != std::floor(std::ldexp(f, parts))) return false;
+            return true;
+          };
+          while (parts < 12 && !whole()) ++parts;
+          for (const float f : v) {
+            if (!(std::abs(f) < 8192)) return {};
+            few.push_back(int(std::ldexp(f, parts)));
+          }
+        }
+        b.book(int(dimensions), lengths, few, parts);
+        found = true;
+      }
+    }
+    if (!found) return {};
+  }
+  for (; at < said.size(); ++at) b.put(said[at], 8);
+  return b.out;
+}
+class MendedOgg : public Source {
+public:
+  MendedOgg(std::shared_ptr<Source> file, std::vector<uint8_t> head, int64_t old) : file_(std::move(file)), head_(std::move(head)), old_(old) {}
+  int64_t size() const override { return file_->size() - old_ + int64_t(head_.size()); }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (offset < 0 || offset > size() || int64_t(length) > size() - offset) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    for (; length && offset < int64_t(head_.size()); --length) *out++ = head_[size_t(offset++)];
+    return !length || file_->read(offset - int64_t(head_.size()) + old_, out, length);
+  }
+
+private:
+  std::shared_ptr<Source> file_;
+  std::vector<uint8_t> head_;
+  int64_t old_;
+};
+bool sneoOgg(Source& file, uint8_t (&h)[58]) {
+  return file.size() >= 256 && file.read(0, h, sizeof h) && h[26] == 1 && (h[27] == 17 || h[27] == 30) && !std::memcmp(h + 28, "\1vorbissneo", 11);
+}
+std::shared_ptr<Source> mendedOgg(const std::shared_ptr<Source>& file, const std::function<std::vector<uint8_t>(const std::vector<uint8_t>&)>& tables) {
+  uint8_t h[58];
+  if (!sneoOgg(*file, h)) return file;
+  const int64_t old = 28 + h[27];
+  if (h[27] == 17) {
+    std::memset(h + 44, 0, 12);
+    h[56] = 0xB8, h[57] = 1, h[27] = 30;
+  }
+  std::memset(h + 35, 0, 4);
+  // The second page: a remark, and the tables' name in their place.
+  uint8_t page[27 + 255];
+  if (!file->read(old, page, 27) || std::memcmp(page, "OggS", 4) || !file->read(old + 27, page + 27, page[26])) return file;
+  std::vector<std::vector<uint8_t>> packets(1);
+  int64_t at = old + 27 + page[26];
+  for (int i = 0; i < page[26]; ++i) {
+    const size_t n = page[27 + i], had = packets.back().size();
+    packets.back().resize(had + n);
+    if (n && !file->read(at, packets.back().data() + had, n)) return file;
+    at += int64_t(n);
+    if (n < 255) packets.emplace_back();
+  }
+  if (packets.size() != 3 || !packets[2].empty()) return file;
+  const std::vector<uint8_t> found = tables(packets[1]);
+  if (found.empty()) return file;
+  std::vector<uint8_t> head(h, h + sizeof h), second(page, page + 26);
+  const std::vector<uint8_t>* said[2] = {&packets[0], &found};
+  size_t pieces = 0;
+  for (const auto* packet : said) pieces += packet->size() / 255 + 1;
+  if (pieces > 255) return file;
+  second.push_back(uint8_t(pieces));
+  for (const auto* packet : said) second.insert(second.end(), packet->size() / 255, 255), second.push_back(uint8_t(packet->size() % 255));
+  for (const auto* packet : said) second.insert(second.end(), packet->begin(), packet->end());
+  for (std::vector<uint8_t>* one : {&head, &second}) {
+    std::memset(one->data() + 22, 0, 4);
+    const uint32_t sum = oggSum(one->data(), one->size());
+    for (int i = 0; i < 4; ++i) (*one)[size_t(22 + i)] = uint8_t(sum >> (8 * i));
+  }
+  head.insert(head.end(), second.begin(), second.end());
+  return std::make_shared<MendedOgg>(file, std::move(head), at);
+}
+
 class Archives : public Container {
 public:
-  explicit Archives(std::unique_ptr<Container> base) : base_(std::move(base)), files_(base_->files()) {}
+  explicit Archives(std::unique_ptr<Container> base) : base_(std::move(base)), files_(base_->files()) {
+    if (const auto sign = base_->notes.find("amiga"); sign != base_->notes.end()) notes["amiga"] = sign->second;  // (what the disk is known by)
+    if (amigaCd(*base_)) notes["amigacd"] = std::make_shared<bool>(true);
+  }
   const char* format() const override { return base_->format(); }
   const std::vector<Entry>& files() const override { return files_; }
   std::shared_ptr<Source> image() override { return base_->image(); }
   std::shared_ptr<Source> open(const Entry& entry) override {
+    auto source = openAsItIs(entry);
+    return source && hasSuffix(entry.path, ".ogg") ? mendedOgg(source, [this](const std::vector<uint8_t>& said) { return tables(said); }) : source;
+  }
+  // The tables of a Dreamcast game's songs (mendedOgg), by what stands in their place.
+  std::vector<uint8_t> tables(const std::vector<uint8_t>& said) {
+    std::lock_guard lock(tablesMutex_);
+    if (const auto had = tables_.find(said); had != tables_.end()) return had->second;
+    std::vector<uint8_t>& out = tables_[said];
+    const Entry* first = find("1ST_READ.BIN");
+    auto file = first && first->size < (16 << 20) ? openAsItIs(*first) : nullptr;
+    std::vector<uint8_t> program(file ? size_t(first->size) : 0);
+    if (said.size() < 11 || std::memcmp(said.data(), "\5vorbis", 7) || program.empty() || !file->read(0, program.data(), program.size())) return out;
+    if (!std::memcmp(said.data() + 8, "BCV_", 4)) out = tablesListed(program, said);
+    else if (said.size() == 11 && !said[9]) out = tablesNamed(program, reinterpret_cast<const char*>(said.data() + 7));
+    return out;
+  }
+  std::shared_ptr<Source> openAsItIs(const Entry& entry) {
     Entry holder;
     if (entry.path == kWholeDisc) return base_->image();
+    if (entry.path.rfind(kAmigaCd, 0) == 0 && madeUp(entry.path) == std::string::npos) return amigaFile(entry.path);
     if (chipSongPath(entry.path)) {
       const Entry* parent = find(entry.path.substr(0, madeUp(entry.path)));
       const auto game = notes.find("path");
@@ -682,6 +1214,17 @@ public:
         if (sound.codec == 'g' || sound.codec == 'j') return openParts(*this, parent->path, sound);
         return !file ? nullptr : pieces.empty() ? openRaw(file, sound, right) : openJoined(file, pieces);
       }
+    }
+    if (const auto lsd = lsd_.find(entry.path); lsd != lsd_.end()) {
+      const Entry* parent = find(entry.path.substr(0, entry.path.rfind('/')));
+      auto file = parent ? open(*parent) : nullptr;
+      std::vector<uint8_t> bytes = file ? unLsd(*file, lsd->second, size_t(lsd->second.size)) : std::vector<uint8_t>();
+      // (Their recordings say two bytes more than they have.)
+      if (bytes.size() > 0x40 && !std::memcmp(&bytes[0], "RIFF", 4) && !std::memcmp(&bytes[0x26], "data", 4)) {
+        const uint32_t room = uint32_t(bytes.size() - 0x2E);
+        if (le32(&bytes[0x2A]) == room + 2) for (int i = 0; i < 4; ++i) bytes[size_t(0x2A + i)] = uint8_t(room >> (8 * i));
+      }
+      return int64_t(bytes.size()) == lsd->second.size ? std::make_shared<Bytes>(std::move(bytes)) : nullptr;
     }
     const auto zipped = zipped_.find(entry.path);
     if (zipped != zipped_.end()) {
@@ -734,6 +1277,12 @@ public:
       return &made_.emplace(path, Entry{path, 0, disc->size()}).first->second;
     }
     const size_t mark = madeUp(path);
+    if (mark == std::string::npos && path.rfind(kAmigaCd, 0) == 0 && notes.count("amigacd")) {
+      const auto bytes = const_cast<Archives*>(this)->amigaFile(path);
+      if (!bytes) return nullptr;
+      std::lock_guard lock(mutex_);
+      return &made_.emplace(path, Entry{path, 0, bytes->size()}).first->second;
+    }
     if (mark == std::string::npos) {
       std::lock_guard lock(mutex_);
       if (indexed_ != files_.size()) {
@@ -786,6 +1335,21 @@ public:
     std::lock_guard lock(mutex_);
     parents_.emplace(path, *parent);
     return &made_.emplace(path, Entry{path, int64_t(at), int64_t(size)}).first->second;
+  }
+
+  // (The last two stay: a song is opened several times while it is judged.)
+  std::shared_ptr<Source> amigaFile(const std::string& path) {
+    {
+      std::lock_guard lock(mutex_);
+      for (const auto& [name, source] : unpacked_) if (name == path) return source;
+    }
+    auto bytes = amigaCdFile(*base_, path);
+    if (bytes.empty()) return nullptr;
+    auto all = std::make_shared<Bytes>(std::move(bytes));
+    std::lock_guard lock(mutex_);
+    if (unpacked_.size() >= 2) unpacked_.erase(unpacked_.begin());
+    unpacked_.emplace_back(path, all);
+    return all;
   }
 
   // False when nothing new turned up.
@@ -864,6 +1428,28 @@ public:
         for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
         continue;
       }
+      if ((kind == "rql" || kind == "cb" || (kind == "bin" && hasSuffix(lowerCase(entry.path), "arcdir.bin"))) && entry.size > 0x1000) {
+        std::vector<Entry> inside;
+        if (auto source = open(entry)) kind == "rql" ? addRql(*source, entry.path, inside) : kind == "cb" ? addCabinet(*source, entry.path, inside) : addArcDir(*source, entry.path, inside);
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        continue;
+      }
+      if (uint8_t sign[6]; kind == "arc" && entry.size > 0x1000) {
+        auto source = open(entry);
+        if (source && source->read(0, sign, sizeof sign) && !std::memcmp(sign, "SARC\1", 6)) {
+          std::vector<Entry> inside;
+          addSarc(*source, entry.path, inside);
+          for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+          continue;
+        }
+        const Entry* names = source && (!std::memcmp(sign, "LSD\x1A", 4) || !std::memcmp(sign, "RIFF", 4)) ? find(entry.path.substr(0, entry.path.size() - 3) + "BIN") : nullptr;
+        if (auto list = names ? open(*names) : nullptr) {
+          for (const auto& [name, member] : lsdMembers(*list, *source)) {
+            if (lsd_.emplace(entry.path + "/" + name, member).second) files_.push_back({entry.path + "/" + name, 0, member.size});
+          }
+          continue;
+        }
+      }
       if ((kind == "szs" || kind == "arc" || kind == "carc" || kind == "rarc" || kind == "u8") && entry.size >= 0x40 && entry.size <= (64 << 20)) {
         // Nintendo's archives, packed (Yaz0) or not.
         auto source = open(entry);
@@ -927,6 +1513,7 @@ public:
         if (auto lines = open(*names)) addNamedFat(*lines, entry.size, entry.path, inside);
       }
       else if (std::memcmp(head, "AKPK", 4) == 0) addWwise(*source, entry.path, inside);
+      else if (kind == "img" && std::memcmp(head, "PACK", 4) == 0) addPackImage(*source, entry.path, inside);
       else if (std::memcmp(head, "PK\x03\x04", 4) == 0) {
         std::vector<ZipEntry> entries;
         if (zipEntries(*source, entries)) {
@@ -962,6 +1549,9 @@ private:
   std::set<std::pair<std::string, int64_t>> inVolumes_;
   std::vector<std::pair<std::string, std::shared_ptr<Source>>> unpacked_;
   mutable std::mutex mutex_;
+  std::map<std::string, Lsd> lsd_;
+  std::mutex tablesMutex_;
+  std::map<std::vector<uint8_t>, std::vector<uint8_t>> tables_;
   mutable std::unordered_map<std::string, size_t> index_;
   mutable size_t indexed_ = 0;
   mutable std::map<std::string, Entry> parents_, made_;

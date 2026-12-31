@@ -61,6 +61,16 @@ object Keys {
     fun famicomDisk(context: Context) = file(context, "disksys.rom")
     /** colecovision.rom, for ColecoVision games. */
     fun coleco(context: Context) = file(context, "colecovision.rom")
+    /** What the Commodore 64 has inside, for its games. */
+    fun c64(context: Context, name: String) = file(context, name)
+    /** 5200.rom, for Atari 5200 games. */
+    fun atari5200(context: Context) = file(context, "5200.rom")
+    /** ATARIXL.ROM and ATARIOSB.ROM, for the Atari 8-bit computers' games. */
+    fun atariComputer(context: Context, name: String) = file(context, name)
+    /** What the VIC-20 has inside, for its games. */
+    fun vic20(context: Context, name: String) = file(context, name)
+    /** tos.img, for Atari ST games. */
+    fun atariSt(context: Context) = file(context, "tos.img")
     /** harmonix.keys, for Rock Band and other Harmonix games. */
     fun harmonix(context: Context) = file(context, "harmonix.keys")
     /** Any file holding the Wii's common key (the reader looks for it by its checksum). */

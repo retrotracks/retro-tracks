@@ -78,6 +78,30 @@ private:
   int64_t end_ = 0;
 };
 
+// A Dreamcast disc copied to a CD-R: its files lie in the last track and name their places counted from the disc's start.
+// (What a sector holds besides them depends on its kind: see DiscJuggler below.)
+class CdrSource : public Source {
+public:
+  CdrSource(std::shared_ptr<Source> bytes, int64_t lba, int sector, int ahead) : bytes_(std::move(bytes)), lba_(lba), sector_(sector), ahead_(ahead) {}
+  int64_t size() const override { return (lba_ + bytes_->size() / sector_) * 2048; }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (!liesIn(offset, length, size())) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    while (length > 0) {
+      const int64_t lba = offset / 2048, in = lba < lba_ ? lba : lba - lba_;
+      const size_t within = size_t(offset % 2048), take = std::min<size_t>(length, 2048 - within);
+      if (!bytes_->read(in * sector_ + ahead_ + int64_t(within), out, take)) return false;
+      out += take, offset += int64_t(take), length -= take;
+    }
+    return true;
+  }
+
+private:
+  std::shared_ptr<Source> bytes_;
+  int64_t lba_;
+  int sector_, ahead_;
+};
+
 class TrackContainer : public Container {
 public:
   explicit TrackContainer(const char* format) : format_(format) {}
@@ -207,6 +231,90 @@ std::unique_ptr<Container> openTracks(const char* format, std::vector<DiscTrack>
   if (gdrom) disc->data_ = openIso9660(std::make_shared<GdromSource>(std::move(tracks)));
   // A CD-i disc says so: any file on it may hold sound sectors (see xaIndex).
   if (disc->data_ && std::strcmp(disc->data_->format(), "CD-i") == 0) disc->format_ = "CD-i";
+  if (disc->data_) for (const Entry& entry : disc->data_->files()) disc->files_.push_back(entry);
+  if (disc->files_.empty()) return nullptr;
+  return disc;
+}
+
+// DiscJuggler's .cdi: the tracks one after the other from the file's start, then the list of them; the last eight bytes say
+// which edition wrote it and where the list begins (in the newest one counted from the end).
+std::unique_ptr<Container> openDiscJuggler(std::shared_ptr<Source> image) {
+  uint8_t tail[8];
+  if (!image || image->size() < 4096 || !image->read(image->size() - 8, tail, 8)) return nullptr;
+  const uint32_t edition = le32(tail), said = le32(tail + 4);
+  if (edition < 0x80000004 || edition > 0x80000006 || !said || said >= image->size()) return nullptr;
+  const int64_t from = edition == 0x80000006 ? image->size() - int64_t(said) : int64_t(said);
+  std::vector<uint8_t> list(size_t(std::min<int64_t>(image->size() - from, 1 << 20)));
+  if (!image->read(from, list.data(), list.size())) return nullptr;
+  size_t p = 0;
+  bool whole = true;
+  const auto word = [&](size_t bytes) {
+    uint32_t v = 0;
+    if (p + bytes > list.size()) { whole = false; return v; }
+    for (size_t i = 0; i < bytes; ++i) v |= uint32_t(list[p + i]) << (8 * i);
+    p += bytes;
+    return v;
+  };
+  auto disc = std::make_unique<TrackContainer>("Disc");
+  struct Data { std::shared_ptr<Source> bytes; int64_t lba; int sector, ahead; };
+  std::vector<Data> data;
+  int64_t at = 0;
+  int number = 0;
+  static const uint8_t kMark[10] = {0, 0, 1, 0, 0, 0, 255, 255, 255, 255};
+  const uint32_t sessions = word(2);
+  if (!sessions || sessions > 99) return nullptr;
+  for (uint32_t s = 0; s < sessions && whole; ++s) {
+    const uint32_t count = word(2);
+    if (count > 99) return nullptr;
+    for (uint32_t t = 0; t < count && whole; ++t) {
+      if (word(4)) p += 8;  // (more is told from 3.00.780 on)
+      if (p + 20 > list.size() || std::memcmp(&list[p], kMark, 10) != 0 || std::memcmp(&list[p + 10], kMark, 10) != 0) return nullptr;
+      p += 24;
+      p += word(1);  // its name
+      p += 19;
+      if (word(4) == 0x80000000) p += 8;
+      p += 2;
+      const int64_t gap = word(4), length = word(4);
+      p += 6;
+      const uint32_t mode = word(4);
+      p += 12;
+      const int64_t start = word(4), total = word(4);
+      p += 16;
+      const uint32_t kind = word(4);
+      p += 29;
+      if (edition != 0x80000004) {
+        p += 5;
+        if (word(4) == 0xFFFFFFFF) p += 78;
+      }
+      static const int kSizes[] = {2048, 2336, 2352, 2368, 2448};
+      if (!whole || kind > 4 || mode > 2 || total < gap || at + total * kSizes[kind] > from) return nullptr;
+      const int sector = kSizes[kind];
+      auto bytes = slice(image, at + gap * sector, std::min(length, total - gap) * sector);
+      at += total * sector;
+      ++number;
+      if (!bytes || bytes->size() < sector) continue;
+      if (mode == 0) {
+        if (sector != 2352) continue;
+        char name[32];
+        std::snprintf(name, sizeof name, "CD-DA/Track %02d.wav", number);
+        auto wav = std::make_shared<WavSource>(bytes);
+        disc->audio_[name] = wav;
+        disc->files_.push_back({name, 0, wav->size()});
+      } else {
+        // (Ahead of the 2048 bytes: twelve to find the sector by, its place, and in the second mode eight that say what it holds.)
+        data.push_back({bytes, start + gap - 150, sector, (sector >= 2352 ? 16 : 0) + (mode == 2 && sector != 2048 ? 8 : 0)});
+      }
+    }
+    p += edition == 0x80000004 ? 12 : 13;
+  }
+  // (The last data track is the one that starts; on some discs it only points to the first, which has the files.)
+  for (auto d = data.rbegin(); d != data.rend() && !disc->data_; ++d) {
+    for (const int64_t lba : {d->lba, d->lba + 150, int64_t(0)}) {
+      disc->data_ = openIso9660(std::make_shared<CdrSource>(d->bytes, std::max<int64_t>(lba, 0), d->sector, d->ahead));
+      if (disc->data_ && !disc->data_->files().empty()) break;
+      disc->data_.reset();
+    }
+  }
   if (disc->data_) for (const Entry& entry : disc->data_->files()) disc->files_.push_back(entry);
   if (disc->files_.empty()) return nullptr;
   return disc;

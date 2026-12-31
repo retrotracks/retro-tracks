@@ -128,7 +128,41 @@ object SoundtrackPlayer {
      * A song asked for by hand is shown at once. Getting it ready to be heard can take a moment (a large set, a file on a
      * slow card), and its page, in its own console's look, used to wait for that.
      */
-    private fun ask(r: MusicEngine.Request) { asked = r; now = Now(r.song, r.album, from); refresh() }
+    private fun ask(r: MusicEngine.Request) { asked = r; now = Now(r.song, r.album, from); refresh(); settle() }
+
+    /** Songs that go to Sounds as soon as they are over, or another one begins (user, 31 Dec: nothing is interrupted). */
+    var leaving by mutableStateOf<Set<Long>>(emptySet()); private set
+
+    /** The song playing goes to Sounds once it is over; [on] false: it stays after all. */
+    fun toSounds(c: Context, song: Song, on: Boolean) {
+        app = c.applicationContext
+        leaving = if (on) leaving + song.id else leaving - song.id
+        noteLeaving()
+        if (now?.song?.id != song.id) settle()
+    }
+    private fun noteLeaving() { app?.let { prefs(it).edit().putString("to_sounds", leaving.joinToString(",")).apply() } }
+
+    /** Moves those of [leaving] that are no longer the song shown; [over]: that one too, it has ended. */
+    private fun settle(over: Boolean = false) {
+        val c = app ?: return
+        val go = leaving.filter { over || it != now?.song?.id }
+        if (go.isEmpty()) return
+        leaving = leaving - go.toSet()
+        noteLeaving()
+        synchronized(this) {
+            // They don't come round again either. (A queue is never left empty.)
+            val rest = order.filter { it !in go }
+            if (rest.isNotEmpty()) {
+                place = (place - order.take(place).count { it in go }).coerceIn(0, rest.lastIndex)
+                order = rest; listed = listed.filter { it !in go }
+            }
+        }
+        refresh(); save()
+        thread {
+            runCatching { val d = db(c); d.setKinds(go.mapNotNull { d.song(it) }, SOUND) }.onFailure { android.util.Log.w("Soundtracks", "not written: $it") }
+            main.post { Soundtracks.changed(); reread() }
+        }
+    }
 
     /** Where a request's song is in the queue now (the queue may have changed since). */
     private fun placeOf(r: MusicEngine.Request): Int =
@@ -230,11 +264,13 @@ object SoundtrackPlayer {
         begun(c)
     }
 
-    fun next() = go(1)
+    /** The next song. Paused stays paused (user, 31 Dec): it waits at its start until Play. */
+    fun next() = go(1, keep = true)
     /** Back to the start of the song, or (in its first seconds) to the one before. */
-    fun previous() { if (position > 4 && now != null) seek(0.0) else go(-1) }
+    fun previous() { if (position > 4 && now != null) seek(0.0) else go(-1, keep = true) }
 
-    private fun go(step: Int) {
+    /** [keep]: when the music is paused the other song only gets ready. */
+    private fun go(step: Int, keep: Boolean = false) {
         val c = app ?: return
         val mine = turn
         opener.execute {
@@ -257,6 +293,7 @@ object SoundtrackPlayer {
             main.post {
                 if (mine != turn) return@post
                 if (r == null) { gone(); return@post }
+                if (keep && !playing) { engine(c).ready(r); waiting = false; ask(r); save(); listener?.invoke(); return@post }
                 if (!takeFocus(c)) return@post
                 engine(c).play(r); ask(r); begun(c)
             }
@@ -340,8 +377,10 @@ object SoundtrackPlayer {
     /** Stops and puts the player away. */
     fun close() {
         // (The queue stays written down: Play on a widget goes on with it. In the app nothing is left of it.)
+        val gone = now?.song?.id in leaving
+        settle(over = true)
         save()
-        app?.let { prefs(it).edit().putBoolean("closed", true).apply() }
+        app?.let { prefs(it).edit().putBoolean("closed", true).apply { if (gone) putFloat("pos", 0f) }.apply() }
         restored = false
         turn++
         stopSound()
@@ -442,6 +481,7 @@ object SoundtrackPlayer {
         synchronized(this) { place = placeOf(r) }
         // The next one by itself: on the page at once too (what was read with it), then as the library has it now.
         if (now?.song?.id != song.id || now?.album?.id != r.album.id) { now = Now(song, r.album, from); refresh() }
+        settle()
         thread {
             val a = db(c).album(song.album) ?: return@thread
             val s = db(c).song(song.id) ?: song
@@ -461,6 +501,7 @@ object SoundtrackPlayer {
         playing = false; waiting = false
         tally(false)
         synchronized(this) { place = 0 }
+        settle(over = true)
         dropFocus(); refresh(); save(); listener?.invoke()
     }
 
@@ -501,6 +542,7 @@ object SoundtrackPlayer {
         if (!closed && p.getBoolean("closed", false)) return
         restored = true
         app = c.applicationContext
+        if (leaving.isEmpty()) leaving = p.getString("to_sounds", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }.toSet()
         val lines = runCatching { queueFile(c).takeIf { it.isFile }?.readLines() }.getOrNull() ?: listOf(p.getString("queue", "").orEmpty(), p.getString("listed", "").orEmpty())
         fun ids(line: Int) = lines.getOrNull(line).orEmpty().split(',').mapNotNull { it.toLongOrNull() }
         shuffle = p.getBoolean("shuffle", false)

@@ -62,5 +62,7 @@ private:
 
 // LZO1X, unpacked; empty when the bytes are no such stream or don't give `size` bytes.
 std::vector<uint8_t> unpackLzo(const uint8_t* packed, size_t available, size_t size);
+// Rob Northen's packing ("RNC"), both ways; `end`: the place after it. Empty when it is no such file, or damaged.
+std::vector<uint8_t> rncPlain(const uint8_t* packed, size_t available, size_t& end);
 
 } // namespace gamemusic

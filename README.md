@@ -28,23 +28,23 @@ one long list, in playlists. From the NES to the Switch.
 
 ## How Retro Tracks plays your music
 
-**Doesn't it just play the music files inside a game?** Most games have none. The app's list knows 36,373 releases with music, and they keep
+**Doesn't it just play the music files inside a game?** Most games have none. The app's list knows 40,650 releases with music, and they keep
 it in three ways:
 
-- **56% have no music files at all** (20,213 releases: NES, Super Nintendo, Genesis, Game Boy, arcade and more). The music is part of the
+- **55% have no music files at all** (22,295 releases: NES, Super Nintendo, Genesis, Game Boy, Commodore 64, arcade and more). The music is part of the
   game's program, which tells the sound chip what to do about sixty times a second. Retro Tracks starts the game on a small console of its
   own, without a picture, finds out how the game asks for a song, and plays what the sound chip is told. Every one of these games needs
   its own instructions for that, and the list has them.
-- **20% hold sheet music** (7,365 releases: Nintendo 64, Nintendo DS, Game Boy Advance, MS-DOS and more): which note, when, on which
+- **21% hold sheet music** (8,693 releases: Nintendo 64, Nintendo DS, Game Boy Advance, Amiga, MS-DOS and more): which note, when, on which
   instrument, with the instruments stored somewhere else in the game. Retro Tracks has to be the orchestra.
-- **24% hold recordings** (8,795 releases, most of them on discs), usually without a name and often buried inside huge files.
+- **24% hold recordings** (9,662 releases, most of them on discs), usually without a name and often buried inside huge files.
 
 | | In numbers |
 | ---: | :--- |
-| **766,000** | songs in the app's list |
-| **15** | small emulators, for 23 systems |
+| **811,000** | songs in the app's list |
+| **22** | small emulators, for 31 systems |
 | **About 65** | note players, one for each kind of sheet music |
-| **85** | sound formats |
+| **86** | sound formats |
 | **About 95** | games whose sound programs were disassembled and studied, one by one |
 
 **Some games took detective work.** Where a game would not give up its songs, its sound program was disassembled: turned from bare numbers back
@@ -62,55 +62,65 @@ The sound chips and most of the formats for recordings come from other free proj
 
 | System | Releases with music | Part of the program | Sheet music | Recordings |
 | --- | ---: | ---: | ---: | ---: |
-| NES | 4,032 | 4,032 | – | – |
+| NES | 4,034 | 4,034 | – | – |
 | Super Nintendo | 3,504 | 3,504 | – | – |
 | Game Boy Advance | 3,333 | 1,625 | 1,708 | – |
-| Genesis | 3,033 | 3,033 | – | – |
+| Genesis | 3,064 | 3,064 | – | – |
 | Nintendo DS | 2,671 | – | 1,968 | 703 |
-| Game Boy Color | 2,060 | 2,060 | – | – |
-| Game Boy | 1,980 | 1,980 | – | – |
-| PlayStation | 1,968 | – | 423 | 1,545 |
+| Game Boy Color | 2,074 | 2,074 | – | – |
+| Game Boy | 1,992 | 1,992 | – | – |
+| PlayStation | 1,968 | – | 427 | 1,541 |
 | PICO-8 | 1,780 | – | 1,780 | – |
 | PlayStation 2 | 1,487 | – | 73 | 1,414 |
+| Dreamcast | 1,323 | – | 325 | 998 |
+| Commodore 64 | 1,271 | 1,271 | – | – |
 | PSP | 1,125 | – | 1 | 1,124 |
-| Wii | 1,022 | – | 33 | 989 |
+| Wii | 1,027 | – | 33 | 994 |
 | Nintendo 64 | 997 | – | 956 | 41 |
-| Master System | 747 | 747 | – | – |
-| Game Gear | 702 | 702 | – | – |
+| Amiga | 912 | – | 912 | – |
+| Master System | 751 | 751 | – | – |
+| Game Gear | 703 | 703 | – | – |
 | Arcade | 622 | 622 | – | – |
 | Saturn | 611 | 155 | – | 456 |
 | Switch | 575 | – | 5 | 570 |
 | GameCube | 512 | – | 24 | 488 |
-| MSX | 451 | 451 | – | – |
+| MSX | 452 | 452 | – | – |
 | Sega CD | 447 | – | – | 447 |
 | Nintendo 3DS | 387 | – | 35 | 352 |
 | MS-DOS | 346 | – | 333 | 13 |
 | Famicom Disk System | 316 | 316 | – | – |
 | PC Engine | 289 | 289 | – | – |
+| Atari 2600 | 189 | 189 | – | – |
+| Atari ST | 185 | 185 | – | – |
 | Neo Geo | 164 | 164 | – | – |
-| Dreamcast | 141 | – | 17 | 124 |
-| SG-1000 | 112 | 112 | – | – |
+| Amiga CD32 | 121 | – | 40 | 81 |
+| WonderSwan | 118 | 118 | – | – |
+| SG-1000 | 114 | 114 | – | – |
+| ColecoVision | 110 | 110 | – | – |
+| Atari 7800 | 107 | 107 | – | – |
 | PC Engine CD | 107 | – | – | 107 |
-| WonderSwan | 102 | 102 | – | – |
+| WonderSwan Color | 99 | 99 | – | – |
+| Atari Lynx | 94 | 94 | – | – |
 | 3DO | 92 | – | – | 92 |
 | Wii U | 90 | – | 2 | 88 |
-| WonderSwan Color | 90 | 90 | – | – |
-| Amiga CD32 | 89 | – | – | 89 |
-| ColecoVision | 84 | 84 | – | – |
 | Neo Geo CD | 76 | – | – | 76 |
 | Neo Geo Pocket Color | 70 | 70 | – | – |
+| Atari Jaguar | 64 | – | 64 | – |
+| Atari 5200 | 59 | 59 | – | – |
+| Commodore VIC-20 | 49 | 49 | – | – |
 | Sega 32X | 40 | 40 | – | – |
 | CD-i | 40 | – | – | 40 |
 | Virtual Boy | 21 | 21 | – | – |
 | Xbox | 18 | – | – | 18 |
 | Xbox 360 | 11 | – | – | 11 |
+| Atari 8-bit computers | 10 | 10 | – | – |
 | Neo Geo Pocket | 9 | 9 | – | – |
 | PlayStation 3 | 8 | – | – | 8 |
 | Nintendo 64DD | 7 | – | 7 | – |
 | SuperGrafx | 5 | 5 | – | – |
-| **All** | **36,373** | **20,213** | **7,365** | **8,795** |
+| **All** | **40,650** | **22,295** | **8,693** | **9,662** |
 
-A release is counted by what most of its songs are. About 1,100 mix two kinds. (Version 0.8.4)
+A release is counted by what most of its songs are. About 1,400 mix two kinds. (Version 0.8.5)
 
 </details>
 
@@ -129,9 +139,12 @@ A release is counted by what most of its songs are. About 1,100 mix two kinds. (
 | PlayStation | 5 | 14 | 6 | – |
 | PICO-8 | 1 | 1 | – | – |
 | PlayStation 2 | 9 | 3 | 27 | – |
+| Dreamcast | 3 | 3 | 17 | – |
+| Commodore 64 | 1 | – | – | whole computer and its cassette drive |
 | PSP | 6 | 1 | 14 | – |
 | Wii | 2 | 2 | 34 | – |
 | Nintendo 64 | 31 | 13 | 2 | – |
+| Amiga | 0 | 7 | – | – |
 | Master System | 1 | – | – | whole console |
 | Game Gear | 1 | – | – | whole console |
 | Arcade | 1 | – | – | sound half of 391 boards, 19 sound chips |
@@ -144,23 +157,30 @@ A release is counted by what most of its songs are. About 1,100 mix two kinds. (
 | MS-DOS | 3 | 19 | 4 | – |
 | Famicom Disk System | 1 | – | – | console and disk drive |
 | PC Engine | 1 | – | – | whole console |
+| Atari 2600 | 2 | – | – | whole console, 12 kinds of cartridge |
+| Atari ST | 1 | – | – | whole computer and its disk drive |
 | Neo Geo | 1 | – | – | sound half |
-| Dreamcast | 3 | 3 | 11 | – |
-| SG-1000 | 1 | – | – | whole console |
-| PC Engine CD | 1 | – | 1 | – |
+| Amiga CD32 | 1 | – | 1 | – |
 | WonderSwan | 1 | – | – | whole console |
+| SG-1000 | 1 | – | – | whole console |
+| ColecoVision | 1 | – | – | whole console |
+| Atari 7800 | 1 | – | – | whole console, 7 kinds of cartridge |
+| PC Engine CD | 1 | – | 1 | – |
+| WonderSwan Color | 1 | – | – | whole console |
+| Atari Lynx | 1 | – | – | whole console |
 | 3DO | 1 | – | 6 | – |
 | Wii U | 2 | 1 | 16 | – |
-| WonderSwan Color | 1 | – | – | whole console |
-| Amiga CD32 | 1 | – | 1 | – |
-| ColecoVision | 1 | – | – | whole console |
 | Neo Geo CD | 1 | – | 1 | – |
 | Neo Geo Pocket Color | 1 | – | – | both processors |
+| Atari Jaguar | 0 | 1 | – | – |
+| Atari 5200 | 1 | – | – | whole console |
+| Commodore VIC-20 | 1 | – | – | whole computer |
 | Sega 32X | 1 | – | – | Genesis plus the 32X's two processors |
 | CD-i | 1 | – | 2 | – |
 | Virtual Boy | 1 | – | – | whole console |
 | Xbox | 2 | – | 6 | – |
 | Xbox 360 | 2 | – | 7 | – |
+| Atari 8-bit computers | 1 | – | – | whole computer and its disk drive |
 | Neo Geo Pocket | 1 | – | – | both processors |
 | PlayStation 3 | 2 | – | 4 | – |
 | Nintendo 64DD | 1 | 1 | – | – |
@@ -373,26 +393,28 @@ Under **Settings → Your files**:
 ### Updates that keep everything
 
 Settings, **Check for updates** shows whether there is a newer app or music database, fetches either one with a tap, and lists what
-changed in a few lines. The first time, Android asks whether Retro Tracks may install apps. After an update, **Rescan Updated Games** scans only the games whose music changed since you scanned them.
+changed in a few lines. When something new is there, the app asks once as it opens: **Update** goes to that page, **Skip** leaves you in peace
+until the version after it. A switch in Settings turns the question off. The first time, Android asks whether Retro Tracks may install apps. After an update, **Rescan Updated Games** scans only the games whose music changed since you scanned them.
 
 The app keeps a **scan tracker**: what it found, with which version, and your favourites, playlists and song names. An update never
 loses scans of your own that the database doesn't have. A copy lies in the folder `Retro Tracks`, so even a new install finds them again.
 
 ## What it can read
 
-46 systems, from the NES to the Switch, and MS-DOS as an experiment. The app comes with a list of about 36,000 releases and where their music lies, so those are read in seconds. Other
-games are searched, which takes a little longer.
+46 systems, from the NES to the Switch, and 11 as an experiment: MS-DOS, Commodore 64 (cassettes and cartridges), Amiga, VIC-20,
+Atari 2600, 5200, 7800, Lynx, Jaguar, ST and 8-bit computers. The app comes with a list of about 40,000 releases and where their music
+lies, so those are read in seconds. Other games are searched, which takes a little longer.
 
 <details>
 <summary>All systems, with how many releases have music</summary>
 
 | Console | Releases tried | With music |
 | --- | ---: | ---: |
-| Nintendo Entertainment System | 5,981 | 4,032 |
+| Nintendo Entertainment System | 5,981 | 4,034 |
 | Famicom Disk System | 387 | 316 |
 | Super Nintendo | 3,907 | 3,504 |
-| Game Boy | 2,199 | 1,980 |
-| Game Boy Color | 2,614 | 2,060 |
+| Game Boy | 2,199 | 1,992 |
+| Game Boy Color | 2,614 | 2,074 |
 | Game Boy Advance | 3,832 | 3,333 |
 | Virtual Boy | 22 | 21 |
 | Nintendo 64 | 1,296 | 997 |
@@ -400,21 +422,21 @@ games are searched, which takes a little longer.
 | Nintendo DS | 3,030 | 2,671 |
 | Nintendo 3DS | 440 | 387 |
 | GameCube | 669 | 512 |
-| Wii | 1,355 | 1,022 |
+| Wii | 1,355 | 1,027 |
 | Wii U | 113 | 90 |
 | Nintendo Switch | 1,080 | 575 |
 | PlayStation | 2,158 | 1,968 |
 | PlayStation Portable | 1,285 | 1,125 |
 | PlayStation 2 | 1,647 | 1,487 |
 | PlayStation 3 | 10 | 8 |
-| SG-1000 | 188 | 112 |
-| Master System | 1,025 | 747 |
-| Game Gear | 800 | 702 |
-| Genesis / Mega Drive | 3,574 | 3,033 |
+| SG-1000 | 188 | 114 |
+| Master System | 1,025 | 751 |
+| Game Gear | 800 | 703 |
+| Genesis / Mega Drive | 3,587 | 3,064 |
 | Sega CD / Mega-CD | 506 | 447 |
 | Sega 32X | 50 | 40 |
 | Sega Saturn | 650 | 611 |
-| Dreamcast | 147 | 141 |
+| Dreamcast | 1,379 | 1,323 |
 | Xbox | 21 | 18 |
 | Xbox 360 | 18 | 11 |
 | PC Engine / TurboGrafx-16 | 297 | 289 |
@@ -425,12 +447,22 @@ games are searched, which takes a little longer.
 | Neo Geo CD | 77 | 76 |
 | Neo Geo Pocket | 9 | 9 |
 | Neo Geo Pocket Color | 73 | 70 |
-| WonderSwan | 120 | 102 |
-| WonderSwan Color | 106 | 90 |
-| ColecoVision | 139 | 84 |
-| Amiga CD32 | 154 | 89 |
+| WonderSwan | 138 | 118 |
+| WonderSwan Color | 117 | 99 |
+| Atari 2600 | 837 | 189 |
+| Atari 5200 | 117 | 59 |
+| Atari 7800 | 228 | 107 |
+| Atari Lynx | 114 | 94 |
+| Atari Jaguar | 264 | 64 |
+| Atari 8-bit computers | 33 | 10 |
+| Atari ST | 321 | 185 |
+| ColecoVision | 185 | 110 |
+| Commodore Amiga | 6,262 | 912 |
+| Amiga CD32 | 154 | 121 |
 | Commodore CDTV | 4 | 0 |
-| MSX and MSX2 | 682 | 451 |
+| Commodore 64 | 2,120 | 1,271 |
+| Commodore VIC-20 | 232 | 49 |
+| MSX and MSX2 | 682 | 452 |
 | MS-DOS | 1,745 | 346 |
 | Philips CD-i | 54 | 40 |
 | 3DO | 196 | 92 |
@@ -447,6 +479,8 @@ The app contains **no games, no music, no console keys and no system files**, an
 - Android 11 or newer.
 - Your own games, in folders named after their consoles (`gba`, `N64`, `PlayStation 2`...). Any folder can be matched by hand.
 - For Nintendo Switch: `prod.keys` from your own console. For Famicom Disk System: `disksys.rom`. For ColecoVision: `colecovision.rom`. For Rock Band: `harmonix.keys`.
+- For the computers and one Atari console, their system files: Commodore 64 `c64-kernal.bin` and `c64-basic.bin`, VIC-20 `vic20-kernal.bin` and
+  `vic20-basic.bin`, Atari ST `tos.img` (TOS 1.02), Atari 8-bit `ATARIXL.ROM`, Atari 5200 `5200.rom`.
 - For Wii: an installed Dolphin emulator (the app looks for the common key in it), or a file with the key.
 
 Import them in Settings, Keys, or put them into `keys` in the `Retro Tracks` folder yourself. The app never sends them anywhere.
@@ -473,7 +507,7 @@ parcel and the time, not the internet address it came from. (Cloudflare itself s
 |---|---|---|
 | A game's title, to libretro's and GitHub's servers, for its box art | when a game is shown | Automatic box art (on) |
 | File name, size and checksum, to ScreenScraper | when you press Scrape | |
-| A look for newer versions, at this project's page | when you open Check for updates | |
+| A look for newer versions, at this project's page | when the app opens, and when you open Check for updates | Check when the app opens (on) |
 | What your scans found, to this project's mailbox at Cloudflare | after a scan, on Wi-Fi | Share my scans (off) |
 
 ## Reporting

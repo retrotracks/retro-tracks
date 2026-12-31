@@ -93,9 +93,9 @@
 	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 46
 	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 47
 	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 48
-	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 49
-	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 4A
-	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 4B
+	{0x31, 0x03, &VGMPlayer::Cmd_Ofs8_Data8},           // 49 SID register write (added for Retro Tracks)
+	{0x30, 0x03, &VGMPlayer::Cmd_Ofs8_Data8},           // 4A TIA register write (added for Retro Tracks)
+	{0x32, 0x03, &VGMPlayer::Cmd_Ofs8_Data8},           // 4B VIC-20 register write (added for Retro Tracks)
 	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 4C
 	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 4D
 	{0xFF, 0x03, &VGMPlayer::Cmd_unknown},              // 4E
