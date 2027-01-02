@@ -112,6 +112,8 @@ public:
   }
   bool resting() const override { return s.pc == kRest; }
   void still(bool on) override { still_ = on; }
+  void sit(int hands, int) override { hands_ = hands; }
+  int hands() const override { return hands_; }
   double pace() const override { return timerPace(); }
   bool flags(int value) override {
     if (value >= 0) s.p = uint8_t((s.p & ~0x82) | (value & 0x80) | (value & 0xFF ? 0 : 2));
@@ -256,6 +258,7 @@ private:
   size_t pages_ = 1;
   uint16_t page_[128] = {};
   bool good_ = false, big_ = false, kept_ = false, still_ = false;
+  int hands_ = 0;
   std::vector<ChipWrite> writes_;
   Core s;
 
@@ -327,7 +330,7 @@ private:
   void press() {
     // Nobody is there at first; then somebody presses Run and I, and waits a moment in between.
     s.pad = 0;
-    if (s.frame > 700) {
+    if (s.frame > 700 && hands_ != kNobody) {
       const uint32_t t = (s.frame - 700) % 240;
       if (t < 8) s.pad = 0x08;
       else if (t >= 120 && t < 128) s.pad = 0x01;

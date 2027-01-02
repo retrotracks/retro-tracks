@@ -407,6 +407,7 @@ private:
   }
   void press() {
     s.keys = 0, s.side = 0;
+    if (hands_ == kNobody) return;
     if (hands_) {
       const uint64_t every = hands_ & 1 ? 45 : 90;
       if (s.frame < 240 || s.frame % every >= 8) return;

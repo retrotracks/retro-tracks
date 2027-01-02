@@ -32,6 +32,9 @@ work of many others. What follows is in the app, with its licence and what was c
   kept in Mednafen and **Beetle NeoPop** (https://github.com/libretro/beetle-ngp-libretro). The player is ours.
 - PICO-8 carts: how the console turns its patterns into sound was learned from **zepto8** (https://github.com/samhocevar/zepto8,
   WTFPL, Sam Hocevar) and **FAKE-08** (https://github.com/jtothebell/fake-08, MIT). The player is ours.
+- Arduboy: how its games write down their tunes was learned from **ArduboyPlaytune** (MIT, Chris J. Martinez, Kevin Bates, Josh
+  Goebel, Scott Allen), which is based on **arduino-playtune** (https://github.com/LenShustek/arduino-playtune, Len Shustek), and
+  **ArduboyTones** (https://github.com/MLXXXp/ArduboyTones, MIT). The reader is ours.
 - **libchdr** (https://github.com/rtissera/libchdr), BSD-3-Clause, with **zstd** (BSD), **miniz** (MIT) and the **LZMA SDK**
   (public domain): CHD discs.
 - **mpg123**, LGPL 2.1, **Ogg** and **Vorbis**, BSD: MP3 and Ogg Vorbis.

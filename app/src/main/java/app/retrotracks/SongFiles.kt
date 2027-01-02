@@ -147,7 +147,7 @@ object SongFiles {
                     !stop
                 }
                 r.onSuccess { if (it) { done++; job.done("${s.id}") } }
-                    .onFailure { failed++; if (lacks == null) lacks = db.album(s.album)?.let { a -> Soundtracks.lacks(app, a.system) }; android.util.Log.w("SongFiles", "${s.title}: $it"); job.failed("${s.id}", it.message) }
+                    .onFailure { failed++; if (lacks == null) lacks = db.album(s.album)?.let { a -> Soundtracks.lacks(app, a.system, s.file) }; android.util.Log.w("SongFiles", "${s.title}: $it"); job.failed("${s.id}", it.message) }
             }
             // Other music players find them at once.
             if (made.isNotEmpty()) MediaScannerConnection.scanFile(app, made.toTypedArray(), null, null)

@@ -83,9 +83,12 @@ protected:
     return h << 16 | fetch();
   }
   void jump(uint32_t to) {
+    // (To an odd address: what is put down then is the place of the last word it had fetched.)
+    const uint32_t was = std::max(opAt_ + 2, s.pc - 2);
     s.pc = to & 0xFFFFFF, away_ = true;
     if (s.pc == kRest) return;
     s.ir = word(s.pc);
+    if (bad_ && (to & 1)) s.pc = was;
     if (!bad_) s.irc = word(s.pc + 2);
   }
   void push16(uint16_t v) { s.a[7] -= 2, ww(s.a[7], v, true); }
@@ -320,7 +323,7 @@ protected:
     const int vector = bad_;
     const uint32_t at = badAt_;
     const uint16_t old = s.sr, what = uint16_t((badReads_ ? 0x10 : 0) | (old & fS ? 5 : 1));
-    bad_ = 0;
+    bad_ = 0, off_ = true;  // (no trace after it either: it was broken off)
     own().excepted(vector, at);
     setSR(uint16_t((s.sr | fS) & ~0x8000));
     push32(s.pc), push16(old), push16(s.now), push32(at), push16(what);

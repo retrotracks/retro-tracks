@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -401,6 +402,9 @@ object Visualizers {
     fun setFps(c: Context, v: Int) = p(c).edit().putInt("viz_fps", v).apply()
     fun videoInCycle(c: Context) = p(c).getBoolean("viz_video", true)
     fun setVideoInCycle(c: Context, v: Boolean) = p(c).edit().putBoolean("viz_video", v).apply()
+    /** Videos without the black bars recorded in them and without black around them ([VideoShape]), box art without its frame: the page's background shows there. */
+    fun hideBars(c: Context) = p(c).getBoolean("viz_bars", false)
+    fun setHideBars(c: Context, v: Boolean) = p(c).edit().putBoolean("viz_bars", v).apply()
 
     /** The one that fits a console's music, for Match the console. */
     fun forConsole(system: String): String? = when (system) {
@@ -516,8 +520,9 @@ fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus
     // What this game has. Until that is read (a moment, at a new game) the picture stays what it was.
     val has by produceState<GamePictures?>(null, album.id) {
         value = withContext(Dispatchers.IO) {
-            GamePictures(album.id, runCatching { SoundtrackArt.file(c, album) }.getOrNull() != null,
-                if (Visualizers.videoInCycle(c)) Visualizers.videoOf(c, album) else null)
+            val v = if (Visualizers.videoInCycle(c)) Visualizers.videoOf(c, album) else null
+            GamePictures(album.id, runCatching { SoundtrackArt.file(c, album) }.getOrNull() != null, v,
+                if (Visualizers.hideBars(c)) v?.let { VideoShape.of(it) } else null)
         }
     }
     val video = has?.takeIf { it.album == album.id }?.video
@@ -581,8 +586,11 @@ fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus
         when (shown) {
             Visualizers.Show.COVER -> cover()
             Visualizers.Show.VISUALIZER -> VisualizerView(vizId, album, Modifier.fillMaxSize())
-            Visualizers.Show.VIDEO -> Box(Modifier.fillMaxSize().background(Color.Black)) {
-                video?.let { ScaledVideo(it, VideoFit.FIT, sound = false, modifier = Modifier.fillMaxSize()) }
+            // (With Hide black bars: as large as its picture allows, without black around it. Its place keeps its size, so nothing else moves.)
+            Visualizers.Show.VIDEO -> video?.let { v ->
+                val s = has?.shape
+                if (s != null) ScaledVideo(v, VideoFit.STRETCH, sound = false, modifier = Modifier.align(Alignment.Center).aspectRatio(s.ratio).clip(shape), cut = s.cut)
+                else Box(Modifier.fillMaxSize().background(Color.Black)) { ScaledVideo(v, VideoFit.FIT, sound = false, modifier = Modifier.fillMaxSize()) }
             }
         }
         PictureLabel(if (bySong && shown != Visualizers.Show.VISUALIZER) 0 else label, shown, vizId, videoOk, ::change)
@@ -590,7 +598,7 @@ fun NowPlayingPicture(album: Soundtrack, songId: Long, modifier: Modifier, focus
 }
 
 /** What a game has for the picture on Now playing. */
-private class GamePictures(val album: Long, val art: Boolean, val video: String?)
+private class GamePictures(val album: Long, val art: Boolean, val video: String?, val shape: VideoShape?)
 
 /** The name and the dots, shown for two seconds after a change. */
 @Composable
@@ -685,6 +693,7 @@ fun VisualizerSettingsScreen(shell: Shell) {
     var crt by remember { mutableStateOf(Visualizers.crt(c)) }
     var fps by remember { mutableIntStateOf(Visualizers.fps(c)) }
     var video by remember { mutableStateOf(Visualizers.videoInCycle(c)) }
+    var bars by remember { mutableStateOf(Visualizers.hideBars(c)) }
     val switch = listOf("off" to tr("Off"), "on" to tr("On"))
     fun onOff(v: Boolean) = if (v) "on" else "off"
     Column(Modifier.fillMaxSize()) {
@@ -710,6 +719,12 @@ fun VisualizerSettingsScreen(shell: Shell) {
                 ChoiceRow(tr("Game videos"), switch, onOff(video), default = "on", inset = false,
                     note = tr("Without its sound. Scrape games gets the videos.")) {
                     video = it == "on"; Visualizers.setVideoInCycle(c, video)
+                }
+            }
+            item {
+                ChoiceRow(tr("Hide black bars"), switch, onOff(bars), default = "off", inset = false,
+                    note = tr("Videos and box art without a frame.")) {
+                    bars = it == "on"; Visualizers.setHideBars(c, bars)
                 }
             }
             item {

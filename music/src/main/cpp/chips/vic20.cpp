@@ -292,6 +292,7 @@ private:
     constexpr uint8_t kFire = 64;
     static const uint8_t row[] = {39, kFire, 39, 32, kFire, 39, 0, 15, kFire, 47, 39, 55, kFire, 63, 11, 13, kFire, 56, 41, kFire};  // F1, F1, space, F1, 1, return, F3, F1, F5, F7, Y, P, 2, S
     uint8_t now = 0xFF;
+    if (hands_ == kNobody) return;
     if (hands_) {
       const uint32_t every = hands_ & 1 ? 45 : 90;
       if (s.frame < 420) return;

@@ -2433,10 +2433,16 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
   if (tunes >= 2) return finds;
   std::vector<Heard> own;
   for (const Had& h : had) if (h.heard.last > 6) own.push_back(h.heard);
+  // (And the one song that was found on an Amiga: the game begins it too.)
+  for (size_t k = 0; k < finds.recipes.size() && m.breath() > 1; ++k) for (const ChipSong& song : finds.songs[k]) {
+    if (!song.music || !search.ready(finds.recipes[k])) continue;
+    search.warm.resize(1), m.keep(search.warm[0]);
+    own.push_back(search.listen(finds.recipes[k], song.number, 12));
+  }
   uint64_t before = 0, done = 0;
   size_t tried = 0;
   for (size_t i = 0; i + 4 < heard.size() && own.size() < 8 && tried < 24; ++i) {
-    const bool begins = !before || heard[i] - before > uint64_t(0.35 * second);
+    const bool begins = !before || heard[i] - before > uint64_t(m.breath() * second);
     before = heard[i];
     if (!begins || heard[i] < done || !more()) continue;
     ++tried;
@@ -2457,6 +2463,15 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     if (at < uint64_t(gap * 1.5)) { why("before the player"); continue; }
     m.run(at - uint64_t(gap * 0.9), &light);
     settle(light);
+    // (On an Amiga the song may begin in the player's very first turn, or the first after a pause: then right before that.)
+    if (m.breath() > 1 && !m.lost() && m.clock() >= note) {
+      m.power();
+      light.fresh();
+      m.run(at - uint64_t(gap * 0.9), &light);
+      const auto busy = [&] { return std::any_of(light.stack.begin(), light.stack.end(), [](const CallFrame& f) { return f.interrupt; }); };
+      // (Some programs never go back from an interrupt the ordinary way: then it is as good as over.)
+      while (m.clock() < at - uint64_t(gap * 0.3) && !m.lost() && busy()) m.run(m.clock() + 1, &light);
+    }
     if (m.lost() || (m.clock() >= note && !already)) { why("too late"); continue; }
     ChipRecipe r = base;
     r.warm = m.clock(), r.where = 0, r.quiet = -1;
@@ -2470,7 +2485,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
     whole.still = false, whole.every = 0, whole.once = true;
     const Heard real = search.listen(whole, 0, 12, 1);
     // (What a loaded Commodore 64 game plays may be slow: The Last Ninja waits for four seconds between two notes.)
-    const double pause = already ? 5 : 1.2;
+    const double pause = already ? 5 : m.breath() > 1 ? 4 : 1.2;
     size_t last = i;
     while (last + 1 < heard.size() && heard[last + 1] - heard[last] < uint64_t(pause * second)) ++last;
     const double length = double(heard[last] - r.warm) / second;
@@ -2503,7 +2518,7 @@ static ChipFinds chipSearchIn(ChipMachine& m, Watch watch, const uint32_t player
         s.seconds = std::clamp(double(last_ - from) / second + 1, s.seconds, 180.0);
       }
     }
-    own.push_back(h), done = note + uint64_t(4 * second);
+    own.push_back(h), done = m.breath() > 1 ? std::max(heard[last], note + uint64_t(4 * second)) : note + uint64_t(4 * second);
     finds.recipes.push_back(r), finds.songs.push_back({s});
     tell("begun by the game at " + std::to_string(double(note) / second).substr(0, 5) + " s" + (r.free() ? ", only with the rest of it" : r.still ? "" : ", with its interrupts"));
   }

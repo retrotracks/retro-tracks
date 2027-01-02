@@ -67,7 +67,7 @@ struct JKeyRegion {
 
 struct JInstrument {
   bool drums = false;
-  double volume = 1, pitch = 1;
+  double volume = 1, pitch = 1, pace = 1;  // pace: how fast its envelopes run
   std::vector<JKeyRegion> keys;  // drums: one per key, by key
   std::vector<JEnvPoint> attack, release;
 };
@@ -92,6 +92,7 @@ public:
   std::vector<JWsys> systems;
   std::vector<JSong> songs;
   std::string seqFile;
+  bool later = false;  // the later library's commands (its set-up is a ".baa")
   std::shared_ptr<Source> seqs;
   std::mutex lock;
 
@@ -135,6 +136,7 @@ public:
 
   // The later layout ("AA_<" ... ">_AA"): tagged pieces, the songs kept as files of their own beside it.
   bool parseBaa(const std::vector<uint8_t>& d) {
+    later = true;
     size_t at = 4;
     int wsysListed = 0, bankListed = 0;
     auto sized = [&](uint32_t off) -> uint32_t {
@@ -226,6 +228,8 @@ public:
 private:
   std::map<std::string, std::shared_ptr<Source>> awFiles;
 
+  static double pace(double v) { return v > 0.01 && v < 100 ? v : 1; }
+
   static std::vector<JEnvPoint> envelope(const std::vector<uint8_t>& d, size_t base, size_t size, uint32_t off, bool zero = false) {
     std::vector<JEnvPoint> out;
     if ((off == 0 && !zero) || off >= size) return out;
@@ -292,9 +296,11 @@ private:
       if (std::memcmp(&d[p], "Inst", 4) == 0) {
         const uint32_t oscs = std::min<uint32_t>(u32(p + 4), 8);
         if (oscs > 0 && osct && envt) {
-          const uint32_t first = u32(p + 8);
-          const size_t o = osct + 4 + size_t(first) * 0x1C;
-          if (first < u32(osct) && o + 0x1C <= end) {
+          for (uint32_t k = 0; k < oscs && inst->attack.empty() && inst->release.empty(); ++k) {
+            const uint32_t which = u32(p + 8 + size_t(k) * 4);
+            const size_t o = osct + 4 + size_t(which) * 0x1C;
+            if (which >= u32(osct) || o + 0x1C > end || d[o + 4] != 0) continue;
+            inst->pace = pace(bef(&d[o + 8]));
             inst->attack = envelope(d, envt, envtSize, u32(o + 0x0C), true);
             inst->release = envelope(d, envt, envtSize, u32(o + 0x10), true);
           }
@@ -350,8 +356,10 @@ private:
       auto inst = std::make_shared<JInstrument>();
       if (std::memcmp(p, "INST", 4) == 0) {
         inst->pitch = bef(p + 8), inst->volume = bef(p + 12);
-        const size_t osc = be32(p + 0x10);
-        if (osc && osc + 0x18 <= size) {
+        for (size_t k = 0; k < 2 && inst->attack.empty() && inst->release.empty(); ++k) {
+          const size_t osc = be32(p + 0x10 + k * 4);
+          if (!osc || osc + 0x18 > size || d[base + osc] != 0) continue;
+          inst->pace = pace(bef(&d[base + osc + 4]));
           inst->attack = envelope(d, base, size, be32(&d[base + osc + 8]));
           inst->release = envelope(d, base, size, be32(&d[base + osc + 12]));
         }
@@ -593,8 +601,32 @@ std::vector<JaiSequence> jaiSequences(JaiArchive& archive) {
 namespace {
 
 constexpr int kVoices = 64;
-constexpr int kTracks = 48;
-constexpr double kEnvStep = 0.005;  // seconds per step of an envelope (a guess the songs agree with)
+constexpr int kTracks = 64;
+constexpr double kEnvStep = 0.002;  // seconds per step of an envelope, and loudness squared: Twilight Princess holds two songs both as notes and recorded, and they agree best like this
+
+// The console's own tones, asked for by programs 240 and up: a square, a saw, a narrow square, a sine, a triangle.
+// Sixty-four steps are one wave; middle C sounds an octave higher than its name (The Legend of Zelda's tune in the
+// Collector's Edition is written with the NES game's notes and then set an octave lower as a whole).
+constexpr double kToneRate = 2 * 16736.016;
+std::shared_ptr<std::vector<int16_t>> tone(int kind) {
+  static std::mutex lock;
+  static std::map<int, std::shared_ptr<std::vector<int16_t>>> made;
+  std::lock_guard<std::mutex> hold(lock);
+  auto& w = made[kind];
+  if (w) return w;
+  if (kind != 0 && kind != 1 && kind != 3 && kind != 4 && kind != 7) return nullptr;
+  auto x = std::make_shared<std::vector<int16_t>>(64);
+  for (int i = 0; i < 64; ++i) {
+    double v = 0;
+    if (kind == 0) v = i < 32 ? 0.5 : -0.5;
+    else if (kind == 1) v = (i - 32) / 64.0;
+    else if (kind == 3) v = i < 16 ? 0.5 : -0.5;
+    else if (kind == 4) v = std::sin(i / 32.0 * 3.14159265358979);
+    else v = i < 16 ? i / 16.0 : i < 48 ? (32 - i) / 16.0 : (i - 64) / 16.0;
+    (*x)[size_t(i)] = int16_t(std::lround(v * 32767));
+  }
+  return w = x;
+}
 
 struct JRamp {
   double now = 0, goal = 0;
@@ -613,8 +645,12 @@ struct JVoice {
   const std::vector<JEnvPoint>* env = nullptr;
   const std::vector<JEnvPoint>* release = nullptr;
   size_t envAt = 0;
-  double level = 0, target = 0, delta = 0;
-  int64_t segmentLeft = 0;
+  double level = 0, target = 0, delta = 0, pace = 1;
+  int64_t segmentLeft = 0;  // (an envelope's way to its next point goes in short straight pieces)
+  int64_t wayLength = 0, wayDone = 0;
+  double wayFrom = 0, wayTo = 0;
+  int wayMode = 0;
+  int ticks = 0;  // how many more it is held, when it brought its length along
   uint32_t age = 0;
 };
 
@@ -622,11 +658,20 @@ struct JTrack {
   bool active = false;
   uint32_t pc = 0;
   int64_t wait = 0;
+  int held = 0;  // which of its notes are down
+  int waitVoice = -1;  // a note without a length: the track waits until it has died away
+  uint32_t waitAge = 0;
   std::vector<uint32_t> stack;
-  int bank = 0, program = 0, bendRange = 2;
+  std::vector<std::pair<uint32_t, int>> loops;
+  int bank = 0, program = 0, bendRange = 2, transpose = 0, parent = -1;
+  bool idle = false;      // it only waits and goes round
+  double acted = 0;       // when it last did something that can be heard
   JRamp volume{1, 1, 0}, pan{0.5, 0.5, 0}, bend{0, 0, 0};
   std::array<int, 8> slots{};
-  JTrack() { slots.fill(-1); }
+  std::array<int, 16> children{};
+  std::array<int32_t, 128> regs{};
+  std::array<int, 16> ports{};
+  JTrack() { slots.fill(-1), children.fill(-1); }
 };
 
 } // namespace
@@ -644,7 +689,7 @@ struct JaiSeqPlayer::State {
   struct Round { double from = -1, to = -1; };
   std::array<Round, kTracks> rounds;
   std::unordered_map<uint64_t, double> seen;
-  std::array<int, 256> byId{};
+  double lastSound = 0, lastHeld = 0;  // when the last note began, and when one was last let go
 
   void reset() {
     tracks = {};
@@ -652,7 +697,7 @@ struct JaiSeqPlayer::State {
     tempo = 120, pulse = 48, tickClock = 0, songTime = 0, produced = 0, ticks = 0, finished = false;
     rounds = {};
     seen.clear();
-    byId.fill(-1);
+    lastSound = lastHeld = 0;
     tracks[0].active = true;
   }
 
@@ -665,8 +710,26 @@ struct JaiSeqPlayer::State {
   int u16(uint32_t at) const { return u8(at) << 8 | u8(at + 1); }
   uint32_t u24(uint32_t at) const { return uint32_t(u8(at)) << 16 | uint32_t(u8(at + 1)) << 8 | uint32_t(u8(at + 2)); }
 
+  // How far from its goal an envelope still is when `left` (1 to 0) of the time is left: straight, or one of three curves.
+  static double curve(int mode, double left) {
+    switch (mode) {
+      case 1: return left * left;
+      case 2: return std::sqrt(left);
+      case 3: return std::min(1.0, 1.3 * (std::exp(4.9 * (left - 1)) - std::exp(-4.9)));
+      default: return left;
+    }
+  }
+
   void envelopeNext(JVoice& v) {
-    while (v.env && v.envAt < v.env->size()) {
+    for (;;) {
+      if (v.wayDone < v.wayLength) {
+        const int64_t n = std::min<int64_t>(32, v.wayLength - v.wayDone);
+        v.wayDone += n;
+        v.target = v.wayTo + (v.wayFrom - v.wayTo) * curve(v.wayMode, 1 - double(v.wayDone) / double(v.wayLength));
+        v.segmentLeft = n, v.delta = (v.target - v.level) / double(n);
+        return;
+      }
+      if (!v.env || v.envAt >= v.env->size()) break;
       const JEnvPoint& p = (*v.env)[v.envAt];
       if (p.mode >= 0x0D) {
         if (p.mode == 0x0F && v.releasing) v.on = false;
@@ -674,10 +737,9 @@ struct JaiSeqPlayer::State {
         return;
       }
       ++v.envAt;
-      const int64_t samples = int64_t(p.time * kEnvStep * kRate);
+      const int64_t samples = int64_t(p.time * kEnvStep / v.pace * kRate);
       if (samples <= 0) { v.level = p.value; continue; }
-      v.target = p.value, v.segmentLeft = samples, v.delta = (p.value - v.level) / double(samples);
-      return;
+      v.wayFrom = v.level, v.wayTo = p.value, v.wayMode = p.mode, v.wayLength = samples, v.wayDone = 0;
     }
     // (The envelope ran out.)
     v.delta = 0, v.segmentLeft = -1;
@@ -688,6 +750,7 @@ struct JaiSeqPlayer::State {
     if (!v.on || v.releasing) return;
     v.releasing = true;
     v.slot = -1;
+    v.wayLength = v.wayDone = 0;
     if (v.release && !v.release->empty()) {
       v.env = v.release, v.envAt = 0;
       envelopeNext(v);
@@ -696,28 +759,36 @@ struct JaiSeqPlayer::State {
     }
   }
 
-  void noteOn(int ti, int slot, int key, int velocity) {
+  int noteOn(int ti, int slot, int key, int velocity) {
     JTrack& t = tracks[size_t(ti)];
     slot &= 7;
+    for (int up = ti, guard = 0; up >= 0 && guard < 16; up = tracks[size_t(up)].parent, ++guard) key += tracks[size_t(up)].transpose;
+    key = std::clamp(key, 0, 127);
+    t.acted = lastSound = songTime, t.idle = false, t.held |= 1 << slot;
     if (t.slots[size_t(slot)] >= 0) releaseVoice(voices[size_t(t.slots[size_t(slot)])]);
     t.slots[size_t(slot)] = -1;
-    if (measuring) return;
+    if (measuring) return -1;
     int wsys = 0;
     const auto inst = archive->instrument(t.bank, t.program, wsys);
-    if (!inst) return;
+    const auto wave0 = !inst && t.program >= 240 ? tone(t.program - 240) : nullptr;
+    if (!inst && !wave0) return -1;
     const JKeyRegion* region = nullptr;
-    if (inst->drums) {
+    const JVelRegion* vel = nullptr;
+    JWave* wave = nullptr;
+    if (!inst) {
+    } else if (inst->drums) {
       if (size_t(key) < inst->keys.size() && !inst->keys[size_t(key)].velocities.empty()) region = &inst->keys[size_t(key)];
     } else {
       for (const JKeyRegion& k : inst->keys) if (key <= k.high) { region = &k; break; }
       if (!region && !inst->keys.empty()) region = &inst->keys.back();
     }
-    if (!region || region->velocities.empty()) return;
-    const JVelRegion* vel = nullptr;
-    for (const JVelRegion& r : region->velocities) if (velocity <= r.high) { vel = &r; break; }
-    if (!vel) vel = &region->velocities.back();
-    JWave* wave = archive->wave(vel->wsys, wsys, vel->wave);
-    if (!wave) return;
+    if (inst) {
+      if (!region || region->velocities.empty()) return -1;
+      for (const JVelRegion& r : region->velocities) if (velocity <= r.high) { vel = &r; break; }
+      if (!vel) vel = &region->velocities.back();
+      wave = archive->wave(vel->wsys, wsys, vel->wave);
+      if (!wave) return -1;
+    }
     // A free voice, else the one that has been releasing longest, else the oldest.
     int pick = -1;
     for (int i = 0; i < kVoices && pick < 0; ++i) if (!voices[size_t(i)].on) pick = i;
@@ -732,15 +803,22 @@ struct JaiSeqPlayer::State {
     JVoice& v = voices[size_t(pick)];
     v = JVoice{};
     v.on = true;
+    v.track = ti, v.slot = slot, v.age = ++age, v.level = 1;
+    const double strength = (velocity / 127.0) * (velocity / 127.0);
+    if (!inst) {
+      v.pcm = wave0, v.loops = true, v.loopEnd = v.end = 64, v.segmentLeft = -1;
+      v.base = kToneRate / kRate * std::pow(2.0, (key - 60) / 12.0), v.gain = strength;
+      t.slots[size_t(slot)] = pick;
+      place(v);
+      return pick;
+    }
     v.pcm = wave->pcm;
     v.loops = wave->loops;
     v.loopStart = double(wave->loopStart), v.loopEnd = double(wave->loopEnd), v.end = double(wave->frames);
     const double semitones = inst->drums ? 0.0 : double(key - wave->key);
     v.base = wave->rate / kRate * std::pow(2.0, semitones / 12.0) * inst->pitch * region->pitch * vel->pitch;
-    v.gain = (velocity / 127.0) * inst->volume * region->volume * vel->volume;
-    v.track = ti, v.slot = slot, v.age = ++age;
-    v.release = &inst->release;
-    v.level = 1;
+    v.gain = strength * inst->volume * region->volume * vel->volume;
+    v.release = &inst->release, v.pace = inst->pace;
     if (!inst->attack.empty()) {
       v.level = 0, v.env = &inst->attack;
       envelopeNext(v);
@@ -749,12 +827,20 @@ struct JaiSeqPlayer::State {
     }
     t.slots[size_t(slot)] = pick;
     place(v);
+    return pick;
   }
 
   void place(JVoice& v) {
     const JTrack& t = tracks[size_t(v.track)];
-    v.step = std::min(4096.0, v.base * std::pow(2.0, t.bend.now * t.bendRange / 12.0));
-    const double pan = std::clamp(t.pan.now, 0.0, 1.0), volume = std::clamp(t.volume.now, 0.0, 2.0);
+    // (A track's loudness and bend count for the tracks it opened too.)
+    double semitones = t.bend.now * t.bendRange, volume = std::clamp(t.volume.now, 0.0, 2.0);
+    for (int up = t.parent, guard = 0; up >= 0 && guard < 16; up = tracks[size_t(up)].parent, ++guard) {
+      const JTrack& a = tracks[size_t(up)];
+      semitones += a.bend.now * a.bendRange, volume *= std::clamp(a.volume.now, 0.0, 2.0);
+    }
+    v.step = std::min(4096.0, v.base * std::pow(2.0, semitones / 12.0));
+    const double pan = std::clamp(t.pan.now, 0.0, 1.0);
+    volume *= volume;
     v.left = v.gain * volume * std::cos(pan * 1.5707963), v.right = v.gain * volume * std::sin(pan * 1.5707963);
   }
 
@@ -763,12 +849,24 @@ struct JaiSeqPlayer::State {
     const int v = t.slots[size_t(slot & 7)];
     if (v >= 0) releaseVoice(voices[size_t(v)]);
     t.slots[size_t(slot & 7)] = -1;
+    if (t.held >> (slot & 7) & 1) t.held &= ~(1 << (slot & 7)), lastHeld = std::max(lastHeld, songTime);
   }
 
   void wentBack(int ti, uint32_t to) {
     Round& r = rounds[size_t(ti)];
-    if (r.to >= 0) return;
+    JTrack& t = tracks[size_t(ti)];
+    if (!measuring) {
+      // (Once round without a sound or a new track: it is only there to keep the song open.)
+      const auto been = seen.emplace(uint64_t(ti) << 32 | to, songTime);
+      if (!been.second) {
+        if (songTime > been.first->second && t.acted < been.first->second) t.idle = true;
+        been.first->second = songTime;
+      }
+      return;
+    }
     const auto it = seen.find(uint64_t(ti) << 32 | to);
+    if (it != seen.end() && songTime > it->second && t.acted < it->second) t.idle = true;
+    if (r.to >= 0) return;
     r.from = it == seen.end() ? 0 : it->second, r.to = songTime;
     if (r.to <= r.from) r = Round{};
   }
@@ -779,143 +877,337 @@ struct JaiSeqPlayer::State {
     else if (type == 3) t.pan.set(value, duration);
   }
 
+  // Registers: 3 is what conditions look at; 0 to 2 set it as they are written.
+  void setReg(JTrack& t, int reg, int32_t value) {
+    if (reg < 0 || reg >= 128) return;
+    t.regs[size_t(reg)] = value;
+    if (reg <= 2) t.regs[3] = value;
+    if (!archive->later) {
+      if (reg == 0x20) t.bank = value & 255;
+      else if (reg == 0x21) t.program = value & 255;
+      else if (reg == 0x07) t.bendRange = std::clamp<int>(value, 0, 24);
+    } else if (reg == 0x62) {
+      if (value > 0) pulse = value;
+    } else if (reg == 0x63) {
+      t.transpose = std::clamp<int>(value, -60, 60);
+    } else if (reg == 0x64) {
+      t.bendRange = std::clamp<int>(value, 0, 24);
+    } else if (reg == 0x67) {
+      t.bank = (value >> 8) & 255, t.program = value & 255;
+    } else if (reg == 0x68) {
+      t.bank = value & 255;
+    } else if (reg == 0x69) {
+      t.program = value & 255;
+    }
+  }
+  int32_t reg(const JTrack& t, int r) const { return r >= 0 && r < 128 ? t.regs[size_t(r)] : 0; }
+
+  void calc(JTrack& t, int what, int r, int32_t value) {
+    const int32_t old = reg(t, r);
+    switch (what) {
+      case 0: setReg(t, r, value); break;
+      case 1: setReg(t, r, int16_t(old + value)); break;
+      case 2: setReg(t, r, int16_t(old * value)); break;
+      case 3: t.regs[3] = int16_t(old - value); break;
+      default: break;
+    }
+  }
+
+  bool holds(const JTrack& t, int condition) const {
+    const int32_t v = t.regs[3];
+    switch (condition & 15) {
+      case 0: return true;
+      case 1: return v == 0;
+      case 2: return v != 0;
+      case 3: return v == 1;
+      case 4: return v < 0;
+      case 5: return v >= 0;
+      default: return false;
+    }
+  }
+
+  void closeTrack(int ti, int depth = 0) {
+    JTrack& t = tracks[size_t(ti)];
+    for (int s = 0; s < 8; ++s) if (t.slots[size_t(s)] >= 0 || t.held >> s & 1) noteOff(ti, s);
+    t.active = false;
+    for (int& c : t.children) {
+      if (c > 0 && c != ti && depth < 16 && tracks[size_t(c)].parent == ti) closeTrack(c, depth + 1);
+      c = -1;
+    }
+  }
+
+  void openTrack(int ti, int id, uint32_t to) {
+    JTrack& t = tracks[size_t(ti)];
+    id &= 15;
+    if (to >= d.size()) return;
+    // (The same track opened again, as a song that goes round may do: it starts over in its place.)
+    int slot = t.children[size_t(id)];
+    if (slot > 0) closeTrack(slot);
+    for (int i = 1; i < kTracks && slot < 0; ++i) if (!tracks[size_t(i)].active && !claimed(i)) slot = i;
+    if (slot <= 0 || slot == ti) return;
+    JTrack& c = tracks[size_t(slot)];
+    c = JTrack{};
+    c.active = true, c.pc = to, c.bank = t.bank, c.program = t.program, c.parent = ti, c.acted = songTime;
+    t.children[size_t(id)] = slot, t.acted = songTime, t.idle = false;
+  }
+  bool claimed(int slot) const {
+    for (const JTrack& t : tracks) if (t.active) for (int c : t.children) if (c == slot) return true;
+    return false;
+  }
+
+  bool go(int ti, uint32_t to, uint32_t at) {
+    if (to >= d.size()) return false;
+    if (to <= at) wentBack(ti, to);
+    tracks[size_t(ti)].pc = to;
+    return true;
+  }
+
   void run(int ti) {
     JTrack& t = tracks[size_t(ti)];
-    for (int guard = 0; guard < 4096 && t.active && t.wait <= 0; ++guard) {
+    const bool later = archive->later;
+    for (int guard = 0; guard < 4096 && t.active && t.wait <= 0 && t.waitVoice < 0; ++guard) {
       if (t.pc >= d.size()) { t.active = false; return; }
       if (measuring) seen.emplace(uint64_t(ti) << 32 | t.pc, songTime);
       const uint32_t at = t.pc;
       const int op = u8(at);
       if (op < 0x80) {
-        noteOn(ti, u8(at + 1), op, u8(at + 2));
-        t.pc += 3;
+        const int flags = u8(at + 1), velocity = u8(at + 2);
+        const int key = flags & 0x80 ? reg(t, op) & 127 : op, strength = velocity & 0x80 ? reg(t, velocity & 127) & 127 : velocity;
+        if (flags & 7) {
+          noteOn(ti, flags, key, strength);
+          t.pc += 3;
+          continue;
+        }
+        // (A note that brings its length along: the track goes on when it is over.)
+        uint32_t p = at + 4;
+        int64_t length = 0;
+        for (int i = 0; i < (flags >> 3 & 3); ++i) length = length << 8 | u8(p++);
+        t.pc = p;
+        const int held = noteOn(ti, 0, key, strength);
+        t.held &= ~1;
+        if (length > 0) {
+          t.wait = length, lastHeld = std::max(lastHeld, songTime + double(length) * samplesPerTick());
+          if (held >= 0) voices[size_t(held)].ticks = int(std::max<int64_t>(1, length * (u8(at + 3) ? std::min(u8(at + 3), 100) : 100) / 100));
+          t.slots[0] = -1;
+        } else if (held >= 0) {
+          t.waitVoice = held, t.waitAge = voices[size_t(held)].age, t.slots[0] = -1;
+        } else {
+          t.wait = 1;
+        }
         continue;
       }
-      switch (op) {
-        case 0x80: t.wait = u8(at + 1), t.pc += 2; break;
-        case 0x88: t.wait = u16(at + 1), t.pc += 3; break;
-        case 0xF0: {
-          uint32_t p = at + 1, v = 0;
-          for (int i = 0; i < 4; ++i) { const int b = u8(p++); v = v << 7 | uint32_t(b & 0x7F); if (!(b & 0x80)) break; }
-          t.wait = v, t.pc = p;
-          break;
-        }
-        case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
-          noteOff(ti, op & 7), t.pc += 1;
-          break;
-        case 0x94: case 0x96: case 0x97: case 0x98: case 0x9A: case 0x9B: case 0x9C: case 0x9E: case 0x9F: {
-          const int type = u8(at + 1);
-          uint32_t p = at + 2;
-          double value = 0;
-          switch (op & 0x0C) {
-            case 0x04: value = u8(p) / 255.0, p += 1; break;
-            case 0x08: value = int8_t(u8(p)) / 127.0, p += 1; break;
-            default: value = int16_t(u16(p)) / 32767.0, p += 2; break;
-          }
-          int duration = 0;
-          if ((op & 3) == 2) duration = u8(p), p += 1;
-          else if ((op & 3) == 3) duration = u16(p), p += 2;
-          perf(t, type, value, duration);
-          t.pc = p;
-          break;
-        }
-        case 0xB8: perf(t, u8(at + 1), int8_t(u8(at + 2)) / 127.0, 0), t.pc += 3; break;
-        case 0xB9: perf(t, u8(at + 1), int16_t(u16(at + 2)) / 32767.0, 0), t.pc += 4; break;
-        case 0xA4: case 0xAC: {
-          const int param = u8(at + 1), value = op == 0xA4 ? u8(at + 2) : u16(at + 2);
-          if (param == 0x20) t.bank = value;
-          else if (param == 0x21) t.program = value;
-          else if (param == 0x07) t.bendRange = std::clamp(value, 0, 24);
-          t.pc += op == 0xA4 ? 3 : 4;
-          break;
-        }
-        case 0xE2: t.bank = u8(at + 1), t.pc += 2; break;
-        case 0xE3: t.program = u8(at + 1), t.pc += 2; break;
-        case 0xC1: {
-          const int id = u8(at + 1);
-          const uint32_t to = u24(at + 2);
-          t.pc += 5;
-          // (The same track opened again, as a song that goes round may do: it starts over in its place.)
-          int slot = byId[size_t(id)];
-          for (int i = 1; i < kTracks && slot < 0; ++i) if (!tracks[size_t(i)].active) slot = i;
-          if (slot > 0 && slot != ti && to < d.size()) {
-            byId[size_t(id)] = slot;
-            for (int s = 0; s < 8; ++s) if (tracks[size_t(slot)].slots[size_t(s)] >= 0) noteOff(slot, s);
-            JTrack& c = tracks[size_t(slot)];
-            c = JTrack{};
-            c.active = true, c.pc = to, c.bank = t.bank, c.program = t.program;
-          }
-          break;
-        }
-        case 0xC3: case 0xC4: {
-          const bool cond = op == 0xC4;
-          const int when = cond ? u8(at + 1) : 0;
-          const uint32_t to = u24(at + (cond ? 2 : 1));
-          const uint32_t next = at + (cond ? 5 : 4);
-          if (when == 0 && to < d.size() && t.stack.size() < 16) t.stack.push_back(next), t.pc = to;
-          else t.pc = next;
-          break;
-        }
-        case 0xC7: case 0xC8: {
-          const bool cond = op == 0xC8;
-          const int when = cond ? u8(at + 1) : 0;
-          const uint32_t to = u24(at + (cond ? 2 : 1));
-          const uint32_t next = at + (cond ? 5 : 4);
-          if (when == 0 && to < d.size()) {
-            if (to <= at) wentBack(ti, to);
-            t.pc = to;
-          } else {
-            t.pc = next;
-          }
-          break;
-        }
-        case 0xC5:
-          if (t.stack.empty()) t.active = false;
-          else t.pc = t.stack.back(), t.stack.pop_back();
-          break;
-        case 0xC6:
-          if (u8(at + 1) == 0 && !t.stack.empty()) t.pc = t.stack.back(), t.stack.pop_back();
-          else t.pc += 2;
-          break;
-        case 0xE0: case 0xFE: tempo = std::max(1, u16(at + 1)), t.pc += 3; break;
-        case 0xFD: pulse = std::max(1, u16(at + 1)), t.pc += 3; break;
-        case 0xD8: {
-          if (u8(at + 1) == 0x62) pulse = std::max<int>(1, int16_t(u16(at + 2)));
-          t.pc += 4;
-          break;
-        }
-        case 0xFB: {
-          uint32_t p = at + 1;
-          while (p < d.size() && d[p]) ++p;
-          t.pc = p + 1;
-          break;
-        }
-        case 0xB1: {
-          const int x = u8(at + 1);
-          t.pc += 2 + (x == 0x40 ? 2 : x == 0x80 ? 4 : 0);
-          break;
-        }
-        case 0xFF: t.active = false; break;
-        case 0xD9: case 0xD0: case 0xD1: case 0xD4: case 0xD5: case 0xD6: case 0xD7: t.pc += 4; break;
-        case 0xDA: t.pc += 5; break;
-        case 0xD2: case 0xD3: t.pc += 3; break;
-        case 0xE7: t.pc += 3; break;
-        case 0xC2: case 0xCD: case 0xCF: case 0xDB: case 0xF1: case 0xF4: t.pc += 2; break;
-        case 0xA0: case 0xA3: case 0xA5: case 0xA7: case 0xCB: case 0xCC: case 0xE6: case 0xF9: t.pc += 3; break;
-        case 0xAD: case 0xAF: case 0xDD: case 0xEF: t.pc += 4; break;
-        case 0xA9: case 0xAA: case 0xB4: case 0xDF: t.pc += 5; break;
-        case 0x8C: case 0xAE: case 0xE1: case 0xFA: case 0xBF: t.pc += 1; break;
-        default: t.active = false; break;  // (a command this player does not know: the track stops rather than play noise)
+      if (op >= 0x81 && op <= 0x87) { noteOff(ti, op & 7), t.pc += 1; continue; }
+      if (op == 0x80) { t.wait = u8(at + 1), t.pc += 2; continue; }
+      if (op == 0x88) { t.wait = u16(at + 1), t.pc += 3; continue; }
+      if (!(later ? laterCommand(ti, t, at, op) : firstCommand(ti, t, at, op))) t.active = false;  // (a command this player does not know: the track stops rather than play noise)
+    }
+  }
+
+  // Commands both libraries share: tracks, calls and jumps.
+  bool flow(int ti, JTrack& t, uint32_t at, int op) {
+    switch (op) {
+      case 0xC1: t.pc += 5, openTrack(ti, u8(at + 1), u24(at + 2)); return true;
+      case 0xC2: {
+        const int c = t.children[size_t(u8(at + 1) & 15)];
+        if (c > 0) closeTrack(c), t.children[size_t(u8(at + 1) & 15)] = -1;
+        t.pc += 2;
+        return true;
       }
+      case 0xC3: case 0xC4: case 0xC7: case 0xC8: {
+        const bool cond = op == 0xC4 || op == 0xC8, call = op <= 0xC4;
+        const int when = cond ? u8(at + 1) : 0;
+        uint32_t to = u24(at + (cond ? 2 : 1)), next = at + (cond ? 5 : 4);
+        if (!archive->later && cond && (when & 0x80)) {
+          // (The place stands in a list, chosen by a register.)
+          const uint32_t list = u24(at + 3);
+          next = at + 6, to = u24(list + uint32_t(std::clamp<int32_t>(reg(t, u8(at + 2)), 0, 255)) * 3);
+        }
+        if (!holds(t, when) || to >= d.size()) { t.pc = next; return true; }
+        if (!call) return go(ti, to, at);
+        if (t.stack.size() < 16) t.stack.push_back(next), t.pc = to;
+        else t.pc = next;
+        return true;
+      }
+      case 0xC5: case 0xC6:
+        if (op == 0xC6 && !holds(t, u8(at + 1))) { t.pc += 2; return true; }
+        if (t.stack.empty()) { if (op == 0xC5) return false; t.pc += 2; return true; }
+        t.pc = t.stack.back(), t.stack.pop_back();
+        return true;
+      case 0xFF: t.active = false; return true;
+      default: return false;
+    }
+  }
+
+  int portOf(const JTrack& t, int number) const { return t.ports[size_t(number & 15)]; }
+
+  bool firstCommand(int ti, JTrack& t, uint32_t at, int op) {
+    if (op >= 0xC1 && op <= 0xC8) return flow(ti, t, at, op);
+    switch (op) {
+      case 0x94: case 0x96: case 0x97: case 0x98: case 0x9A: case 0x9B: case 0x9C: case 0x9E: case 0x9F: {
+        const int type = u8(at + 1);
+        uint32_t p = at + 2;
+        double value = 0;
+        switch (op & 0x0C) {
+          case 0x04: value = u8(p) / 255.0, p += 1; break;
+          case 0x08: value = int8_t(u8(p)) / 127.0, p += 1; break;
+          default: value = int16_t(u16(p)) / 32767.0, p += 2; break;
+        }
+        int duration = 0;
+        if ((op & 3) == 2) duration = u8(p), p += 1;
+        else if ((op & 3) == 3) duration = u16(p), p += 2;
+        perf(t, type, value, duration);
+        t.pc = p;
+        return true;
+      }
+      case 0xA0: case 0xA1: case 0xA2: case 0xA3: calc(t, op & 3, u8(at + 1), reg(t, u8(at + 2))), t.pc += 3; return true;
+      case 0xA4: case 0xA5: case 0xA6: case 0xA7: calc(t, op & 3, u8(at + 1), u8(at + 2)), t.pc += 3; return true;
+      case 0xAC: case 0xAD: case 0xAE: case 0xAF: calc(t, op & 3, u8(at + 1), int16_t(u16(at + 2))), t.pc += 4; return true;
+      case 0xA9: case 0xAA: t.pc += 5; return true;
+      case 0xCB: setReg(t, u8(at + 2), portOf(t, u8(at + 1))), t.pc += 3; return true;
+      case 0xCC: t.ports[size_t(u8(at + 1) & 15)] = reg(t, u8(at + 2)), t.pc += 3; return true;
+      case 0xCD: case 0xCE: t.regs[3] = 0, t.pc += 2; return true;
+      case 0xCF: t.wait = std::clamp<int32_t>(reg(t, u8(at + 1)), 0, 65535), t.pc += 2; return true;
+      case 0xD1:
+        if (t.parent >= 0) tracks[size_t(t.parent)].ports[size_t(u8(at + 1) & 15)] = reg(t, u8(at + 2));
+        t.pc += 3;
+        return true;
+      case 0xD2:
+        if (const int c = t.children[size_t(u8(at + 1) >> 4)]; c > 0) tracks[size_t(c)].ports[size_t(u8(at + 1) & 15)] = reg(t, u8(at + 2));
+        t.pc += 3;
+        return true;
+      case 0xD9: t.transpose = int8_t(u8(at + 1)), t.pc += 2; return true;
+      case 0xE2: t.bank = u8(at + 1), t.pc += 2; return true;
+      case 0xFD: pulse = std::max(1, u16(at + 1)), t.pc += 3; return true;
+      case 0xFE: tempo = std::max(1, u16(at + 1)), t.pc += 3; return true;
+      case 0xFF: t.active = false; return true;
+      case 0xF0: t.pc += 2; return true;  // (not a wait here: Luigi's Mansion's bars come out even without it)
+      case 0xFB: return text(t, at);
+      case 0xB1: {
+        const int x = u8(at + 1);
+        t.pc += 2 + (x == 0x40 ? 2 : x == 0x80 ? 4 : 0);
+        return true;
+      }
+      case 0xD8: t.pc += 11; return true;
+      case 0xD4: t.pc += 3; return true;
+      case 0xDF: case 0xE4: t.pc += op == 0xDF ? 5 : 4; return true;
+      case 0xD5: case 0xD7: case 0xDD: case 0xEF: t.pc += 4; return true;
+      case 0xE0: case 0xE6: case 0xE7: case 0xF9: t.pc += 3; return true;
+      case 0xD6: case 0xDA: case 0xDB: case 0xDC: case 0xDE: case 0xF1: case 0xF3: case 0xF4: t.pc += 2; return true;
+      case 0xE1: case 0xE3: case 0xFA: t.pc += 1; return true;
+      default: return false;
+    }
+  }
+
+  bool longWait(JTrack& t, uint32_t at) {
+    uint32_t p = at + 1, v = 0;
+    for (int i = 0; i < 4; ++i) { const int b = u8(p++); v = v << 7 | uint32_t(b & 0x7F); if (!(b & 0x80)) break; }
+    t.wait = v, t.pc = p;
+    return true;
+  }
+  // A note for the people who wrote the song, each "%" in it followed by a register.
+  bool text(JTrack& t, uint32_t at) {
+    uint32_t p = at + 1, values = 0;
+    while (p < d.size() && d[p]) values += d[p++] == '%';
+    t.pc = p + 1 + values;
+    return true;
+  }
+
+  bool laterCommand(int ti, JTrack& t, uint32_t at, int op) {
+    if (op >= 0xC1 && op <= 0xC8) return flow(ti, t, at, op);
+    switch (op) {
+      // (The next command takes some of its numbers from registers: bit 7 the first one, bit 6 the second.)
+      case 0x90: case 0x91: case 0x93: {
+        const int mask = u8(at + 1), next = u8(at + 2);
+        if (next == 0xC1 && mask == 0x40) { t.pc += 5, openTrack(ti, u8(at + 3), uint32_t(reg(t, u8(at + 4)))); return true; }
+        if (next == 0xF1 && mask == 0x80) { t.wait = std::clamp<int32_t>(reg(t, u8(at + 3)), 0, 65535), t.pc += 4; return true; }
+        if (next == 0xB3 && mask == 0x20) { t.pc += 8; return true; }  // (something by chance or by the game: left as it is)
+        return false;
+      }
+      case 0xB8: perf(t, u8(at + 1), int8_t(u8(at + 2)) / 127.0, 0), t.pc += 3; return true;
+      case 0xB9: perf(t, u8(at + 1), int16_t(u16(at + 2)) / 32767.0, 0), t.pc += 4; return true;
+      case 0xBA: perf(t, u8(at + 1), int8_t(u8(at + 2)) / 127.0, u16(at + 3)), t.pc += 5; return true;
+      case 0xBB: perf(t, u8(at + 1), int16_t(u16(at + 2)) / 32767.0, u16(at + 4)), t.pc += 6; return true;
+      case 0xC9: case 0xCA: {
+        const uint32_t to = u24(u24(at + 2) + uint32_t(std::clamp<int32_t>(reg(t, u8(at + 1)), 0, 255)) * 3);
+        if (to == 0 || to >= d.size()) { t.pc += 5; return true; }
+        if (op == 0xC9) return go(ti, to, at);
+        if (t.stack.size() < 16) t.stack.push_back(at + 5), t.pc = to;
+        else t.pc += 5;
+        return true;
+      }
+      case 0xCB: if (t.loops.size() < 8) t.loops.emplace_back(at + 3, u16(at + 1)); t.pc += 3; return true;
+      case 0xCC: {
+        t.pc += 1;
+        if (t.loops.empty()) return true;
+        auto& [start, left] = t.loops.back();
+        if (left == 0) return go(ti, start, at);
+        if (--left > 0) t.pc = start;
+        else t.loops.pop_back();
+        return true;
+      }
+      case 0xD0: setReg(t, u8(at + 2), portOf(t, u8(at + 1))), t.pc += 3; return true;
+      case 0xD1: t.ports[size_t(u8(at + 1) & 15)] = reg(t, u8(at + 2)), t.pc += 3; return true;
+      case 0xD2: case 0xD3: t.regs[3] = 0, t.pc += 2; return true;
+      case 0xD4:
+        if (t.parent >= 0) tracks[size_t(t.parent)].ports[size_t(u8(at + 1) & 15)] = reg(t, u8(at + 2));
+        t.pc += 3;
+        return true;
+      case 0xD5:
+        if (const int c = t.children[size_t(u8(at + 1) >> 4)]; c > 0) tracks[size_t(c)].ports[size_t(u8(at + 1) & 15)] = reg(t, u8(at + 2));
+        t.pc += 3;
+        return true;
+      case 0xD6: setReg(t, u8(at + 2), t.parent >= 0 ? portOf(tracks[size_t(t.parent)], u8(at + 1)) : 0), t.pc += 3; return true;
+      case 0xD7: {
+        const int c = t.children[size_t(u8(at + 1) >> 4)];
+        setReg(t, u8(at + 2), c > 0 ? portOf(tracks[size_t(c)], u8(at + 1)) : 0), t.pc += 3;
+        return true;
+      }
+      case 0xD8: setReg(t, u8(at + 1), int16_t(u16(at + 2))), t.pc += 4; return true;
+      case 0xD9: calc(t, u8(at + 1), u8(at + 2), reg(t, u8(at + 3))), t.pc += 4; return true;
+      case 0xDA: calc(t, u8(at + 1), u8(at + 2), int16_t(u16(at + 3))), t.pc += 5; return true;
+      case 0xDB: t.pc += 3; return true;
+      case 0xDC:
+        // (A place out of a list: how, the register it goes to, the list, the register that chooses.)
+        setReg(t, u8(at + 2), int32_t(u24(u24(at + 3) + uint32_t(std::clamp<int32_t>(reg(t, u8(at + 6)), 0, 255)) * 3)));
+        t.pc += 7;
+        return true;
+      case 0xE0: tempo = std::max(1, u16(at + 1)), t.pc += 3; return true;
+      case 0xE1: t.bank = u8(at + 1), t.program = u8(at + 2), t.pc += 3; return true;
+      case 0xE2: t.bank = u8(at + 1), t.pc += 2; return true;
+      case 0xE3: t.program = u8(at + 1), t.pc += 2; return true;
+      case 0xE7: case 0xEA: t.pc += 4; return true;
+      case 0xE8: t.pc += 5; return true;
+      case 0xE9: t.pc += 10; return true;
+      case 0xEB: t.pc += 2; return true;
+      case 0xF0: return longWait(t, at);
+      case 0xF1: t.wait = u8(at + 1), t.pc += 2; return true;
+      case 0xF9: t.pc += 3; return true;
+      case 0xFA: case 0xFE: t.pc += 1; return true;
+      case 0xFD: return text(t, at);
+      case 0xF3: t.pc += 4; return true;  // (a table for the echo)
+      case 0xF4: t.pc += 3; return true;
+      case 0xB1: {
+        const int x = u8(at + 1);
+        t.pc += 2 + (x == 0x40 ? 2 : x == 0x80 ? 4 : 0);
+        return true;
+      }
+      case 0xFF: t.active = false; return true;
+      default: return false;
     }
   }
 
   void tick() {
     bool any = false;
+    for (JVoice& v : voices) if (v.on && v.ticks > 0 && --v.ticks == 0) releaseVoice(v);
     for (int i = 0; i < kTracks; ++i) {
       JTrack& t = tracks[size_t(i)];
       if (!t.active) continue;
-      any = true;
+      if (t.waitVoice >= 0) {
+        const JVoice& v = voices[size_t(t.waitVoice)];
+        if (v.on && v.age == t.waitAge) { any = true; continue; }
+        t.waitVoice = -1;
+      }
+      if (!t.idle) any = true;
       if (t.wait > 0 && --t.wait > 0) continue;
       run(i);
     }
@@ -989,7 +1281,7 @@ void JaiSeqPlayer::measure(int64_t& length, int64_t& loopStart, int64_t& loopEnd
   auto rounds = [&]() {
     bool all = false;
     for (int i = 0; i < kTracks; ++i) {
-      if (!s.tracks[size_t(i)].active) continue;
+      if (!s.tracks[size_t(i)].active || s.tracks[size_t(i)].idle) continue;
       if (s.rounds[size_t(i)].to < 0) return false;
       all = true;
     }
@@ -1000,11 +1292,12 @@ void JaiSeqPlayer::measure(int64_t& length, int64_t& loopStart, int64_t& loopEnd
     if ((s.ticks & 15) == 0 && rounds()) break;
   }
   s.measuring = false;
-  if (s.finished) { length = int64_t(s.songTime); return; }
+  // (Tracks that only wait keep a song open: it ends with its last note.)
+  if (s.finished) { length = int64_t(std::max(s.lastSound + 1.5 * kRate, s.lastHeld) + 2.5 * kRate); return; }
   double from = -1, to = -1;
   for (int i = 0; i < kTracks; ++i) {
     const auto& r = s.rounds[size_t(i)];
-    if (s.tracks[size_t(i)].active && r.to >= 0 && r.to - r.from > to - from) from = r.from, to = r.to;
+    if (s.tracks[size_t(i)].active && !s.tracks[size_t(i)].idle && r.to >= 0 && r.to - r.from > to - from) from = r.from, to = r.to;
   }
   if (to >= 0) loopStart = int64_t(from), length = loopEnd = int64_t(to);
   else length = int64_t(s.songTime);

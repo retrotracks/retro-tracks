@@ -332,6 +332,7 @@ private:
   }
   void press() {
     s.fire = s.reset = 0;
+    if (hands_ == kNobody) return;
     if (hands_) {
       const uint64_t every = hands_ & 1 ? 45 : 90;
       if (s.frame < 420 || s.frame % every >= 8) return;
@@ -940,7 +941,7 @@ private:
     s.fire = 0;
     if (hands_) {
       const uint64_t every = hands_ & 1 ? 45 : 90;
-      if (s.frame >= 420 && s.frame % every < 8) {
+      if (hands_ != kNobody && s.frame >= 420 && s.frame % every < 8) {
         const uint32_t l = lot(s.frame / every, hands_);
         key = l < 8 ? 0x18 : l == 8 ? 0x1E : l == 9 ? 0x06 : 0, s.fire = l >= 12;  // start, 1, *
       }
@@ -1325,7 +1326,7 @@ private:
     s.fire = s.start = 0;
     if (hands_) {
       const uint64_t every = hands_ & 1 ? 45 : 90;
-      if (s.frame >= 420 && s.frame % every < 8) {
+      if (hands_ != kNobody && s.frame >= 420 && s.frame % every < 8) {
         const uint32_t l = lot(s.frame / every, hands_);
         s.start = l < 9 ? 1 : l == 9 ? 2 : l == 10 ? 4 : 0, key = l == 11 ? 0x21 : l == 12 ? 0x0C : l == 13 ? 0x1F : 0, s.fire = l > 13;
       }
@@ -1344,10 +1345,14 @@ constexpr HomeMachine kHomes[] = {
     {"rom.a26", "a2600", "Atari 2600 sequence", 0, ""},
     {"rom.a78", "a7800", "Atari 7800 sequence", 128, "ATARI7800"},
     {"rom.st", "atarist", "Atari ST sequence", 0, ""},
+    {"rom.adf", "amiga", "Amiga sequence", 0, ""},
     {"rom.lnx", "lynx", "Lynx sequence", 64, "LYNX"},
     {"rom.tap", "c64", "C64 sequence", 0, ""},
     {"rom.crt", "c64", "C64 sequence", 0, ""},
     {"rom.d64", "c64", "C64 sequence", 0, ""},
+    {"rom.on.d64", "c64", "C64 sequence", 0, ""},
+    {"rom.on.tap", "c64", "C64 sequence", 0, ""},
+    {"rom.on.crt", "c64", "C64 sequence", 0, ""},
     {"rom.v20", "vic20", "VIC-20 sequence", 0, ""},
 };
 
@@ -1363,8 +1368,11 @@ std::unique_ptr<ChipMachine> homeMachineFor(const std::string& file, std::shared
   if (file == "rom.a52") return atari5200(std::move(rom));
   if (file == "rom.a80") return atari800(std::move(rom), mode & 4);
   if (file == "rom.st") return atariSt(std::move(rom), mode & 4);
+  if (file == "rom.adf") return amiga500(std::move(rom), mode & 4);
   if (file == "rom.lnx") return atariLynx(std::move(rom));
   if (file == "rom.v20") return vic20(std::move(rom), mode & 4);
+  if (file == "rom.on.tap") return commodore64(std::move(rom), false, true);
+  if (file == "rom.on.d64" || file == "rom.on.crt") return commodore64(std::move(rom), !(mode & 4), true);
   if (file == "rom.tap" || file == "rom.crt" || file == "rom.d64") return commodore64(std::move(rom), !(mode & 4) && file != "rom.tap");
   return nullptr;
 }

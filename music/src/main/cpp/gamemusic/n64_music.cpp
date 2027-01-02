@@ -2912,6 +2912,27 @@ void recordings(N64Rom& rom, const OotTable& songs, const OotTable& fonts, const
   }
 }
 
+// The same library in a GameCube game (Animal Crossing; containers.cpp puts the program and the sound file together): a fourth list beside the three says how
+// long the three parts of the sound file are. Their places there are known by it, and the lists count from the program's beginning.
+void ootOnGameCube(N64Rom& rom) {
+  const uint8_t* d = rom.at(0);
+  const size_t size = rom.size(), at = be32(d + 4), length = be32(d + 8);
+  if (at + length >= size) return;
+  const uint8_t* c = d + at;
+  const size_t sound = at + length;
+  OotTable songs, fonts, samples, parts;
+  size_t sets = 0;
+  if (!ootFind(c, length, songs, fonts, samples, sets)) return;
+  for (size_t o = 0; o + 64 <= length; o += 16) {
+    if (!ootTableAt(c, length, o, parts) || parts.count != 3 || parts.reach + sound > size) continue;
+    const uint8_t* e = c + o + 16;
+    if (be32(e) || be32(e + 16) != be32(e + 4) || be32(e + 32) != be32(e + 16) + be32(e + 20)) continue;
+    if (be32(e + 4) < songs.reach || be32(e + 20) < fonts.reach || be32(e + 36) < samples.reach) continue;
+    ootPlay(rom, c, songs, fonts, samples, sets, sound + be32(e + 16), sound, sound + be32(e + 32), "jaudio");
+    return;
+  }
+}
+
 void oot(N64Rom& rom) {
   const uint8_t* d = rom.at(0);
   const size_t size = rom.size();
@@ -4013,7 +4034,12 @@ bool steepFades(const N64Rom& rom) {
 
 void findSongs(N64Rom& rom) {
   // (Stopped in between: what there is then is no answer, see n64Rom and markParts.)
-  tooie(rom);
+  if (rom.size() > 64 && std::memcmp(rom.at(0), "JNES", 4) == 0) {
+    ootOnGameCube(rom);
+    if (rom.songs.empty()) return;
+  } else {
+    tooie(rom);
+  }
   if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), ead(rom);
   if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), oot(rom);
   if (rom.songs.empty() && !scanStopped()) rom.banks.clear(), rom.sequences.clear(), wess(rom);

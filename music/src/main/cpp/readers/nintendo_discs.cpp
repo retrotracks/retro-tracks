@@ -400,6 +400,7 @@ std::unique_ptr<Container> openWia(const std::shared_ptr<Source>& image) {
   if (be32(dhead + 0x18) == 0x5D1C9EA3u) {
     // A Wii disc: the game partition is the one with the most data.
     std::shared_ptr<WiaPartition> best;
+    std::vector<std::shared_ptr<Source>> all;
     for (uint32_t i = 0; i < partitions; ++i) {
       uint8_t part[0x30] = {};
       if (!image->read(partAt + int64_t(i) * partSize, part, std::min<size_t>(partSize, sizeof part))) return nullptr;
@@ -414,9 +415,13 @@ std::unique_ptr<Container> openWia(const std::shared_ptr<Source>& image) {
         parts.push_back({start, int64_t(sectors) * 0x7C00, be32(d + 8), be32(d + 12)});
         size = std::max(size, start + int64_t(sectors) * 0x7C00);
       }
-      if (size > 0 && (!best || size > best->size())) best = std::make_shared<WiaPartition>(wia, size, std::move(parts));
+      if (size <= 0) continue;
+      auto part_ = std::make_shared<WiaPartition>(wia, size, std::move(parts));
+      if (!best || size > best->size()) best = part_;
+      all.push_back(std::move(part_));
     }
-    return best ? wiiFiles(best) : nullptr;
+    std::erase(all, std::shared_ptr<Source>(best));
+    return best ? wiiFiles(best, std::move(all)) : nullptr;
   }
   std::vector<WiaDisc::Stretch> stretches;
   for (uint32_t i = 0; i < rawCount; ++i) {
@@ -612,6 +617,41 @@ bool gameCubeStreams(Container& disc, const Entry& entry, std::vector<Track>& tr
   const std::string name = lowerCase(slash == std::string::npos ? entry.path : entry.path.substr(slash + 1));
   if (name == "strbgm.bin") return konamiStrbgm(disc, entry, tracks);
   if (name == "audiostr.arc") return edgeOfReality(disc, entry, tracks);
+  const std::string kind = extensionOf(entry.path);
+  if (kind == "hip" || kind == "hop") return heavyIron(disc, entry, tracks);
+  if (kind == "the") return levelLayers(disc, entry, tracks);
+  if (kind == "str") return levelSong(disc, entry, tracks) || knowWonder(disc, entry, tracks);
+  if (kind == "gmb") return visMusic(disc, entry, tracks);
+  if (kind == "res") return resStreams(disc, entry, tracks);
+  if (kind == "mcp") return konamiMusic(disc, entry, tracks);
+  if (kind == "sph") return oneSide(disc, entry, tracks);
+  if (kind == "blt") return boltSongs(disc, entry, tracks);
+  if (kind == "gsb") return midwayLists(disc, entry, tracks);
+  if (kind == "bin" && name.rfind("sd", 0) == 0) return musyxPair(disc, entry, tracks);
+  if (kind == "hdl") return streamHeads(disc, entry, tracks);
+  if (kind == "spt") return dragonflySong(disc, entry, tracks);
+  if (kind == "bec") return becSongs(disc, entry, tracks);
+  if (kind == "scg") return stocSongs(disc, entry, tracks);
+  if (kind == "dfu" && name == "wad_adh.dfu") return shinySongs(disc, entry, tracks);
+  // (Read with the heads beside them.)
+  if (kind == "mib") return disc.find(entry.path.substr(0, slash == std::string::npos ? 0 : slash + 1) + "strmHdrs.hdl") != nullptr;
+  if (kind == "ulw") return lawSong(disc, entry, tracks);
+  if (kind == "adpcml") return kaosSides(disc, entry, tracks);
+  if (kind == "msg") return midwayBank(disc, entry, tracks);
+  if (kind == "samp") return musyxSample(disc, entry, tracks);
+  if (kind == "int") return listedStream(disc, entry, tracks);
+  if (kind == "sst") return listedLayers(disc, entry, tracks);
+  if (kind == "dat" && capcomPcm(disc, entry, tracks)) return true;
+  // (Z-Axis's short sounds: their heads aren't understood, and the general reader makes days out of them. The songs are in addZsnd.)
+  if (uint8_t h[8]; kind == "zsd") {
+    auto file = disc.open(entry);
+    if (file && file->read(0, h, sizeof h) && std::memcmp(h, "ZSNDGCUB", 8) == 0) return true;
+  }
+  if (kind == "sbb") return capcomBank(disc, entry, tracks);
+  if (kind == "dta") return numberedSongs(disc, entry, tracks);
+  if (kind == "mus" && kromeSong(disc, entry, tracks)) return true;
+  if (kind == "pak" && spawnPak(disc, entry, tracks)) return true;
+  if (kind == "l") return dspSides(disc, entry, tracks);
   if (name == "sound.pak") return callOfDuty(disc, entry, tracks) || keenPak(disc, entry, tracks);
   return false;
 }

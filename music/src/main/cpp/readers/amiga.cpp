@@ -588,14 +588,37 @@ void joinSongs(Files& files) {
   }
 }
 
-std::unique_ptr<Container> asGame(std::shared_ptr<Files> files, std::vector<std::string> signs, const char* format = "Amiga", const char* known = "amiga") {
+// The disks as they are, for the machine: "AMDISKS", how many, and before each its size. (Read only when it is wanted.)
+std::shared_ptr<Source> machineDisks(const AmigaDisks& disks) {
+  Bytes all{'A', 'M', 'D', 'I', 'S', 'K', 'S', 0, 0, 0, 0, 0};
+  auto l = [&](size_t v) { for (int i = 0; i < 4; ++i) all.push_back(uint8_t(v >> (8 * i))); };
+  for (const auto& [name, image] : disks) {
+    const size_t size = size_t(image->size()), at = all.size() + 4;
+    l(size), all.resize(at + size);
+    if (!image->read(0, &all[at], size)) return nullptr;
+    ++all[8];
+  }
+  auto held = std::make_shared<Files>();
+  held->emplace_back(kAmigaMachine, std::move(all));
+  return std::make_shared<Held>(std::shared_ptr<const Files>(std::move(held)), 0);
+}
+
+std::unique_ptr<Container> asGame(std::shared_ptr<Files> files, std::vector<std::string> signs, const char* format = "Amiga", const char* known = "amiga", AmigaDisks machine = {}) {
   if (files->empty()) return nullptr;
   unpackAll(*files);
   joinSongs(*files);
   std::vector<Entry> entries;
   for (size_t i = 0; i < files->size(); ++i) entries.push_back({(*files)[i].first, int64_t(i), int64_t((*files)[i].second.size())});
+  machine.erase(std::remove_if(machine.begin(), machine.end(), [](const auto& d) { const std::string k = extensionOf(d.first); return !d.second || (k != "ipf" && k != "adf") || d.second->size() > (6 << 20); }), machine.end());
+  if (machine.size() > 4) machine.resize(4);
+  if (!machine.empty()) {
+    int64_t size = 12;
+    for (const auto& [name, image] : machine) size += 4 + image->size();
+    entries.push_back({kAmigaMachine, -1, size});
+  }
   std::shared_ptr<const Files> held = std::move(files);
-  auto container = std::make_unique<ListedContainer>(format, nullptr, std::move(entries), [held](const Entry& e) -> std::shared_ptr<Source> {
+  auto container = std::make_unique<ListedContainer>(format, nullptr, std::move(entries), [held, machine](const Entry& e) -> std::shared_ptr<Source> {
+    if (e.offset < 0) return machineDisks(machine);
     return size_t(e.offset) < held->size() ? std::make_shared<Held>(held, size_t(e.offset)) : nullptr;
   });
   std::sort(signs.begin(), signs.end());
@@ -607,10 +630,13 @@ std::unique_ptr<Container> asGame(std::shared_ptr<Files> files, std::vector<std:
 
 } // namespace
 
-std::unique_ptr<Container> openAmiga(const std::shared_ptr<Source>& image, const std::string& kind) {
+std::unique_ptr<Container> openAmiga(const std::shared_ptr<Source>& image, const std::string& kind, const AmigaDisks& others) {
   auto files = std::make_shared<Files>();
   const std::string sign = addImage(image, kind, "", *files);
-  return sign.empty() ? nullptr : asGame(std::move(files), {sign});
+  if (sign.empty()) return nullptr;
+  AmigaDisks all{{"1." + kind, image}};
+  all.insert(all.end(), others.begin(), others.end());
+  return asGame(std::move(files), {sign}, "Amiga", "amiga", std::move(all));
 }
 
 // An Atari Jaguar's cartridge: many of its games keep their songs as tracker modules, plain or packed.
@@ -725,7 +751,10 @@ std::unique_ptr<Container> openAmigaDisks(const std::vector<std::pair<std::strin
     const std::string sign = addImage(image, extensionOf(name), under + "/", *files);
     if (!sign.empty()) signs.push_back(sign);
   }
-  return signs.empty() ? nullptr : asGame(std::move(files), std::move(signs));
+  if (signs.empty()) return nullptr;
+  AmigaDisks all = disks;
+  std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  return asGame(std::move(files), std::move(signs), "Amiga", "amiga", std::move(all));
 }
 
 } // namespace gamemusic

@@ -20,6 +20,9 @@ struct PsWeave {
   int lead = 0;     // and at the beginning
 };
 
+// (Blitz Games' sound is laid down in pieces of this size, each with 16 bytes of its own in front.)
+constexpr int kPsPiece = 32768;
+
 struct PsFrame {
   static bool valid(const uint8_t* f) { return f[1] <= 7 && (f[0] >> 4) <= 4 && (f[0] & 15) <= 12; }
 };
@@ -60,6 +63,16 @@ struct PsFound {
   RawSound sound;
 };
 void psShape(Container& container, std::vector<PsFound>& found, const std::function<bool(double done)>& more);
+
+// Songs that seem to have one track and are two or three woven together, or whose pieces don't fit: what stands in `sounds` is
+// put right; how many were. Songs that hung on the end of another one come in `glued`.
+std::vector<int64_t> psSeams(Source& file, const RawSound& song);
+// Cuts songs at their seams; the parts behind the first come in `glued`. Songs smaller than `least` bytes aren't looked through.
+void psCut(Source& file, const std::vector<RawSound*>& sounds, std::map<const RawSound*, std::vector<RawSound>>& glued, int64_t least);
+size_t psTwins(Source& file, const std::vector<RawSound*>& sounds, const std::function<bool()>& more, std::map<const RawSound*, std::vector<RawSound>>* glued);
+
+// Of how many tracks the headless songs of a file are really woven, heard at the joins: what stands in `sounds` is put right.
+void psRecount(Source& file, const std::vector<RawSound*>& sounds, std::map<const RawSound*, std::vector<RawSound>>* glued = nullptr);
 
 // How well each way of weaving two channels fits a stretch, the best first (heard at several places of it).
 // `only`: just these sizes of block are tried.

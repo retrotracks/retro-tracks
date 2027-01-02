@@ -11,7 +11,11 @@
 
 namespace gamemusic {
 
-std::unique_ptr<Container> openAmiga(const std::shared_ptr<Source>& image, const std::string& kind);
+// `others`: the game's other disks. They only serve kMachine, a file beside the disk's own: all of them for a small Amiga, which
+// plays a game whose songs no reader finds (chips/amiga500.cpp).
+using AmigaDisks = std::vector<std::pair<std::string, std::shared_ptr<Source>>>;
+std::unique_ptr<Container> openAmiga(const std::shared_ptr<Source>& image, const std::string& kind, const AmigaDisks& others = {});
+constexpr const char* kAmigaMachine = "rom.adf";
 // The Amiga's CD consoles (CD32, CDTV): beside the CD's own music, songs as on the disks. The disc's list of files stays as
 // it is; a song's file is "&&amiga/<file on the disc>", unpacked, or two of them joined.
 constexpr const char* kAmigaCd = "&&amiga/";

@@ -28,6 +28,7 @@ struct Sample {
   uint32_t at = 0, count = 0, loopFrom = 0, loopLength = 0;
   int kind = 0, key = 60, rate = 32000;
   uint32_t numbers = 0;  // where its decoding numbers lie in the directory
+  int home = -1;         // the bank that has it, when it is another
 };
 struct Envelope { double attack = 0, decay = 0, sustain = 1, release = 0; };  // seconds
 struct Spread { int object = 0, low = 0, high = 127, transpose = 0, volume = 127, pan = 64; };
@@ -47,6 +48,7 @@ struct Bank {
   std::map<int, Sample> samples;
   std::vector<uint8_t> directory;
   std::shared_ptr<Source> data;
+  std::map<int, MusyxBank::Stream> streams;
   std::map<int, std::shared_ptr<std::vector<int16_t>>> decoded;
   std::mutex lock;
 };
@@ -230,21 +232,33 @@ public:
   std::vector<Song> songs;
 
   std::shared_ptr<std::vector<int16_t>> sound(Bank& b, int id) {
+    if (const auto it = b.samples.find(id); it != b.samples.end() && it->second.home >= 0) return sound(*banks[size_t(it->second.home)], id);
     std::lock_guard<std::mutex> hold(b.lock);
     if (const auto it = b.decoded.find(id); it != b.decoded.end()) return it->second;
+    for (const auto& [owner, stream] : b.streams) {
+      if (!stream.both || (owner != id && stream.other != id)) continue;
+      const auto pcm = stream.both();
+      auto left = std::make_shared<std::vector<int16_t>>(pcm.size() / 2), right = std::make_shared<std::vector<int16_t>>(pcm.size() / 2);
+      for (size_t i = 0; i < left->size(); ++i) (*left)[i] = pcm[i * 2], (*right)[i] = pcm[i * 2 + 1];
+      b.decoded[owner] = left;
+      if (stream.other >= 0) b.decoded[stream.other] = right;
+      return id == owner ? left : right;
+    }
     auto out = std::make_shared<std::vector<int16_t>>();
     const auto it = b.samples.find(id);
-    if (it != b.samples.end() && b.data) decode(b, it->second, *out);
+    const auto long_ = b.streams.find(id);
+    if (it != b.samples.end() && long_ != b.streams.end()) decode(b, *long_->second.file, it->second, *out);
+    else if (it != b.samples.end() && b.data) decode(b, *b.data, it->second, *out);
     b.decoded[id] = out;
     return out;
   }
 
 private:
-  static void decode(const Bank& b, const Sample& s, std::vector<int16_t>& out) {
+  static void decode(const Bank& b, Source& data, const Sample& s, std::vector<int16_t>& out) {
     const size_t bytes = s.kind == 2 ? size_t(s.count) * 2 : s.kind == 3 ? 256 + (size_t(s.count) + 63) / 64 * 40 : (size_t(s.count) + 13) / 14 * 8;
-    if (s.count > (48u << 20) || int64_t(s.at) >= b.data->size()) return;
-    std::vector<uint8_t> raw(std::min<size_t>(bytes, size_t(b.data->size() - int64_t(s.at))));
-    if (raw.empty() || !b.data->read(s.at, raw.data(), raw.size())) return;
+    if (s.count > (48u << 20) || int64_t(s.at) >= data.size()) return;
+    std::vector<uint8_t> raw(std::min<size_t>(bytes, size_t(data.size() - int64_t(s.at))));
+    if (raw.empty() || !data.read(s.at, raw.data(), raw.size())) return;
     out.reserve(s.count);
     if (s.kind == 2) {
       for (size_t i = 0; i + 1 < raw.size() && out.size() < s.count; i += 2) out.push_back(int16_t(be16(&raw[i])));
@@ -354,7 +368,42 @@ bool readBank(const MusyxBank& from, Bank& b) {
     one.loopFrom = be32(&s[o + k + 8]), one.loopLength = be32(&s[o + k + 12]), one.numbers = entry < 32 ? 0 : be32(&s[o + 28]);
     if (one.rate > 0 && one.count) b.samples[be16(&s[o])] = one;
   }
-  return !b.macros.empty() && !b.samples.empty() && !b.groups.empty();
+  // (A long recording is only a ring of a second there, filled while it plays; here it is read whole.)
+  for (const auto& [id, stream] : from.streams) {
+    const auto it = b.samples.find(id);
+    if (it != b.samples.end() && stream.both) {
+      it->second.count = uint32_t(stream.samples), it->second.loopFrom = it->second.loopLength = 0;
+      if (const auto side = b.samples.find(stream.other); side != b.samples.end()) side->second.count = it->second.count, side->second.loopFrom = side->second.loopLength = 0;
+      b.streams[id] = stream;
+      continue;
+    }
+    if (it == b.samples.end() || it->second.kind != 5 || !stream.file || stream.size < 16) continue;
+    it->second.at = uint32_t(stream.from), it->second.count = uint32_t(stream.size / 8 * 14), it->second.loopFrom = 0, it->second.loopLength = 0;  // (the song starts it again)
+    b.streams[id] = stream;
+  }
+  return !b.macros.empty() && (from.shares || (!b.samples.empty() && (!b.groups.empty() || from.effects)));
+}
+
+// A song that is an instrument of the bank (musyxOwn): how long it waits before it begins again, and from where, in thousandths of a second. False: it plays
+// no recording, or not long enough.
+bool effectTimes(const Bank& b, int object, int64_t& from, int64_t& to, int depth = 0) {
+  from = -1, to = 0;
+  const auto it = b.macros.find(object);
+  if (it == b.macros.end() || depth > 3) return false;
+  std::vector<int64_t> at;
+  bool sounds = false;
+  for (const Command& c : it->second) {
+    at.push_back(to);
+    if (c[0] == 0x07 && u16(c, 6) != 0xFFFF) to += u16(c, 6);
+    if (c[0] == 0x10 && b.samples.count(u16(c, 1))) sounds = true;
+    if (c[0] == 0x05 && u16(c, 6) == 0xFFFF && size_t(u16(c, 4)) < at.size()) { from = at[size_t(u16(c, 4))]; break; }
+    if (c[0] == 0x00) break;
+  }
+  if (sounds && to > 0) return true;
+  int64_t f = -1, t = 0;
+  bool any = false;
+  for (const Command& c : it->second) if (c[0] == 0x08 && effectTimes(b, u16(c, 2), f, t, depth + 1) && t > to) from = f, to = t, any = true;
+  return any;
 }
 
 // How many of a song's notes each program plays; -1: the one its setup names for the channel.
@@ -533,6 +582,83 @@ size_t projectAt(const std::vector<uint8_t>& b, size_t o) {
 
 } // namespace
 
+namespace {
+// A head kept elsewhere, then the rest of the file.
+class HeadedSource : public Source {
+public:
+  HeadedSource(std::vector<uint8_t> head, std::shared_ptr<Source> rest) : head_(std::move(head)), rest_(std::move(rest)) {}
+  int64_t size() const override { return int64_t(head_.size()) + rest_->size(); }
+  bool read(int64_t at, void* into, size_t size) override {
+    uint8_t* to = static_cast<uint8_t*>(into);
+    if (at < 0 || at + int64_t(size) > this->size()) return false;
+    const size_t here = at < int64_t(head_.size()) ? std::min(size, head_.size() - size_t(at)) : 0;
+    std::copy_n(head_.begin() + (here ? at : 0), here, to);
+    return here == size || rest_->read(at + int64_t(here) - int64_t(head_.size()), to + here, size - here);
+  }
+
+private:
+  std::vector<uint8_t> head_;
+  std::shared_ptr<Source> rest_;
+};
+} // namespace
+
+MusyxParts musyxLevels(const std::shared_ptr<Source>& pack, const std::function<std::shared_ptr<Source>(int)>& stream, const std::function<std::vector<int16_t>(std::shared_ptr<Source>)>& vorbis) {
+  // The head: how long it is, where the banks' table stands (how many, then where each one's row is). A row: where the project, the instruments, the directory
+  // and the recordings are and how long each is; the same for the list of long recordings; how many songs, where their list is. That list: where the song is, how
+  // long, its group and its number. The list of long recordings: number, its right side's (or 0), where in the bank's own file, how long. Vorbis ones (kind 6 in
+  // the directory) have the head of their file there, after its length.
+  MusyxParts out;
+  uint8_t h[16];
+  if (!pack || pack->size() < 0x1000 || !pack->read(0, h, sizeof h) || be32(h) < 64 || be32(h) > 1 << 20 || be32(h) >= uint32_t(pack->size()) || be32(h + 4) >= be32(h) || (be32(h + 8) != 12 && be32(h + 8) != 32)) return out;
+  std::vector<uint8_t> head(be32(h));
+  if (!pack->read(0, head.data(), head.size())) return out;
+  const auto at = [&](size_t p) { return p + 4 <= head.size() ? be32(&head[p]) : 0u; };
+  const auto part = [&](size_t row, size_t n, size_t most) {
+    std::vector<uint8_t> d(std::min<size_t>(at(row + n * 8 + 4), most));
+    if (d.empty() || !pack->read(at(row + n * 8), d.data(), d.size())) d.clear();
+    return d;
+  };
+  const size_t table = at(4), count = at(table);
+  for (size_t i = 0; i < count && i < 1000; ++i) {
+    const size_t row = at(table + 4 + i * 4), songs = at(row + 40), list = at(row + 44);
+    MusyxBank b;
+    b.name = "Bank " + std::to_string(i), b.project = part(row, 0, 4 << 20), b.pool = part(row, 1, 4 << 20), b.directory = part(row, 2, 1 << 20), b.shares = true;
+    if (!musyxProject(b.project.data(), b.project.size()) || b.pool.size() < 16) continue;
+    if (at(row + 28)) b.samples = slice(pack, at(row + 24), at(row + 28));
+    const auto longs = part(row, 4, 64 << 10);
+    if (longs.size() >= 16) {
+      const auto file = stream(int(i));
+      for (size_t p = 0; file && p + 12 <= longs.size() && be16(&longs[p]) != 0xFFFF; p += 12) {
+        MusyxBank::Stream one{file, be32(&longs[p + 4]), be32(&longs[p + 8])};
+        const int id = be16(&longs[p]);
+        if (one.size < 16 || one.from + one.size > file->size()) continue;
+        const std::vector<uint8_t>& d = b.directory;
+        for (size_t o = 0; o + 32 <= d.size() && be32(&d[o]) != 0xFFFFFFFF; o += 32) {
+          const size_t numbers = be32(&d[o + 28]);
+          if (be16(&d[o]) != id || d[o + 16] != 6 || !numbers || numbers + 0x80 > d.size()) continue;
+          const size_t size = be32(&d[numbers]);
+          if (size < 0x80 || numbers + 4 + size > d.size() || std::memcmp(&d[numbers + 4], "VID1", 4)) continue;
+          for (size_t q = numbers + 4; q + 48 <= numbers + 0x80; q += 4) if (std::memcmp(&d[q], "VAUD", 4) == 0) one.samples = be32(&d[q + 32]);
+          if (one.samples <= 0 || one.samples > 48 << 20) continue;
+          const auto whole = std::make_shared<HeadedSource>(std::vector<uint8_t>(d.begin() + int64_t(numbers) + 4, d.begin() + int64_t(numbers + 4 + size)), slice(file, one.from, one.size));
+          one.other = be16(&longs[p + 2]) ? be16(&longs[p + 2]) : -1, one.both = [whole, vorbis] { return vorbis(whole); };
+        }
+        b.streams[id] = one;
+      }
+    }
+    for (size_t k = 0; k < songs && k < 1000; ++k) {
+      const size_t from = at(list + k * 12), size = at(list + k * 12 + 4);
+      MusyxNotes n;
+      n.data.resize(std::min<size_t>(size, 1 << 20));
+      if (n.data.size() < 0x118 || !pack->read(int64_t(from), n.data.data(), n.data.size()) || !musyxNotes(n.data.data(), n.data.size())) continue;
+      n.name = "Song " + std::to_string(out.songs.size() + 1), n.nameless = true, n.from = from, n.bank = int(out.banks.size()), n.group = int(at(list + k * 12 + 8) >> 16), n.setup = int(at(list + k * 12 + 8) & 0xFFFF);
+      out.songs.push_back(std::move(n));
+    }
+    out.banks.push_back(std::move(b));
+  }
+  return out;
+}
+
 MusyxParts musyxParts(const std::vector<uint8_t>& pack, const std::string& named) {
   MusyxParts out;
   const size_t size = pack.size();
@@ -627,6 +753,109 @@ MusyxParts musyxParts(const std::vector<uint8_t>& pack, const std::string& named
   return out;
 }
 
+// Hudson's sound file (Mario Party 4, "GSND"): pairs of place and size; the third pair tells of the groups (32 bytes each: number, ., where its parts are and how
+// long, where its recordings are and how long), the fourth of the songs (16 each: the project's number, the song's number, where and how long), the sixth holds the
+// groups' parts (each: where the instruments, the project, the directory and the songs are), the seventh the recordings.
+MusyxParts musyxHudson(const std::shared_ptr<Source>& file) {
+  MusyxParts out;
+  uint8_t h[0x50];
+  const int64_t size = file->size();
+  if (!file->read(0, h, sizeof h)) return out;
+  auto part = [&](int64_t at, int64_t long_) {
+    std::vector<uint8_t> d;
+    if (at < 0x60 || long_ < 16 || long_ > (4 << 20) || at + long_ > size) return d;
+    d.resize(size_t(long_));
+    if (!file->read(at, d.data(), d.size())) d.clear();
+    return d;
+  };
+  const std::vector<uint8_t> groups = part(be32(h + 0x20), be32(h + 0x24)), songs = part(be32(h + 0x28), be32(h + 0x2C));
+  const int64_t data = be32(h + 0x38), recordings = be32(h + 0x40);
+  std::map<int, std::pair<int, size_t>> banks;  // the project's number -> which bank, where its group's songs begin
+  std::vector<int64_t> starts;
+  if (songs.empty()) return out;
+  for (size_t o = 0; o + 32 <= groups.size(); o += 32) {
+    const std::vector<uint8_t> g = part(data + be32(&groups[o + 4]), be32(&groups[o + 8]));
+    if (g.size() < 0x40) continue;
+    const size_t pool = be32(&g[0]), project = be32(&g[4]), directory = be32(&g[8]), notes = be32(&g[12]);
+    if (pool < 16 || project <= pool || directory <= project || notes <= directory || notes > g.size()) continue;
+    MusyxBank b;
+    b.name = "group " + std::to_string(o / 32);
+    b.pool.assign(g.begin() + ptrdiff_t(pool), g.begin() + ptrdiff_t(project)), b.project.assign(g.begin() + ptrdiff_t(project), g.begin() + ptrdiff_t(directory)), b.directory.assign(g.begin() + ptrdiff_t(directory), g.begin() + ptrdiff_t(notes));
+    const int64_t from = recordings + be32(&groups[o + 12]), long_ = be32(&groups[o + 16]);
+    if (!musyxProject(b.project.data(), b.project.size()) || be16(&b.project[6]) != 0 || from + long_ > size) continue;
+    b.samples = slice(file, from, std::min(size - from, long_ + 64));
+    banks.emplace(be16(&b.project[4]), std::make_pair(int(out.banks.size()), size_t(o)));
+    starts.push_back(data + be32(&groups[o + 4]) + int64_t(notes));
+    out.banks.push_back(std::move(b));
+  }
+  for (size_t o = 0; o + 16 <= songs.size(); o += 16) {
+    const auto it = banks.find(be16(&songs[o]));
+    if (it == banks.end()) continue;
+    MusyxNotes n;
+    n.data = part(starts[size_t(it->second.first)] + be32(&songs[o + 4]), be32(&songs[o + 8]));
+    if (!musyxNotes(n.data.data(), n.data.size())) continue;
+    n.name = "Song " + std::to_string(o / 16 + 1), n.nameless = true, n.bank = it->second.first, n.setup = be16(&songs[o + 2]);
+    out.songs.push_back(std::move(n));
+  }
+  return out;
+}
+
+// Resident Evil: eight pairs, where a part is and how long: the instruments, the project, the directory, nothing, a song, the recordings. Resident Evil 3: how long the
+// instruments, the project and the directory are, then these, then the recordings. Its project has no songs but a list of sound effects (16 pairs
+// of numbers; an effect's second number is what it plays), and the music is an effect that starts two recordings, left and right, waits and begins again.
+// Tales of Symphonia: a 4, then four pairs, place and size: the project, the instruments, the directory, the recordings; the songs are files of their own (only the
+// bank comes back, and only when its project is for songs).
+MusyxParts musyxOwn(const std::shared_ptr<Source>& file, const std::string& named) {
+  MusyxParts out;
+  uint8_t h[64];
+  if (!file || file->size() < 0x400 || !file->read(0, h, sizeof h)) return out;
+  if (std::memcmp(h, "GSND", 4) == 0) return musyxHudson(file);
+  const int64_t size = file->size();
+  auto part = [&](int64_t at, int64_t long_) {
+    std::vector<uint8_t> d;
+    if (at < 12 || long_ < 16 || long_ > (4 << 20) || at + long_ > size) return d;
+    d.resize(size_t(long_));
+    if (!file->read(at, d.data(), d.size())) d.clear();
+    return d;
+  };
+  MusyxBank b;
+  b.name = named;
+  int64_t recordings = 0;
+  MusyxNotes song;
+  song.name = named, song.nameless = true;
+  if (be32(h) == 4 && be32(h + 4) == 0x40 && be32(h + 12) >= 0x40 + be32(h + 8) && be32(h + 20) >= be32(h + 12) + be32(h + 16) && be32(h + 28) >= be32(h + 20) + be32(h + 24) && int64_t(be32(h + 28)) + be32(h + 32) <= size) {
+    b.project = part(be32(h + 4), be32(h + 8)), b.pool = part(be32(h + 12), be32(h + 16)), b.directory = part(be32(h + 20), be32(h + 24)), recordings = be32(h + 28);
+    if (b.project.empty() || be16(&b.project[6]) != 0) return out;
+  } else if (be32(h) == 0x40 && be32(h + 8) > 0x40 && be32(h + 16) > be32(h + 8) && be32(h + 32) >= be32(h + 16) && be32(h + 40) >= be32(h + 32) && int64_t(be32(h + 40)) + be32(h + 44) <= size) {
+    b.pool = part(0x40, be32(h + 4)), b.project = part(be32(h + 8), be32(h + 12)), b.directory = part(be32(h + 16), be32(h + 20)), song.data = part(be32(h + 32), be32(h + 36)), recordings = be32(h + 40);
+  } else if (be32(h + 12) == 16 && be32(h) > 0x20 && be32(h) < 0x10000 && be32(h + 4) >= 48 && be32(h + 4) < 0x10000 && be32(h + 8) >= 0x48 && be32(h + 8) < 0x10000) {
+    const int64_t project = 12 + int64_t(be32(h)), directory = project + be32(h + 4);
+    recordings = directory + be32(h + 8);
+    b.pool = part(12, be32(h)), b.project = part(project, be32(h + 4)), b.directory = part(directory, be32(h + 8));
+  } else return out;
+  if (b.pool.empty() || b.directory.empty() || !musyxProject(b.project.data(), b.project.size()) || recordings + musyxExtent(b.directory) > size + 64) return out;
+  b.samples = slice(file, recordings, size - recordings);
+  out.banks.push_back(b);
+  if (!song.data.empty()) {
+    if (musyxNotes(song.data.data(), song.data.size())) out.songs.push_back(std::move(song));
+    return out;
+  }
+  const std::vector<uint8_t>& p = out.banks[0].project;
+  if (be16(&p[6]) != 1 || be32(h) == 4) return out;
+  const size_t list = be32(&p[28]);
+  if (list + 4 > p.size()) return out;
+  out.banks[0].effects = true;
+  std::set<int> seen;
+  for (size_t i = 0, o = list + 4; i < be16(&p[list]) && o + 10 <= p.size(); ++i, o += 10) {
+    const int object = be16(&p[o + 2]);
+    if (!seen.insert(object).second) continue;
+    MusyxNotes n;
+    n.name = named, n.nameless = true, n.effect = object;
+    out.songs.push_back(std::move(n));
+  }
+  return out;
+}
+
 char musyxPart(const std::vector<uint8_t>& b) {
   if (b.size() < 64) return 0;
   if (be32(&b[0]) == 0x10) return poolAt(b, 0) ? 'i' : 0;
@@ -667,7 +896,15 @@ std::shared_ptr<MusyxArchive> openMusyx(std::vector<MusyxBank> banks, std::vecto
     if (good) a->banks.push_back(std::move(one));
   }
   if (a->banks.empty()) return nullptr;
-  struct Place { Uses uses; int number = -1, order = 0, wanted = -1; };
+  if (banks[0].shares) for (size_t i = 0; i < a->banks.size(); ++i) for (size_t k = 0; k < a->banks.size(); ++k) {
+    Bank& to = *a->banks[i];
+    const Bank& other = *a->banks[k];
+    if (i == k) continue;
+    to.macros.insert(other.macros.begin(), other.macros.end()), to.tables.insert(other.tables.begin(), other.tables.end());
+    to.maps.insert(other.maps.begin(), other.maps.end()), to.layers.insert(other.layers.begin(), other.layers.end());
+    for (const auto& [id, s] : other.samples) if (Sample there = s; s.home < 0) there.home = int(k), to.samples.emplace(id, there);
+  }
+  struct Place { Uses uses; int number = -1, order = 0, wanted = -1; bool exact = false; };
   std::vector<Place> places;
   std::vector<bool> unsure;
   std::map<int, int> surest;  // bank -> songs that are certainly its
@@ -675,6 +912,32 @@ std::shared_ptr<MusyxArchive> openMusyx(std::vector<MusyxBank> banks, std::vecto
   for (const MusyxNotes& n : songs) {
     Song song;
     song.name = n.name;
+    if (n.effect >= 0) {
+      // (Its own program of a group made up here, held for ever; 156.25 beats a minute make a tick a thousandth of a second.)
+      Bank& b = *a->banks[0];
+      int64_t from = -1, to = 0;
+      if (!effectTimes(b, n.effect, from, to) || to < 10000) continue;
+      bool part = false;  // (started by another one)
+      for (const auto& [id, macro] : b.macros) for (const Command& c : macro) part = part || (id != n.effect && c[0] == 0x08 && u16(c, 2) == n.effect);
+      if (part) continue;
+      Group g;
+      g.programs[0] = n.effect;
+      Setup s;
+      for (auto& channel : s.channels) channel = {0, 127, 64, 0, 0};
+      g.setups.push_back(s);
+      song.bank = 0, song.group = int(b.groups.size()), song.setup = 0;
+      b.groups.push_back(std::move(g));
+      NoteTrack t;
+      Event note;
+      note.a = 60, note.b = 127, note.value = 1 << 30;
+      t.events.push_back(note);
+      t.end = uint32_t(to), t.loopTo = from;
+      song.tracks.push_back(std::move(t));
+      song.tempo.push_back({0, 156.25});
+      song.print = uint64_t(n.effect) + 1;
+      a->songs.push_back(std::move(song)), unsure.push_back(false), places.push_back({});
+      continue;
+    }
     bool earlier = false;
     const bool good = readSong(n.data, song, &earlier);
     if (good) ++(earlier ? early : late);
@@ -695,6 +958,15 @@ std::shared_ptr<MusyxArchive> openMusyx(std::vector<MusyxBank> banks, std::vecto
           serve[int(i)] = std::max(serve[int(i)], share);
           if (all > best) best = all, plain = share, related = std::max(name >= 0.6 ? name : 0, folder), song.bank = int(i), song.group = int(g), song.setup = int(s);
         }
+    }
+    if (n.group >= 0 && n.bank >= 0) {
+      const int home = size_t(n.bank) < banked.size() ? banked[size_t(n.bank)] : -1;
+      song.bank = -1;
+      if (home >= 0) for (size_t g = 0; g < a->banks[size_t(home)]->groups.size(); ++g) {
+        const Group& group = a->banks[size_t(home)]->groups[g];
+        for (size_t s = 0; group.id == n.group && s < group.setups.size(); ++s) if (group.setups[s].song == n.setup) song.bank = home, song.group = int(g), song.setup = int(s);
+      }
+      plain = song.bank < 0 ? 0 : 1, place.exact = true;
     }
     if (std::getenv("MUSYXDEBUG"))
       std::fprintf(stderr, "%s: tracks %zu, fit %.2f %.2f, bank %d group %d setup %d, %s\n", song.name.c_str(), song.tracks.size(), plain, best, song.bank, song.group, song.setup, song.bank < 0 ? "" : a->banks[size_t(song.bank)]->name.c_str());
@@ -735,7 +1007,7 @@ std::shared_ptr<MusyxArchive> openMusyx(std::vector<MusyxBank> banks, std::vecto
     };
     double most = 0, sums[6] = {};
     for (size_t i = 0; i < a->songs.size(); ++i) {
-      if (a->songs[i].bank != int(b)) continue;
+      if (a->songs[i].bank != int(b) || places[i].exact) continue;
       most += worth(places[i], a->songs[i].group, a->songs[i].setup);
       for (int rule = 0; rule < 6; ++rule) if (const auto c = choice(places[i], rule); c.first >= 0) sums[rule] += worth(places[i], c.first, c.second) * (rule % 3 ? 1 : 1.01);
     }
@@ -743,7 +1015,7 @@ std::shared_ptr<MusyxArchive> openMusyx(std::vector<MusyxBank> banks, std::vecto
     if (std::getenv("MUSYXDEBUG") && most > 0) std::fprintf(stderr, "RULE %s%+d for %s: %.1f of %.1f\n", rule < 3 ? "place" : "number", rule % 3 == 1 ? -1 : int(rule % 3 == 2), bank.name.c_str(), sums[rule], most);
     if (sums[rule] < most * 0.88) continue;
     for (size_t i = 0; i < a->songs.size(); ++i) {
-      if (a->songs[i].bank != int(b)) continue;
+      if (a->songs[i].bank != int(b) || places[i].exact) continue;
       const auto c = choice(places[i], rule);
       if (c.first < 0 || fits(places[i].uses, bank.groups[size_t(c.first)], bank.groups[size_t(c.first)].setups[size_t(c.second)]) < 0.5) continue;
       a->songs[i].group = c.first, a->songs[i].setup = c.second;
@@ -1276,6 +1548,67 @@ void MusyxPlayer::measure(int64_t& length, int64_t& loopStart, int64_t& loopEnd)
   }
   if (to > from && from >= 0) loopStart = samplesAt(double(from)), length = loopEnd = samplesAt(double(to));
   else length = samplesAt(double(last)) + 2 * kRate;
+  if (s.bank->streams.empty()) return;
+  // (Rebel Strike's songs are one note that starts a long recording, then an empty stretch that goes round for ever. What is heard is up to the instrument: it
+  // plays its recordings to their ends one after another and may begin again with one of them.)
+  if (loopEnd >= 0) {
+    for (const NoteTrack& t : s.song->tracks) for (const Event& e : t.events) if (e.kind == Event::Note && int64_t(e.tick) >= from && int64_t(e.tick) < to) return;
+    loopStart = loopEnd = -1, length = samplesAt(double(last));
+  }
+  const auto isLong = [&](int id) { return std::any_of(s.bank->streams.begin(), s.bank->streams.end(), [&](const auto& x) { return x.first == id || (x.second.other >= 0 && x.second.other == id); }); };
+  const std::function<void(int, int64_t&, int64_t&, int)> walk = [&](int number, int64_t& start, int64_t& end, int depth) {
+    std::map<std::pair<int, size_t>, int64_t> seen;
+    int64_t time = 0, playing = 0, others = 0;
+    size_t step = 0;
+    start = end = -1;
+    for (int guard = 0; guard < 2000; ++guard) {
+      const auto macro = s.bank->macros.find(number);
+      if (macro == s.bank->macros.end() || step >= macro->second.size()) break;
+      if (const auto [it, fresh] = seen.emplace(std::make_pair(number, step), time); !fresh) {
+        end = std::max(time, others);
+        if (time > it->second) start = it->second, end = time;
+        return;
+      }
+      const Command& c = macro->second[step++];
+      if (c[0] <= 1) break;
+      if (c[0] == 0x10) {
+        const auto sample = isLong(u16(c, 1)) ? s.bank->samples.find(u16(c, 1)) : s.bank->samples.end();
+        playing = sample != s.bank->samples.end() ? int64_t(double(sample->second.count) * kRate / sample->second.rate) : 0;
+      } else if ((c[0] == 0x04 || c[0] == 0x07) && c[3] && u16(c, 6) == 0xFFFF) {
+        time += playing, playing = 0;
+      } else if (c[0] == 0x04 || c[0] == 0x07) {
+        if (u16(c, 6) != 0xFFFF) time += int64_t((c[0] == 7 || c[5] ? double(u16(c, 6)) : s.milliseconds(c)) * kRate / 1000);
+      } else if (c[0] == 0x08 && depth < 4) {
+        int64_t its = -1, until = -1;
+        walk(u16(c, 2), its, until, depth + 1);
+        others = std::max(others, time + until);
+      } else if (c[0] == 0x06) {
+        number = u16(c, 2), step = size_t(u16(c, 4));
+      }
+    }
+    end = std::max(time + playing, others);
+  };
+  // (A short note may start a long recording that plays on to its end.)
+  for (const NoteTrack& t : s.song->tracks) {
+    int program = s.setup->channels[size_t(t.channel)][0];
+    for (const Event& e : t.events) {
+      if (e.kind == Event::Program) program = e.a;
+      if (e.kind != Event::Note) continue;
+      const auto it = (t.channel == 9 ? s.group->drums : s.group->programs).find(program);
+      std::vector<int> objects;
+      if (it != (t.channel == 9 ? s.group->drums : s.group->programs).end()) objects.push_back(it->second);
+      for (size_t i = 0; i < objects.size() && i < 64; ++i) {
+        if (const auto l = s.bank->layers.find(objects[i]); l != s.bank->layers.end()) for (const Spread& p : l->second) if (e.a >= p.low && e.a <= p.high) objects.push_back(p.object);
+        if (const auto k = s.bank->maps.find(objects[i]); k != s.bank->maps.end() && e.a < k->second.size()) objects.push_back(k->second[e.a].object);
+        if (!s.bank->macros.count(objects[i])) continue;
+        int64_t start = -1, end = -1;
+        walk(objects[i], start, end, 0);
+        const int64_t here = samplesAt(double(e.tick));
+        length = std::max(length, here + end);
+        if (start >= 0 && here + end > loopEnd) loopStart = here + start, loopEnd = here + end;
+      }
+    }
+  }
 }
 
 int MusyxPlayer::render(int16_t* stereo, int frames) {

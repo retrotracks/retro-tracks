@@ -72,6 +72,8 @@ data class Song(
     val jingle: Boolean = false,
     /** How often it was listened to. */
     val plays: Int = 0,
+    /** The game it is from, on a disc that holds several (a collection, the old games in Super Smash Bros. Brawl); else empty. */
+    val sect: String = "",
 ) {
     val cut get() = to > 0
     val kind get() = if (!music) SOUND else if (jingle) JINGLE else MUSIC
@@ -88,6 +90,46 @@ class SongList(val id: Long, val name: String, val count: Int, val seconds: Doub
 
 /** Is a song of the same name as long as it was? (Measured better, it can be up to 1 % longer.) */
 private fun asLong(a: Double, b: Double) = kotlin.math.abs(a - b) < maxOf(1.5, b * 0.015)
+
+/**
+ * Where in the game a song begins, or its number there, without how it is read: that part of its place changes when it is
+ * put right ("x/@000289823904-10289152~b32000x2i2.genh", "rom.nes/@chip~...~m6..32154.8.vgm"; [number]: whether the song
+ * repeats, the "m", doesn't count either). Null: its place says no more.
+ */
+private fun spot(file: String, number: Boolean = false): String? {
+    val at = file.lastIndexOf('/') + 1
+    val m = SPOT.matchEntire(file.substring(at)) ?: return null
+    return file.substring(0, at) + (m.groups[1]?.value ?: ((if (number) "#" else m.groups[2]!!.value) + m.groups[3]!!.value))
+}
+private val SPOT = Regex("""@(\d+)-\d+~.*|@[a-z]+~.*~([a-z]+)(\d+)\.\..*""")
+/** The music program of a cartridge's song ("rom.nes/@chip~..."): a game can have two, and both number their songs from 1. */
+private fun program(file: String) = if (numbered(file)) file.substringBeforeLast('~') else null
+
+/** Finds the song that lies where another one lay, when a game's songs were cut anew ("x/@<from>-<size>~..."; [of]: the songs as they are now). */
+private class Lying<T>(of: Iterable<T>, place: (T) -> Triple<String, String, Int>) {
+    private class At<T>(val from: Long, val to: Long, val song: T)
+    private val songs = HashMap<String, ArrayList<At<T>>>()
+    private fun <S> cut(part: String, file: String, sub: Int, song: S): Pair<String, At<S>>? {
+        val m = RANGE.find(file) ?: return null
+        val from = m.groupValues[1].toLongOrNull() ?: return null
+        return "$part\t${file.substring(0, m.range.first)}\t$sub" to At(from, from + (m.groupValues[2].toLongOrNull() ?: return null), song)
+    }
+    init { for (s in of) place(s).let { (part, file, sub) -> cut(part, file, sub, s) }?.let { (k, a) -> songs.getOrPut(k) { ArrayList() } += a } }
+    /** Nothing when two lie there alike. */
+    fun where(part: String, file: String, sub: Int): T? {
+        val (k, old) = cut(part, file, sub, Unit) ?: return null
+        val size = (old.to - old.from).toDouble()
+        val both = songs[k].orEmpty().mapNotNull { a -> (minOf(a.to, old.to) - maxOf(a.from, old.from)).takeIf { it > 0 }?.let { a to it } }.sortedByDescending { it.second }
+        val (a, n) = both.firstOrNull() ?: return null
+        if (n < size * 0.3 || n < size * 0.5 && n < (a.to - a.from) * 0.5 || both.size > 1 && both[1].second > n * 0.8) return null
+        return a.song
+    }
+}
+private val RANGE = Regex("""@(\d+)-(\d+)~[^/]*$""")
+/** To the thousandth, as it is written in the lists: in a game with hundreds of songs many are nearly as long as another. */
+private fun justAsLong(a: Double, b: Double) = kotlin.math.abs(a - b) < 0.002
+/** A cartridge's song has a number: one as long as it is with another number is another song. */
+private fun numbered(file: String) = spot(file)?.let { it != spot(file, true) } == true
 
 /** The orders a list of songs can be in: the newest first, by name, by game, the most played first. */
 const val SORT_NEW = 0
@@ -167,6 +209,8 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
         // (Plays, played: how often, and when last; signs: what the database's song list of this game was like when it
         // was taken, see SoundUpdates; newer: it has another one now.)
         for (name in listOf("plays", "played")) if (name !in songs) db.execSQL("ALTER TABLE songs ADD COLUMN $name INTEGER NOT NULL DEFAULT 0")
+        // (0.8.6. sect: the game a song is from, on a disc that holds several.)
+        if ("sect" !in songs) db.execSQL("ALTER TABLE songs ADD COLUMN sect TEXT NOT NULL DEFAULT ''")
         if ("signs" !in there) db.execSQL("ALTER TABLE albums ADD COLUMN signs TEXT NOT NULL DEFAULT ''")
         if ("newer" !in there) db.execSQL("ALTER TABLE albums ADD COLUMN newer INTEGER NOT NULL DEFAULT 0")
         // (How many songs each game has, counted without reading the songs themselves.)
@@ -288,11 +332,14 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
     /** The other copies of the games ([games]) and what they are called: the soundtrack that shows each, and its title. */
     fun copies(hidden: Boolean = false): List<Pair<Long, String>> = readableDatabase.rawQuery(
         "SELECT a.lead, a.title FROM albums a WHERE a.lead != 0 AND a.state = 1 AND $official AND (a.hidden = 0 OR ${if (hidden) 1 else 0} = 1)", null).all { getLong(0) to getString(1) }
+    /** The games inside other games ([Song.sect]): the soundtrack that holds each, and its name. */
+    fun inner(): List<Pair<Long, String>> = readableDatabase.rawQuery(
+        "SELECT DISTINCT a.lead, s.album, s.sect FROM songs s JOIN albums a ON a.id = s.album WHERE s.sect != '' AND s.gone = 0 AND a.state = 1", null).all { (if (getLong(0) != 0L) getLong(0) else getLong(1)) to getString(2) }
     fun titles(): List<Pair<Long, String>> = readableDatabase.rawQuery("SELECT id, title FROM albums", null).all { getLong(0) to getString(1) }
-    /** What every song and jingle in the lists is called, game after game: [each] gets its id, its soundtrack and its name. */
-    fun names(hidden: Boolean, each: (Long, Long, String) -> Unit) = readableDatabase.rawQuery("""SELECT s.id, s.album, $nameSql FROM songs s JOIN albums a ON a.id = s.album
+    /** What every song and jingle in the lists is called, game after game: [each] gets its id, its soundtrack, its name and the game inside it is from ("": none). */
+    fun names(hidden: Boolean, each: (Long, Long, String, String) -> Unit) = readableDatabase.rawQuery("""SELECT s.id, s.album, $nameSql, s.sect FROM songs s JOIN albums a ON a.id = s.album
         WHERE s.gone = 0 AND s.same = 0 AND $official AND ((s.hidden = 0 AND a.hidden = 0) OR ${if (hidden) 1 else 0} = 1) AND a.state = 1 AND COALESCE(s.kind, s.music) IN (1, 2)
-        ORDER BY a.title COLLATE NOCASE, s.album, s.place, s.cut_from""", null).use { c -> while (c.moveToNext()) each(c.getLong(0), c.getLong(1), c.getString(2)) }
+        ORDER BY a.title COLLATE NOCASE, s.album, s.place, s.cut_from""", null).use { c -> while (c.moveToNext()) each(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3)) }
 
     /** Files looked through whose game code is not known yet. */
     fun unidentified(): List<Pair<Long, String>> = readableDatabase.rawQuery(
@@ -414,7 +461,8 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
 
     /**
      * What a look through [album] found ([songs] null: nothing to read, [why]). Favourites and names of songs found again
-     * stay. Returns how many songs were not there before (see [takeBack]).
+     * stay. Returns how many songs are new, have another place than before or are left behind with their old one: the
+     * tracker is asked about them (see [takeBack]).
      */
     fun found(album: Long, stamp: String, why: String, songs: List<Song>?): Int {
         val db = writableDatabase
@@ -430,10 +478,11 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
             db.execSQL("UPDATE songs SET gone = 1 WHERE album = ?", arrayOf<Any>(album))
             // (A game looked at for the first time has no songs to look for among.)
             val had = db.rawQuery("SELECT 1 FROM songs WHERE album = ? LIMIT 1", arrayOf("$album")).use { it.moveToFirst() }
+            if (had) new += carry(db, album, songs.orEmpty())
             songs.orEmpty().forEachIndexed { i, s ->
                 val v = ContentValues().apply {
                     put("title", s.title); put("music", s.kind); put("seconds", s.seconds); put("loops", if (s.loops) 1 else 0)
-                    put("gain", s.gain); put("number", s.number); put("artist", s.artist); put("place", i); put("gone", 0)
+                    put("gain", s.gain); put("number", s.number); put("artist", s.artist); put("place", i); put("gone", 0); put("sect", s.sect)
                 }
                 if (!had || db.update("songs", v, "album = ? AND part = ? AND file = ? AND sub = ? AND cut_to = 0", arrayOf("$album", s.part, s.file, "${s.sub}")) == 0)
                     { db.insert("songs", null, v.apply { put("album", album); put("part", s.part); put("file", s.file); put("sub", s.sub) }); new++ }
@@ -447,10 +496,69 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
             db.update("albums", ContentValues().apply {
                 put("state", if (!songs.isNullOrEmpty()) 1 else if (why.isNotEmpty()) 3 else 2); put("why", why); put("stamp", stamp)
             }, "id = ?", arrayOf("$album"))
+            if (had) new += db.rawQuery("SELECT COUNT(*) FROM songs WHERE album = ? AND gone = 1 AND cut_to = 0", arrayOf("$album")).use { it.moveToFirst(); it.getInt(0) }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         return new
     }
+
+    /**
+     * A song's place says how it is read there, too, and both can be put right. Entries of [album] whose place is not among
+     * [songs] any more, but whose song is, get its new place: so a song has one entry, with what the game's page, playlists,
+     * favourites and the most played need to play it, and nothing of it is left behind. Returns how many did.
+     */
+    private fun carry(db: SQLiteDatabase, album: Long, songs: List<Song>): Int {
+        class Row(val id: Long, val part: String, val file: String, val sub: Int, val title: String, val seconds: Double)
+        fun at(part: String, file: String, sub: Int) = "$part\t$file\t$sub"
+        fun begins(part: String, file: String, sub: Int, number: Boolean) = spot(file, number)?.let { at(part, it, sub) }
+        val now = songs.associateByTo(LinkedHashMap()) { at(it.part, it.file, it.sub) }
+        val places = HashSet<String>()
+        val before = HashSet<String>()
+        // (Those that something is said of first: two old entries can be one song now.)
+        val left = db.rawQuery("""SELECT id, part, file, sub, title, seconds FROM songs WHERE album = ? AND cut_to = 0
+            ORDER BY id IN (SELECT song FROM listed) DESC, fav > 0 DESC, name IS NOT NULL DESC, kind IS NOT NULL OR hidden = 1 OR plays > 0 DESC, place""", arrayOf("$album"))
+            .all { Row(getLong(0), getString(1), getString(2), getInt(3), getString(4), getDouble(5)) }
+            .filterTo(ArrayList()) { r -> program(r.file)?.let { before += it }; at(r.part, r.file, r.sub).let { places += it; it !in now } }
+        val free = now.filterTo(LinkedHashMap()) { it.key !in places }
+        if (left.isEmpty() || free.isEmpty()) return 0
+        var moved = 0
+        fun each(find: (Row) -> Song?) = left.removeAll { r ->
+            val s = find(r)?.takeIf { free.remove(at(it.part, it.file, it.sub)) != null } ?: return@removeAll false
+            // (The pieces it was cut into go along, if it is as long as it was.)
+            db.execSQL("UPDATE OR IGNORE songs SET part = ?, file = ?, sub = ? WHERE album = ? AND part = ? AND file = ? AND sub = ?" + if (asLong(s.seconds, r.seconds)) "" else " AND cut_to = 0",
+                arrayOf<Any>(s.part, s.file, s.sub, album, r.part, r.file, r.sub))
+            moved++
+            true
+        }
+        fun Song.free() = at(part, file, sub) in free
+        val titles = free.values.groupBy { it.title }
+        each { r -> titles[r.title].orEmpty().filter { it.free() && asLong(it.seconds, r.seconds) }.minByOrNull { kotlin.math.abs(it.seconds - r.seconds) } }
+        // (The same number counts in the same music program only, or where one program took the place of the other.)
+        val programs = songs.mapNotNullTo(HashSet()) { program(it.file) }
+        fun same(old: String, new: String): Boolean { val a = program(old); val b = program(new); return a == b || a != null && b != null && a !in programs && b !in before }
+        for (number in listOf(false, true)) {
+            val spots = free.values.groupBy { begins(it.part, it.file, it.sub, number) }
+            val olds = left.groupBy { begins(it.part, it.file, it.sub, number) }
+            each { r -> begins(r.part, r.file, r.sub, number)?.let { k ->
+                spots[k]?.filter { same(r.file, it.file) }?.singleOrNull()?.takeIf { s -> s.free() && olds[k].orEmpty().count { same(it.file, s.file) } == 1 }
+            } }
+        }
+        val lying = Lying(songs) { Triple(it.part, it.file, it.sub) }
+        each { r -> lying.where(r.part, r.file, r.sub)?.takeIf { it.free() } }
+        // (By its length alone only when one song had it and one has it.)
+        fun key(seconds: Double) = Math.round(seconds * 100)
+        val lengths = songs.groupBy { key(it.seconds) }
+        val olds = left.groupBy { key(it.seconds) }
+        each { r ->
+            if (r.seconds <= 5 || numbered(r.file) || (-1..1).sumOf { d -> olds[key(r.seconds) + d].orEmpty().count { justAsLong(it.seconds, r.seconds) } } != 1) null
+            else (-1..1).flatMap { d -> lengths[key(r.seconds) + d].orEmpty() }.filter { justAsLong(it.seconds, r.seconds) }.singleOrNull()?.takeIf { it.free() && !numbered(it.file) }
+        }
+        return moved
+    }
+
+    /** Games with favourites or songs of playlists that were left behind with their old place when the game was put right. */
+    fun behind(): List<Soundtrack> = readableDatabase.rawQuery("""SELECT DISTINCT a.id FROM songs s JOIN albums a ON a.id = s.album
+        WHERE s.gone = 1 AND s.cut_to = 0 AND a.state = 1 AND a.away = 0 AND (s.fav > 0 OR s.id IN (SELECT song FROM listed))""", null).all { getLong(0) }.mapNotNull { album(it) }
 
     /** The soundtracks whose games are not here at the moment, for good. */
     fun dropAway() = several { SoundGroups.stale(context); for (id in readableDatabase.rawQuery("SELECT id FROM albums WHERE away = 1", null).all { getLong(0) }) {
@@ -488,27 +596,40 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
 
     /**
      * Gives the songs of [album] back what the tracker has of them: names, favourites, playlists... A song that lies
-     * elsewhere in the game than it did is found by its title and length; what was said of its old entry goes over to it.
-     * Returns the marks that have a new place now.
+     * elsewhere in the game than it did, or is read another way now, is found by its title and length or by where it begins;
+     * what was said of its old entry goes over to it. Returns the marks that have a new place now.
      */
     fun takeBack(album: Long, marks: List<SongMark>, lists: List<ListMark>, anyCopy: Boolean = false): List<SongMark> {
         val print = printOf(album)
-        // (Another copy of the same game is here and has them.)
-        if (!anyCopy && print.isNotEmpty() && readableDatabase.rawQuery("SELECT 1 FROM albums WHERE print = ? AND id != ? AND state = 1 AND away = 0 LIMIT 1", arrayOf(print, "$album")).use { it.moveToFirst() }) return emptyList()
+        // Other copies of the same game that are here: what one of them has needn't be said of this one's song as well.
+        // (Asked song by song: a playlist of this copy's songs was left behind with the old ones when its game was put right.)
+        val copies = if (anyCopy || print.isEmpty()) "" else readableDatabase.rawQuery("SELECT id FROM albums WHERE print = ? AND id != ? AND state = 1 AND away = 0", arrayOf(print, "$album")).all { getLong(0) }.joinToString(",")
+        fun there(part: String, file: String, sub: Int, from: Double, to: Double, has: String, vararg more: String) = copies.isNotEmpty() &&
+            readableDatabase.rawQuery("""SELECT 1 FROM songs s WHERE s.album IN ($copies) AND s.part = ? AND s.file = ? AND s.sub = ? AND s.gone = 0
+                AND ${if (to > 0) "s.cut_to > 0 AND ABS(s.cut_from - $from) < 0.05" else "s.cut_to = 0"} AND $has LIMIT 1""", arrayOf(part, file, "$sub", *more)).use { it.moveToFirst() }
+        val marked = "(s.name IS NOT NULL OR s.kind IS NOT NULL OR s.fav > 0 OR s.hidden = 1 OR s.plays > 0)"
+        val inList = "EXISTS (SELECT 1 FROM listed x JOIN lists l ON l.id = x.list WHERE x.song = s.id AND l.name = ?)"
         class Row(val id: Long, val part: String, val file: String, val sub: Int, val title: String, val seconds: Double, val gone: Boolean, val marked: Boolean)
         val rows = readableDatabase.rawQuery("""SELECT id, part, file, sub, title, seconds, gone, name IS NOT NULL OR kind IS NOT NULL OR fav > 0 OR hidden = 1 OR plays > 0 FROM songs
             WHERE album = ? AND cut_to = 0""", arrayOf("$album")).all { Row(getLong(0), getString(1), getString(2), getInt(3), getString(4), getDouble(5), getInt(6) == 1, getInt(7) == 1) }
         val places = rows.associateBy { "${it.part}\t${it.file}\t${it.sub}" }
         val titles = rows.filter { !it.gone }.groupBy { it.title }
         fun exact(m: SongMark) = places["${m.part}\t${m.file}\t${m.sub}"]
+        val spots = listOf(false, true).map { number -> lazy { rows.filter { !it.gone }.groupBy { r -> spot(r.file, number)?.let { "${r.part}\t${program(r.file)}\t$it\t${r.sub}" } } } }
+        val lying by lazy { Lying(rows.filter { !it.gone }) { Triple(it.part, it.file, it.sub) } }
+        // (By its length alone only when no other song that lost its place is as long.)
+        val lost by lazy { (marks + lists.map { it.song }).filter { it.to <= 0 && it.file.isNotEmpty() && exact(it)?.gone != false }.distinctBy { it.place }.map { it.seconds } }
         fun find(m: SongMark): Row? = exact(m)?.takeIf { !it.gone } ?: titles[m.title].orEmpty().filter { asLong(it.seconds, m.seconds) }.minByOrNull { kotlin.math.abs(it.seconds - m.seconds) }
-            ?: rows.filter { !it.gone && it.seconds > 5 && kotlin.math.abs(it.seconds - m.seconds) < 0.03 }.singleOrNull()
+            ?: listOf(false, true).firstNotNullOfOrNull { number -> spot(m.file, number)?.let { spots[if (number) 1 else 0].value["${m.part}\t${program(m.file)}\t$it\t${m.sub}"] }?.singleOrNull() }
+            ?: lying.where(m.part, m.file, m.sub)
+            ?: if (numbered(m.file) || lost.count { justAsLong(it, m.seconds) } > 1) null else rows.filter { !it.gone && it.seconds > 5 && justAsLong(it.seconds, m.seconds) }.singleOrNull()?.takeIf { !numbered(it.file) }
         val db = writableDatabase
         val moved = LinkedHashMap<String, SongMark>()
         db.beginTransaction()
         try {
             for (m in marks) {
-                if (m.file.isEmpty()) { if (m.hidden) db.execSQL("UPDATE albums SET hidden = 1 WHERE id = ?", arrayOf<Any>(album)); continue }
+                if (m.file.isEmpty()) { if (m.hidden && copies.isEmpty()) db.execSQL("UPDATE albums SET hidden = 1 WHERE id = ?", arrayOf<Any>(album)); continue }
+                if (exact(m)?.gone != true && there(m.part, m.file, m.sub, m.from, m.to, marked)) continue
                 val v = ContentValues().apply { put("name", m.name); put("kind", m.kind); put("hidden", if (m.hidden) 1 else 0); put("fav", m.fav); put("plays", m.plays); put("played", m.played) }
                 if (m.to > 0) {
                     // A piece of a track: cut again where it was.
@@ -536,6 +657,8 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
             }
             for (l in lists) {
                 val m = l.song
+                // (This copy's own song, if it was in the list, always goes over to its new entry.)
+                if (exact(m)?.gone != true && there(m.part, m.file, m.sub, m.from, m.to, inList, l.list)) continue
                 val to = (if (m.to > 0) db.rawQuery("SELECT id FROM songs WHERE album = ? AND part = ? AND file = ? AND sub = ? AND cut_to > 0 AND ABS(cut_from - CAST(? AS REAL)) < 0.05", arrayOf("$album", m.part, m.file, "${m.sub}", "${m.from}"))
                     .use { if (it.moveToFirst()) it.getLong(0) else null } else find(m)?.id) ?: continue
                 val list = db.rawQuery("SELECT id FROM lists WHERE name = ?", arrayOf(l.list)).use { if (it.moveToFirst()) it.getLong(0) else null }
@@ -586,7 +709,7 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
     fun signed(): List<Signed> = readableDatabase.rawQuery("SELECT id, system, path, print, signs, state, title, release FROM albums WHERE own = 1 AND state > 0 AND print != '' ORDER BY system, print", null)
         .all { Signed(getLong(0), getString(1), getString(2), getString(3), getString(4), getInt(5), getString(6), getInt(7)) }
     /** A game's songs as the reader gave them, without what was done with them since. */
-    fun asFound(album: Long): List<Song> = readableDatabase.rawQuery("""SELECT s.id, s.album, s.part, s.file, s.sub, s.title, s.music, s.seconds, s.loops, s.gain, s.number, s.artist, 0, 0, 0, 0, 0, 0
+    fun asFound(album: Long): List<Song> = readableDatabase.rawQuery("""SELECT s.id, s.album, s.part, s.file, s.sub, s.title, s.music, s.seconds, s.loops, s.gain, s.number, s.artist, 0, 0, 0, 0, 0, 0, s.sect
         FROM songs s WHERE s.album = ? AND s.gone = 0 AND s.cut_to = 0 ORDER BY s.place""", arrayOf("$album")).all { song() }
 
     fun remove(album: Long) {
@@ -604,10 +727,10 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
     /** What a song is called: its own name here, the real one the music database knows (unless that is off), the one in the game. */
     private val nameSql get() = if (Soundtracks.prefs(context).getBoolean("db_names", true)) "COALESCE(s.name, s.known, s.title)" else "COALESCE(s.name, s.title)"
     private val songColumns get() = """s.id, s.album, s.part, s.file, s.sub, $nameSql, COALESCE(s.kind, s.music), s.seconds, s.loops,
-        s.gain, s.number, s.artist, s.fav, s.hidden, s.name IS NOT NULL, s.cut_from, s.cut_to, s.plays"""
+        s.gain, s.number, s.artist, s.fav, s.hidden, s.name IS NOT NULL, s.cut_from, s.cut_to, s.plays, s.sect"""
 
     private fun Cursor.song() = Song(getLong(0), getLong(1), getString(2), getString(3), getInt(4), getString(5), getInt(6) != SOUND, getDouble(7),
-        getInt(8) == 1, getFloat(9), getInt(10), getString(11), getLong(12) > 0, getInt(13) == 1, getInt(14) == 1, getDouble(15), getDouble(16), getInt(6) == JINGLE, getInt(17))
+        getInt(8) == 1, getFloat(9), getInt(10), getString(11), getLong(12) > 0, getInt(13) == 1, getInt(14) == 1, getDouble(15), getDouble(16), getInt(6) == JINGLE, getInt(17), getString(18).orEmpty())
 
     fun songs(album: Long): List<Song> = readableDatabase.rawQuery(
         "SELECT $songColumns FROM songs s WHERE s.album = ? AND s.gone = 0 ORDER BY s.place, s.cut_from", arrayOf("$album")).all { song() }
@@ -678,7 +801,7 @@ class SoundtrackDb(private val context: Context) : SQLiteOpenHelper(context.appl
                 } else db.insert("songs", null, ContentValues().apply {
                     put("album", whole.album); put("part", whole.part); put("file", whole.file); put("sub", whole.sub); put("title", title)
                     put("music", if (music) 1 else 0); put("seconds", to - from); put("loops", 0); put("gain", whole.gain); put("number", 0)
-                    put("artist", whole.artist); put("place", place); put("cut_from", from); put("cut_to", to)
+                    put("artist", whole.artist); put("place", place); put("cut_from", from); put("cut_to", to); put("sect", whole.sect)
                 })
             }
             for (o in old) if (o.id !in kept) { db.delete("listed", "song = ?", arrayOf("${o.id}")); db.delete("songs", "id = ?", arrayOf("${o.id}")) }
@@ -883,9 +1006,9 @@ object Soundtracks {
     /** Consoles whose games can hold music this app reads. The older ones make theirs as they run: those take a ready-made soundtrack. */
     val OWN = setOf("gb", "gbc", "gba", "nes", "snes", "n64", "n64dd", "nds", "n3ds", "gc", "wii", "wiiu", "switch", "psx", "ps2", "ps3", "psp", "psvita", "xbox", "xbox360",
         "segacd", "saturn", "dreamcast", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "genesis", "32x", "sms", "gg", "sg1000", "fds", "vb",
-        "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "pico8", "dos", "c64", "amiga", "a2600", "a5200", "a7800", "lynx", "jaguar", "atari800", "atarist", "vic20")
+        "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "pico8", "dos", "c64", "amiga", "a2600", "a5200", "a7800", "lynx", "jaguar", "atari800", "atarist", "vic20", "arduboy")
     /** A game of one of these, in a file the reader opens (a DOS game: its files in a zip, not a disc or a program; a Commodore 64 one: a cassette, a cartridge or a disk; a Jaguar one: a cartridge with its head; an Amiga one: disks or an archive; an Atari ST one: disks; a VIC-20 one: the parts of a cartridge). */
-    fun reads(system: String, path: String) = system in OWN && path.substringAfterLast('.').lowercase().let { if (system == "dos") it == "zip" || it == "dosz" else if (system == "amiga") it == "adf" || it == "adz" || it == "ipf" || it == "lha" || it == "zip" else if (system == "jaguar") it == "j64" || it == "jag" || it == "abs" || it == "cof" || it == "zip" else if (system == "atarist") it == "st" || it == "msa" || it == "ipf" || it == "zip" else if (system == "vic20") it in VIC_PARTS || it == "bin" || it == "zip" else system != "c64" || it == "tap" || it == "crt" || it == "zip" }
+    fun reads(system: String, path: String) = system in OWN && path.substringAfterLast('.').lowercase().let { if (system == "dos") it == "zip" || it == "dosz" else if (system == "amiga") it == "adf" || it == "adz" || it == "ipf" || it == "lha" || it == "zip" else if (system == "jaguar") it == "j64" || it == "jag" || it == "abs" || it == "cof" || it == "zip" else if (system == "atarist") it == "st" || it == "msa" || it == "ipf" || it == "zip" else if (system == "vic20") it in VIC_PARTS || it == "bin" || it == "zip" else system != "c64" || it == "tap" || it == "crt" || it == "nib" || it == "g64" || it == "d64" || it == "zip" }
     /** Of these, games with a set from the web keep that (its songs have their names) until they are looked through again by hand. */
     private val SETS = setOf("gb", "gbc", "nes", "fds", "snes", "n64", "genesis", "32x", "sms", "gg", "sg1000", "pce", "sgx", "neogeo", "arcade", "msx", "coleco", "ws", "wsc", "ngp", "ngpc", "c64", "a2600", "a5200", "a7800", "lynx", "atari800", "atarist", "vic20")
     /** Ready-made music the reader plays: whole music files, and the old consoles' own music. */
@@ -976,10 +1099,11 @@ object Soundtracks {
             ready = true
         }
         if (system == "switch") Keys.switch(context).takeIf { it.isFile }?.let { MusicNative.switchKeys(it.path) }
-        if (system == "fds") Keys.famicomDisk(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
+        if (system == "fds" || system == "gba") Keys.famicomDisk(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
         if (system == "coleco") Keys.coleco(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
         if (system == "a5200") Keys.atari5200(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
         if (system == "atarist") Keys.atariSt(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
+        if (system == "amiga") Keys.amiga(context).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) }
         if (system == "vic20") VIC_FILES.forEach { name -> Keys.vic20(context, name).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) } }
         if (system == "atari800") ATARI_FILES.forEach { name -> Keys.atariComputer(context, name).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) } }
         if (system == "c64") (C64_FILES + C64_DRIVE).forEach { name -> Keys.c64(context, name).takeIf { it.isFile }?.let { MusicNative.fdsBios(it.path) } }
@@ -994,11 +1118,13 @@ object Soundtracks {
 
     /**
      * What [system]'s games can't be played without and isn't here: a file from the user's own console. (Their songs may be
-     * listed all the same: the music database knows them.)
+     * listed all the same: the music database knows them.) [file]: the song's own, for what only some games need.
      */
-    fun lacks(context: Context, system: String): String? = when (system) {
+    fun lacks(context: Context, system: String, file: String? = null): String? = when (system) {
+        "amiga" -> AMIGA_KICK.takeIf { file?.startsWith("rom.adf/") == true && !Keys.amiga(context).isFile }
         "switch" -> "prod.keys".takeIf { !Keys.switch(context).isFile }
         "fds" -> "disksys.rom".takeIf { !Keys.famicomDisk(context).isFile }
+        "gba" -> "disksys.rom".takeIf { file?.contains(".fds/") == true && !Keys.famicomDisk(context).isFile }
         "coleco" -> "colecovision.rom".takeIf { !Keys.coleco(context).isFile }
         "a5200" -> "5200.rom".takeIf { !Keys.atari5200(context).isFile }
         "atari800" -> "ATARIXL.ROM".takeIf { !Keys.atariComputer(context, it).isFile }
@@ -1012,6 +1138,8 @@ object Soundtracks {
     private val VIC_PARTS = setOf("20", "30", "40", "50", "60", "70", "80", "a0", "b0")
     private val VIC_FILES = listOf("vic20-kernal.bin", "vic20-basic.bin")
     private val C64_FILES = listOf("c64-kernal.bin", "c64-basic.bin")
+    /** The Amiga 500's own program (Kickstart 1.3): only the games it has to play itself need it. */
+    private const val AMIGA_KICK = "kick34005.A500"
     /** The disk drive's own program: only disks need it. */
     private const val C64_DRIVE = "drive-1541.bin"
     /** The Atari 8-bit computers' own programs: the 800XL's, and the 800's for the few games that need the older one. */
@@ -1219,7 +1347,9 @@ object Soundtracks {
     /** A song as it is written down, from what the reader said of it ([part]: the disc). */
     fun songOf(context: Context, album: Long, part: String, t: app.retrotracks.music.FoundTrack): Song {
         val s = Song(0, album, part, t.file, t.subsong, t.title, t.music, t.seconds, t.loops, t.gain, t.number, t.artist, false,
-            jingle = t.jingle || (t.music && !t.loops && t.seconds < JINGLE_UNDER))
+            jingle = t.jingle || (t.music && !t.loops && t.seconds < JINGLE_UNDER),
+            // (The reader marks a game inside another with "§"; "Legend of Zelda, The - Majora's Mask" -> "The Legend of Zelda - Majora's Mask".)
+            sect = if (t.album.startsWith("§")) t.album.drop(1).replace(Regex("""^(.+?), (The|A|An)(?= - |$)"""), "$2 $1") else "")
         return speedOf(context, album).takeIf { it > 0 }?.let { r -> guessedSpeed(s)?.let { g -> s.copy(seconds = s.seconds * g / r) } } ?: s
     }
 
@@ -1363,7 +1493,7 @@ object Soundtracks {
     /** Consoles whose games take a lot of memory while they are read: two of them at a time. */
     private val LARGE = setOf("switch", "switch2", "ps3", "xbox360", "wiiu", "psvita")
     /** Consoles by how long a game takes that has to be searched: the quick ones first. */
-    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "dos", "amiga", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "32x", "neogeo", "arcade", "ngp", "ngpc", "a2600", "a5200", "a7800", "lynx", "jaguar", "vic20"),
+    private val SLOW = listOf(setOf("n64", "n64dd", "pico8", "dos", "amiga", "gba", "nds", "ws", "wsc", "pce", "sgx"), setOf("gb", "gbc", "nes", "fds", "sms", "gg", "sg1000", "vb", "coleco", "msx", "snes", "genesis", "32x", "neogeo", "arcade", "ngp", "ngpc", "a2600", "a5200", "a7800", "lynx", "jaguar", "vic20", "arduboy"),
         setOf("c64", "atari800", "atarist", "psp", "gc", "dreamcast", "saturn", "segacd", "pcecd", "neocd", "3do", "cdi", "cd32", "cdtv", "n3ds", "psx", "wii"))
     private fun slowness(system: String) = SLOW.indexOfFirst { system in it }.let { if (it < 0) SLOW.size else it }
     val running get() = progress.value?.ended == false

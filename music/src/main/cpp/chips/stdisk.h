@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -17,6 +19,8 @@ struct StTrack {
   std::vector<uint8_t> cells;                          // eight in a byte, the first one highest
   uint32_t many = 0;                                   // cells in a turn; 0 = nothing was ever written there
   std::vector<std::pair<uint32_t, uint32_t>> loose;    // from, to: read differently every time
+  struct Pace { uint32_t from, to; double by; };       // written slower or faster than the rest: how long its cells are
+  std::vector<Pace> paces;
   bool at(uint32_t i) const { return cells[i >> 3] >> (7 - (i & 7)) & 1; }
 };
 struct StDisk {
@@ -123,17 +127,32 @@ inline bool stPacked(const std::vector<uint8_t>& f, StDisk& disk) {
   return disk.any;
 }
 
+// Which pieces of a track were written at another speed on purpose (the program measures it): by the kind the image names.
+template <class To> void stPaces(uint32_t kind, const std::vector<uint32_t>& begins, To&& to) {
+  if (kind == 3 && begins.size() == 12) to(begins[4], begins[5], 0.95), to(begins[6], begins[7], 1.05);
+  if (const char* test = std::getenv("AMPACE"); test && kind > 2) {
+    for (const char* p = test; *p;) {
+      const size_t block = size_t(std::atoi(p));
+      if (!(p = std::strchr(p, ':'))) break;
+      if (block + 1 < begins.size()) to(begins[block], begins[block + 1], std::atoi(p + 1) / 1000.0);
+      if (!(p = std::strchr(p, ','))) break;
+      ++p;
+    }
+    std::fprintf(stderr, "PACE kind %u, %zu pieces\n", kind, begins.size() - 1);
+  }
+}
+
 // The Preservation Society's: records (a name, how long, a sum); IMGE says how a track is made up, DATA brings its pieces.
 inline bool stPreserved(const std::vector<uint8_t>& b, StDisk& disk) {
   if (b.size() < 128 || std::memcmp(b.data(), "CAPS", 4) != 0) return false;
   auto l = [&](size_t i) { return i + 4 <= b.size() ? uint32_t(b[i]) << 24 | uint32_t(b[i + 1]) << 16 | uint32_t(b[i + 2]) << 8 | b[i + 3] : 0u; };
-  struct Head { uint32_t track, side, start, cells, blocks; };
+  struct Head { uint32_t track, side, start, cells, blocks, pace; };
   std::map<uint32_t, Head> heads;
   for (size_t p = 0; p + 12 <= b.size();) {
     const size_t h = p, whole = l(h + 4);
     if (whole < 12 || whole > b.size() - p) break;
     p += whole;
-    if (!std::memcmp(&b[h], "IMGE", 4) && whole >= 80) heads[l(h + 12 + 13 * 4)] = {l(h + 12), l(h + 16), l(h + 12 + 6 * 4), l(h + 12 + 9 * 4), l(h + 12 + 10 * 4)};
+    if (!std::memcmp(&b[h], "IMGE", 4) && whole >= 80) heads[l(h + 12 + 13 * 4)] = {l(h + 12), l(h + 16), l(h + 12 + 6 * 4), l(h + 12 + 9 * 4), l(h + 12 + 10 * 4), l(h + 12 + 2 * 4)};
     if (std::memcmp(&b[h], "DATA", 4) != 0 || whole < 28) continue;
     const size_t d = p, size = l(h + 12);
     if (size > b.size() - p) break;
@@ -144,6 +163,7 @@ inline bool stPreserved(const std::vector<uint8_t>& b, StDisk& disk) {
     if (t.track > 85 || t.side > 1 || !t.blocks || t.cells < 1000 || t.cells > 400000 || uint64_t(t.blocks) * 32 > size) continue;
     StCells c;
     std::vector<std::pair<uint32_t, uint32_t>> loose;
+    std::vector<uint32_t> begins;
     struct Piece { int kind; size_t at, bits; };
     // One list of pieces: the kind (5 bits) and how many bytes its size takes, the size, what it holds.
     auto pieces = [&](size_t at, bool inBits, bool gap) {
@@ -169,6 +189,7 @@ inline bool stPreserved(const std::vector<uint8_t>& b, StDisk& disk) {
       const uint32_t gapCells = l(r + 4), gapAt = l(r + 8), flags = l(r + 20), dataAt = l(r + 28);
       const uint8_t usual = uint8_t(l(r + 24));
       const uint32_t from = c.many;
+      begins.push_back(from);
       if (dataAt) for (const Piece& x : pieces(d + dataAt, flags & 4, false)) {
         if (x.kind == 1 || x.kind == 4) c.raw(&b[x.at], x.bits);
         else if (x.kind == 2 || x.kind == 3) c.data(&b[x.at], x.bits);
@@ -237,6 +258,8 @@ inline bool stPreserved(const std::vector<uint8_t>& b, StDisk& disk) {
     for (uint32_t i = 0; i < c.many; ++i)
       if (c.out[i >> 3] >> (7 - (i & 7)) & 1) { const uint32_t k = (i + shift) % c.many; into.cells[k >> 3] = uint8_t(into.cells[k >> 3] | 0x80 >> (k & 7)); }
     for (const auto& [f, to] : loose) into.loose.push_back({(f + shift) % c.many, (f + shift) % c.many + (to - f)});
+    begins.push_back(c.many);
+    stPaces(t.pace, begins, [&](uint32_t f, uint32_t to, double by) { if (to > f) into.paces.push_back({(f + shift) % c.many, (f + shift) % c.many + (to - f), by}); });
     disk.any = true;
   }
   return disk.any;

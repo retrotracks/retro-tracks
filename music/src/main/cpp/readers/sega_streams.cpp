@@ -299,6 +299,10 @@ std::string rightSide(const std::string& path) {
   const size_t dot = path.rfind('.');
   if (dot == std::string::npos || dot < 2) return {};
   std::string other = path;
+  // (Crash Nitro Kart: "barin1.l" and "barin1.r".)
+  if (path.size() == dot + 2 && (path.back() == 'l' || path.back() == 'L')) return other.back() = path.back() == 'l' ? 'r' : 'R', other;
+  // (Rogue Ops: "x.adpcml" and "x.adpcmr".)
+  if (path.size() == dot + 7 && lowerCase(path.substr(dot)) == ".adpcml") return other.back() = path.back() == 'l' ? 'r' : 'R', other;
   if (path[dot - 1] == 'L') other[dot - 1] = 'R';
   else if (path[dot - 1] == 'l') other[dot - 1] = 'r';
   else return {};

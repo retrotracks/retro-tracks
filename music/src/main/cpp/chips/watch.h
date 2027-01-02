@@ -141,6 +141,9 @@ struct ChipAsk {
 using ChipLists = std::map<int, std::vector<ChipAsk>>;
 
 // How a game's songs are asked for.
+// Who presses the buttons (`hands`): nobody at all, ever. Many a game plays its whole title tune to the one who waits.
+constexpr int kNobody = 255;
+
 struct ChipRecipe {
   uint64_t warm = 0;        // run the game this long first
   uint32_t player = 0;      // called by hand when no interrupt does it
@@ -292,6 +295,7 @@ public:
   // Its games double a voice a little out of tune, for a fuller sound, and play drums as slides on the tune's voices: each
   // voice is in tune with itself only, and many leaps say little.
   virtual bool detunes() const { return false; }
+  virtual double breath() const { return hands() == kNobody ? 1.2 : 0.35; }  // seconds without a new note before a tune the game begins by itself
   virtual int loose() const { return 0; }  // 2: the program lies among everything else in memory; 1: its tones are too rough to tell what sings: see prune
   virtual std::vector<uint8_t> vgm(const std::vector<ChipWrite>& standing, const std::vector<ChipWrite>& writes, uint64_t from, uint64_t until, uint64_t loop) const = 0;
 };
@@ -325,7 +329,7 @@ std::unique_ptr<ChipMachine> homeMachineFor(const std::string& file, std::shared
 std::unique_ptr<ChipMachine> atari2600(std::shared_ptr<const std::vector<uint8_t>> rom, bool pal);  // atari.cpp
 std::unique_ptr<ChipMachine> atari7800(std::shared_ptr<const std::vector<uint8_t>> rom, bool pal);  // atari.cpp
 std::unique_ptr<ChipMachine> atariLynx(std::shared_ptr<const std::vector<uint8_t>> rom);  // lynx.cpp
-std::unique_ptr<ChipMachine> commodore64(std::shared_ptr<const std::vector<uint8_t>> file, bool usa);  // commodore.cpp; a cassette or a cartridge
+std::unique_ptr<ChipMachine> commodore64(std::shared_ptr<const std::vector<uint8_t>> file, bool usa, bool onward = false);  // commodore.cpp; a cassette or a cartridge
 // What the machine itself has inside, handed over by its owner: BASIC, KERNAL, the letters.
 std::array<std::vector<uint8_t>, 4>& commodoreRoms();
 // The VIC-20's BASIC and KERNAL (8 KB each, the user's), and the machine with a cartridge's parts: "VIC20CRT", how many, and before each its place and its size, in pages.
@@ -340,6 +344,9 @@ std::unique_ptr<ChipMachine> atari800(std::shared_ptr<const std::vector<uint8_t>
 // Atari ST: its operating system (192 or 256 KB; the user's), and the machine with a disk in it.
 std::vector<uint8_t>& atariStRom();
 std::unique_ptr<ChipMachine> atariSt(std::shared_ptr<const std::vector<uint8_t>> disk, bool pal);
+// Amiga: its Kickstart (256 or 512 KB; the user's), and the machine with a disk in it. Its songs are no .vgm files inside: paula_song.h.
+std::vector<uint8_t>& amigaRom();
+std::unique_ptr<ChipMachine> amiga500(std::shared_ptr<const std::vector<uint8_t>> disk, bool pal);
 struct ChipFinds;
 ChipFinds atariStRecordings(ChipMachine& m, const std::function<bool()>& more, const std::function<void(const std::string&)>& say);  // songs that are one long recording
 std::unique_ptr<ChipMachine> virtualBoy(std::shared_ptr<const std::vector<uint8_t>> rom);  // vb.cpp

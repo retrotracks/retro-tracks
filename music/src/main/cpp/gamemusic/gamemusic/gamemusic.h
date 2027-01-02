@@ -47,6 +47,10 @@ public:
   virtual const std::vector<Entry>& files() const = 0;
   virtual std::shared_ptr<Source> open(const Entry& entry) = 0;
   const Entry* find(const std::string& path) const;
+  // Retro Tracks: what can be listed without opening a GameCube or Wii disc's archives (Twilight Princess has two thousand:
+  // files() opens them all), and everything below one folder, only the archives that lie there opened.
+  virtual const std::vector<Entry>& listed() const { return files(); }
+  virtual std::vector<Entry> under(const std::string& folder) const;
   // Retro Tracks: the whole disc, for games that keep their data outside its list of files. Null when there is no such thing.
   virtual std::shared_ptr<Source> image() { return nullptr; }
 
@@ -103,6 +107,7 @@ std::vector<Track> scanAlbum(Container& container, bool album, const std::functi
 int gameKnown(Container& container);
 bool answerOf(const std::string& print, std::vector<Track>& tracks);
 void useAnswers(bool on);
+void scanFresh(bool on);  // (the PC tool: the game itself is searched afresh, a known one inside it is not)
 // For the PC tool: how much louder some of a known game's songs have to be made (8 = the most: they hardly sound).
 std::string songLevels(Container& container, int songs, int seconds);
 // Which songs of a finished list, played by a sound chip, say nothing for so long (the scan hears four of a set only).

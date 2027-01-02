@@ -30,6 +30,14 @@ struct Tone {
   int echo = 0;          // 0 without, 1 only the echo, 2 both
   double bendUp = -1, bendDown = -1;  // in keys; the channel's range when below zero
   bool sways = false;    // (The Legend of Dragoon: the channel's vibrato is for this tone)
+  float release = 0;     // (GameCube: how many seconds it takes to fall silent)
+};
+
+// A sound in Nintendo's 4-bit form: where it lies in the bank, its samples, where it goes round from (-1: it doesn't), its filters.
+struct CubeSound {
+  size_t at = 0, count = 0;
+  int64_t round = -1;
+  int16_t filter[16] = {};
 };
 
 struct Wave {
@@ -84,6 +92,7 @@ struct Ps2Score {
   std::vector<uint8_t> body;
   std::map<uint32_t, Wave> waves;
   std::map<uint32_t, uint32_t> loops;  // where a sound goes round, when the bank says it (in bytes from its start)
+  std::vector<CubeSound> cube;         // (GameCube: the sounds by number)
   std::mutex decoding;
 
   const Wave& wave(uint32_t at) {
@@ -91,6 +100,24 @@ struct Ps2Score {
     auto [found, fresh] = waves.try_emplace(at);
     Wave& w = found->second;
     if (!fresh) return w;
+    if (!cube.empty()) {
+      if (at >= cube.size()) return w;
+      const CubeSound& c = cube[at];
+      int one = 0, two = 0;
+      w.pcm.reserve(c.count);
+      for (size_t p = c.at; p + 8 <= body.size() && w.pcm.size() < c.count; p += 8) {
+        const int f = body[p] >> 4 & 7, scale = 1 << (body[p] & 15);
+        for (int i = 0; i < 14 && w.pcm.size() < c.count; ++i) {
+          int nibble = body[p + 1 + size_t(i / 2)] >> (i & 1 ? 0 : 4) & 15;
+          if (nibble > 7) nibble -= 16;
+          const int s = std::clamp((nibble * scale * 2048 + 1024 + c.filter[f * 2] * one + c.filter[f * 2 + 1] * two) >> 11, -32768, 32767);
+          two = one, one = s;
+          w.pcm.push_back(float(s) / 32768.f);
+        }
+      }
+      if (c.round >= 0 && size_t(c.round) < w.pcm.size()) w.loops = true, w.loopStart = size_t(c.round);
+      return w;
+    }
     static constexpr float kA[5] = {0, 60 / 64.f, 115 / 64.f, 98 / 64.f, 122 / 64.f}, kB[5] = {0, 0, -52 / 64.f, -55 / 64.f, -60 / 64.f};
     float h1 = 0, h2 = 0;
     for (size_t p = at; p + 16 <= body.size() && w.pcm.size() < size_t(kRate) * 60; p += 16) {
@@ -185,10 +212,67 @@ int squareBytes(int command) {
 
 } // namespace
 
+static std::shared_ptr<Ps2Score> squareSong(const std::vector<uint8_t>& d, std::shared_ptr<Ps2Score> score, bool circle);
+
 std::shared_ptr<Ps2Score> squareScore(const std::vector<uint8_t>& d, std::vector<uint8_t> bank, bool circle) {
   if (d.size() < 0x28 || std::memcmp(d.data(), "BGM ", 4) != 0) return nullptr;
   auto score = std::make_shared<Ps2Score>();
-  if (!squareBank(*score, std::move(bank))) return nullptr;
+  return squareBank(*score, std::move(bank)) ? squareSong(d, std::move(score), circle) : nullptr;
+}
+
+bool squareCube(const uint8_t* h) { return !std::memcmp(h, "BGM ", 4) && !h[14] && h[15] >= 24 && h[8] && h[8] <= 64 && !h[12]; }
+
+// A region there: marks (third byte: the first, the last of several; fourth: one side of a stereo sound), where the sound lies, where it goes round from and where
+// it ends (in half bytes; all bits set: not round), its size, the pitch as on the PlayStation 2 (60 is 32,000 a second), the highest key and strength, loudness,
+// place, from 0x22 the sixteen filters, and at 0x56 how long it takes to fall silent (taken as the sound chip's own steps of 5 ms).
+std::shared_ptr<Ps2Score> squareCubeScore(std::vector<uint8_t> d, std::vector<uint8_t> b) {
+  if (d.size() < 0x28 || !squareCube(d.data()) || b.size() < 0x80 || b[0] != 'W' || b[1] != 'D') return nullptr;
+  const auto b16 = [](const std::vector<uint8_t>& x, size_t p) { return p + 2 <= x.size() ? uint32_t(x[p] << 8 | x[p + 1]) : 0u; };
+  const auto b32 = [&](const std::vector<uint8_t>& x, size_t p) { return b16(x, p) << 16 | b16(x, p + 2); };
+  const uint32_t count = b32(b, 8), parts = b32(b, 12), first = b32(b, 0x20);
+  if (!count || count > 1024 || !parts || parts > 4096 || first < 0x20 + count * 4 || size_t(first) + parts * 0x60 > b.size()) return nullptr;
+  auto score = std::make_shared<Ps2Score>();
+  score->instruments.assign(count, {});
+  const size_t sounds = size_t(first) + parts * 0x60;
+  score->cube.resize(parts);
+  for (uint32_t i = 0; i < count; ++i) {
+    int below = -1, group = -1, groupLow = 0;
+    size_t stop = sounds;
+    const size_t from = b32(b, 0x20 + i * 4);
+    if (from < first || (from - first) % 0x60) continue;
+    for (uint32_t k = 0; k < count; ++k) if (const size_t other = b32(b, 0x20 + k * 4); other > from && other < stop) stop = other;
+    for (size_t p = from; p + 0x60 <= stop; p += 0x60) {
+      const uint32_t at = b32(b, p + 4), round = b32(b, p + 8), end = b32(b, p + 12);
+      const auto sample = [](uint32_t half) { return int64_t(half / 16) * 14 + std::max<int>(int(half % 16) - 2, 0); };
+      Tone t;
+      t.sound = uint32_t((p - first) / 0x60);
+      CubeSound& c = score->cube[t.sound];
+      c.at = sounds + at, c.count = size_t(std::min<int64_t>(sample(end) + 1, 32000 * 120)), c.round = round == 0xFFFFFFFFu ? -1 : sample(round);
+      for (size_t k = 0; k < 16; ++k) c.filter[k] = int16_t(b16(b, p + 0x22 + k * 2));
+      t.root = 60 - double(int32_t(b32(b, p + 20))) / 16777216.0 + 12 * std::log2(double(kRate) / 32000);
+      t.keyHigh = b[p + 24] & 127;
+      if (t.keyHigh != group) groupLow = below + 1;
+      t.keyLow = groupLow;
+      group = below = t.keyHigh;
+      t.volume = float(b[p + 26] & 127) * 2 / 256.f;
+      t.placed = b[p + 27] & 128, t.pan = t.placed ? b[p + 27] & 127 : 64;
+      t.echo = 2;
+      t.adsr1 = 0x000F, t.adsr2 = 0x1FC0;
+      t.release = std::max(0.005f, float(b16(b, p + 0x56)) * 0.005f);
+      if (c.at < b.size()) score->instruments[i].push_back(t);
+    }
+    if (!score->instruments[i].empty()) {
+      const int top = score->instruments[i].back().keyHigh;
+      for (Tone& t : score->instruments[i]) if (t.keyHigh == top) t.keyHigh = 127;
+    }
+  }
+  score->body = std::move(b);
+  // The song itself is the PlayStation 2's, but for the order of the bytes in its head (not in the tracks' lengths).
+  for (const size_t p : {4, 6, 10, 12, 14}) std::swap(d[p], d[p + 1]);
+  return squareSong(d, std::move(score), false);
+}
+
+static std::shared_ptr<Ps2Score> squareSong(const std::vector<uint8_t>& d, std::shared_ptr<Ps2Score> score, bool circle) {
   Ps2Score& s = *score;
   const int tracks = d[8];
   s.channels = std::max(tracks, 1);
@@ -480,6 +564,7 @@ struct Envelope {
   enum Phase : uint8_t { Attack, Decay, Sustain, Release, Over } phase = Attack;
   int level = 0, wait = 0;
   uint16_t one = 0, two = 0;
+  float fall = 0, left = 0;  // (GameCube: straight down, so much a step)
 
   void step(int shift, int by, bool down, bool curved) {
     int every = 1 << std::max(0, shift - 11);
@@ -507,6 +592,11 @@ struct Envelope {
         break;
       }
       case Release:
+        if (fall > 0) {
+          left -= fall, level = std::max(0, int(left));
+          if (level <= 0) phase = Over;
+          break;
+        }
         step(two & 31, -8, true, two & 0x20);
         if (level <= 0) phase = Over;
         break;
@@ -515,7 +605,7 @@ struct Envelope {
     return level;
   }
   void let() {
-    if (phase != Over && phase != Release) phase = Release, wait = 0;
+    if (phase != Over && phase != Release) phase = Release, wait = 0, left = float(level);
   }
 };
 
@@ -777,6 +867,7 @@ struct Ps2Player::State {
         v.channel = e.channel, v.key = e.a;
         v.strength = (e.b < score->ramp.size() ? float(score->ramp[e.b]) : float(e.b)) * 2 / 256.f * t.volume;
         v.envelope.one = t.adsr1, v.envelope.two = t.adsr2;
+        if (t.release > 0) v.envelope.fall = float(32767 / (t.release * score->chip));
         if (score->law == 'a' || score->law == 'h' || score->law == 'm' || score->law == 'o') {
           // What the track says of attack, decay, the level held, how it goes on and how it ends.
           const auto& s = c.shape;

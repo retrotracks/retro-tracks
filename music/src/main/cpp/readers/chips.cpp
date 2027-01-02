@@ -53,7 +53,7 @@ int palOf(Container& container, const std::string& rom, const std::vector<uint8_
     const auto path = container.notes.find("path");
     const std::string name = path == container.notes.end() || !path->second ? "" : *static_cast<const std::string*>(path->second.get());
     for (const char* place : {"(Europe)", "(Europe, Australia)", "(Germany)", "(France)", "(Spain)", "(UK)", "(Australia)"}) pal = pal || name.find(place) != std::string::npos;
-    if (hasSuffix(rom, ".st")) pal = pal || name.find("(USA)") == std::string::npos;  // (nearly all ST games are European)
+    if (hasSuffix(rom, ".st") || hasSuffix(rom, ".adf")) pal = pal || name.find("(USA)") == std::string::npos;  // (nearly all ST games are European)
   }
   if (hasSuffix(rom, ".fds")) pal = true;  // (the disk is turned over when the game asks for it, and what it writes is kept)
   return pal ? 4 : 0;
@@ -293,6 +293,12 @@ void setFdsBios(const std::string& bytes) {
     atariStRom().assign(bytes.begin(), bytes.end());
     return;
   }
+  // (The Amiga's Kickstart: 256 or 512 KB, a jump right behind its first word. The songs are known by the time 1.3 takes.)
+  if ((bytes.size() == 0x40000 || bytes.size() == 0x80000) && bytes[0] == 0x11 && (bytes[1] == 0x11 || bytes[1] == 0x14) && !bytes.compare(2, 2, "\x4E\xF9", 2)) {
+    if ((bytes.size() != 0x40000 || bytes[13] != 0x22) && !std::getenv("AMSAY")) return;
+    amigaRom().assign(bytes.begin(), bytes.end());
+    return;
+  }
   if (bytes.size() == 0x2000 || bytes.size() == 0x4000) {
     const size_t second = bytes.size() - 0x2000;
     // (And the VIC-20's.)
@@ -435,12 +441,12 @@ std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& given, c
   if (image && image->size() >= 0x1000 && image->size() <= (16 << 20)) {
     char h[14] = {};
     if (image->read(0, reinterpret_cast<uint8_t*>(h), 13)) {
-      if (std::memcmp(h, "C64-TAPE-RAW", 12) == 0) return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.tap", 0, image->size()}});
-      if (std::memcmp(h, "C64 CARTRIDGE", 13) == 0) return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.crt", 0, image->size()}});
+      if (std::memcmp(h, "C64-TAPE-RAW", 12) == 0) return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.tap", 0, image->size()}, {"rom.on.tap", 0, image->size()}});
+      if (std::memcmp(h, "C64 CARTRIDGE", 13) == 0) return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.crt", 0, image->size()}, {"rom.on.crt", 0, image->size()}});
       // (Or a disk: as a copying machine read it, or its sectors alone.)
       const bool sectors = kind == "d64" && (image->size() == 174848 || image->size() == 175531 || image->size() == 196608 || image->size() == 197376);
       if (sectors || std::memcmp(h, "MNIB-1541-RAW", 13) == 0 || std::memcmp(h, "GCR-1541", 8) == 0)
-        return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.d64", 0, image->size()}});
+        return std::make_unique<ListedContainer>("Commodore 64", image, std::vector<Entry>{{"rom.d64", 0, image->size()}, {"rom.on.d64", 0, image->size()}});
     }
   }
   // The Atari 5200: by its name.
@@ -507,7 +513,9 @@ std::unique_ptr<Container> openCartridge(const std::shared_ptr<Source>& given, c
   // MSX: a cartridge begins with "AB", or its second 16 KB do. ColecoVision: AA 55 (with the logo) or 55 AA (without).
   if (image && (kind == "rom" || kind == "ri" || kind == "mx1" || kind == "mx2") && image->size() >= 0x2000 && image->size() <= (4 << 20) && image->size() % 0x2000 == 0) {
     char a[2] = {}, b[2] = {};
-    if (image->read(0, reinterpret_cast<uint8_t*>(a), 2) && ((a[0] == 'A' && a[1] == 'B') || (image->size() >= 0x8000 && image->read(0x4000, reinterpret_cast<uint8_t*>(b), 2) && b[0] == 'A' && b[1] == 'B')))
+    if (image->read(0, reinterpret_cast<uint8_t*>(a), 2) && ((a[0] == 'A' && a[1] == 'B') || (image->size() >= 0x8000 && image->read(0x4000, reinterpret_cast<uint8_t*>(b), 2) && b[0] == 'A' && b[1] == 'B') ||
+        // (R-Type, 384 KB: its first part is the 16th, or the 24th.)
+        (image->size() == 0x60000 && image->read(0x3C000, reinterpret_cast<uint8_t*>(b), 2) && b[0] == 'A' && b[1] == 'B')))
       return std::make_unique<ListedContainer>("MSX", image, std::vector<Entry>{{"rom.msx", 0, image->size()}});
   }
   if (image && (kind == "col" || kind == "cv" || kind == "rom") && image->size() >= 0x1000 && image->size() <= (1 << 20)) {
@@ -824,7 +832,27 @@ void looseEnds(std::vector<ChipSong>& songs, bool far) {
   for (size_t k = songs.size(); k-- > 0;) if (gone[k]) songs.erase(songs.begin() + long(k));
 }
 
-static void searchedTracks(Container& container, const Entry& entry, std::vector<Track>& tracks, const std::vector<uint32_t>& barred) {
+// Does the game play for a while when nobody presses anything?
+static bool playsAlone(ChipMachine& m) {
+  m.still(false), m.sit(kNobody, 0), m.power();
+  uint8_t registers[64] = {};
+  for (const ChipWrite& w : m.standing()) if (w.where < 64) registers[w.where] = w.value;
+  int best = 0, first = 0, last = -9, notes = 0;
+  for (int second = 0; second < 60 && best < 12 && !m.lost() && !scanStopped(); ++second) {
+    m.writes().clear();
+    m.run(m.clock() + uint64_t(m.clocksASecond()), nullptr);
+    int n = 0;
+    for (const ChipWrite& w : m.writes()) if (m.note(w, registers) && !m.silent(registers)) ++n;
+    if (!n) continue;
+    if (second - last > 4) first = second, notes = 0;
+    last = second, notes += n;
+    if (notes >= 16) best = last - first + 1;
+  }
+  m.writes().clear();
+  return best >= 12;
+}
+
+static void searchedTracks(Container& container, const Entry& entry, std::vector<Track>& tracks, const std::vector<uint32_t>& barred, int who = 0) {
   if (hasSuffix(entry.path, ".sfc")) return snesTracks(container, entry, tracks);
   if (hasSuffix(entry.path, ".gba")) return gbaTracks(container, entry, tracks);
   const std::string rom = lowerCase(entry.path);
@@ -838,7 +866,12 @@ static void searchedTracks(Container& container, const Entry& entry, std::vector
     }
   }
   int pal = bytes ? palOf(container, rom, *bytes) : 0;
-  auto machine = machineFor(rom, bytes, pal);
+  const auto make = [&](int mode) {
+    auto m = machineFor(rom, bytes, mode);
+    if (m) m->sit(who, 0);
+    return m;
+  };
+  auto machine = make(pal);
   if (!machine) return;
   const size_t before = tracks.size();
   const auto sounds = [&](ChipMachine& m, int hands) {
@@ -856,20 +889,20 @@ static void searchedTracks(Container& container, const Entry& entry, std::vector
   // say so.
   bool late = false;
   if (hasSuffix(rom, ".md") || hasSuffix(rom, ".32x")) {
-    const auto plain = machineFor(rom, bytes, 1 | pal);
+    const auto plain = make(1 | pal);
     if (plain && !sounds(*plain, 0)) {
       for (int more : {kLate, kLate | 4}) {
         if (late || scanStopped()) break;
-        const auto other = machineFor(rom, bytes, 1 | pal | more);
+        const auto other = make(1 | pal | more);
         if (other && sounds(*other, 0)) late = true, pal |= more;
       }
-      if (late) machine = machineFor(rom, bytes, pal);
+      if (late) machine = make(pal);
     }
   }
   // A Commodore 64's disk that loads nothing that sounds: the loaders are clocked for one kind of console, and "(USA, Europe)" does
   // not say for which.
   if (hasSuffix(rom, ".d64") && !sounds(*machine, 0) && !scanStopped()) {
-    auto other = machineFor(rom, bytes, pal ^ 4);
+    auto other = make(pal ^ 4);
     if (other && sounds(*other, 0)) pal ^= 4, machine = std::move(other);
   }
   // (CHIPTIME=<seconds>: a longer search, for the study on a computer; the Genesis's are slow.)
@@ -884,7 +917,7 @@ static void searchedTracks(Container& container, const Entry& entry, std::vector
   int mode = 0;
   if (twoMinds(rom)) {
     // (A sound program that takes orders: no search.)
-    auto main = machineFor(rom, bytes, 1 | pal);
+    auto main = make(1 | pal);
     if (main) finds = chipOrders(*main, more, tell ? say : nullptr);
     if (!finds.recipes.empty()) mode = 1, machine = std::move(main), until += budget;
   }
@@ -897,7 +930,7 @@ static void searchedTracks(Container& container, const Entry& entry, std::vector
   std::unique_ptr<ChipMachine> its;
   if (!mode && twoMinds(rom)) {
     // The Z80 plays and the 68000 tells it what: the function that does so is found quickly. (A third of the time.)
-    its = machineFor(rom, bytes, 1 | pal);
+    its = make(1 | pal);
     if (its) quick = chipTold(*its, more, tell ? say : nullptr, left);
     if (musicOf(quick) >= 8) mode = 1, finds = std::move(quick), machine = std::move(its), until = std::max(until, worked() + budget / 2);
     else until = std::max(until, worked() + budget * 0.65);
@@ -925,7 +958,7 @@ static void searchedTracks(Container& container, const Entry& entry, std::vector
   // picture's; on a Game Boy for one of the finer points of the console, or for another button.
   const bool boy = hasSuffix(rom, ".gb");
   if (finds.recipes.empty() && (boy || hasSuffix(rom, ".sms") || hasSuffix(rom, ".gg") || hasSuffix(rom, ".sg")) && !scanStopped()) {
-    auto other = sounds(*machine, 0) ? nullptr : machineFor(rom, bytes, pal | kLate);
+    auto other = sounds(*machine, 0) ? nullptr : make(pal | kLate);
     for (int hands = 0; other && hands < (boy ? 4 : 1) && !scanStopped(); ++hands) {
       if (!sounds(*other, hands)) continue;
       until = worked() + budget;
@@ -939,7 +972,7 @@ static void searchedTracks(Container& container, const Entry& entry, std::vector
     const auto& musicIn = musicOf;
     mode = hasSuffix(rom, ".md") || hasSuffix(rom, ".32x") ? genesisMode(*machine) : neoGeoPocketMode(*machine);
     if (musicIn(finds) < 3 && !scanStopped()) {
-      auto other = machineFor(rom, bytes, (3 - mode) | pal);
+      auto other = make((3 - mode) | pal);
       until = worked() + budget * 0.75;
       if (tell) say("and now with the other processor watched");
       ChipFinds more2 = other ? chipSearch(*other, more, tell ? say : nullptr, left) : ChipFinds{};
@@ -1089,14 +1122,24 @@ static void searchedTracks(Container& container, const Entry& entry, std::vector
     const auto sings = [&] { return std::any_of(others.begin(), others.end(), [](const Track& t) { return t.music; }); };
     if (!ways.empty() && !sung) {
       if (tell) say("no music: once more without " + std::to_string(ways.size()) + " ways");
-      searchedTracks(container, entry, others, ways);
+      searchedTracks(container, entry, others, ways, who);
     }
     if (!sings() && !scanStopped()) {
       if (tell) say("no music: only what it plays by itself");
       others.clear();
-      searchedTracks(container, entry, others, {kItself});
+      searchedTracks(container, entry, others, {kItself}, who);
     }
     if (sings()) tracks.erase(tracks.begin() + long(before), tracks.end()), tracks.insert(tracks.end(), others.begin(), others.end());
+  }
+  // Somebody presses the buttons, and that may end a title tune after its first notes. A game without a song: once more, and
+  // nobody touches it.
+  const auto song = [](const Track& t) { return t.music && (t.loops || double(t.samples) > 12.0 * t.sampleRate); };
+  const bool disk = hasSuffix(rom, ".tap") || hasSuffix(rom, ".crt") || hasSuffix(rom, ".d64") || hasSuffix(rom, ".fds") || hasSuffix(rom, ".a26") || board;  // (ways of their own)
+  if (!who && barred.empty() && !disk && !scanStopped() && std::none_of(tracks.begin() + long(before), tracks.end(), song) && playsAlone(*machine)) {
+    if (tell) say("no song: once more, and nobody presses anything");
+    std::vector<Track> others;
+    searchedTracks(container, entry, others, {kItself}, kNobody);  // (what it plays by itself, and nothing asked for by number)
+    if (std::any_of(others.begin(), others.end(), song)) tracks.insert(tracks.end(), others.begin(), others.end());
   }
 }
 

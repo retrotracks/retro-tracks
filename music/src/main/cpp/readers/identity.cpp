@@ -179,7 +179,9 @@ std::string gamePrint(Container& container) {
     hash.add(sign.data(), sign.size());
     return hash.text();
   }
-  const auto own = ownFiles(container);
+  auto own = ownFiles(container);
+  // (A C64 disk or cassette under its second name, for loading it another way, is no file of its own.)
+  own.erase(std::remove_if(own.begin(), own.end(), [](const Entry* e) { return e->path.rfind("rom.on.", 0) == 0; }), own.end());
   if (own.empty()) return {};
   for (const Entry* e : own) {
     const std::string name = lowerCase(e->path) + ":" + std::to_string(e->size) + ":" + std::to_string(e->offset) + "\n";
@@ -319,13 +321,16 @@ GameIdentity gameIdentity(Container& container) {
   } else if (const auto& files = container.files(); files.size() == 1 && boardFile(files[0].path)) {
     id.console = files[0].path == "neogeo.brd" ? "neogeo" : "arcade";
     wholeCrc(container, files[0].path.c_str(), 0, id, 64 << 20);  // (of the sound processor's program and samples: the same in most of a game's sets)
+  } else if (container.find("rom.avr")) {
+    id.console = "arduboy";
+    wholeCrc(container, "rom.avr", 0, id);
   } else if (container.find("rom.p8")) {
     id.console = "pico8";
     wholeCrc(container, "rom.p8", 0, id);  // (of the cart's memory: the same for the picture and the text of it)
   } else if (const Entry* card = container.find("rom.pce") ? container.find("rom.pce") : container.find("rom.sgx")) {
     id.console = card->path == "rom.pce" ? "pce" : "sgx";
     wholeCrc(container, card->path.c_str(), card->size % 0x2000 == 512 ? 512 : 0, id);  // (without what a copier put in front)
-  } else if (const auto& one = container.files(); one.size() == 1 && homeMachine(one[0].path)) {
+  } else if (const auto& one = container.files(); (one.size() == 1 || (one.size() == 2 && one[1].path.rfind("rom.on.", 0) == 0)) && homeMachine(one[0].path)) {
     const HomeMachine& home = *homeMachine(one[0].path);
     id.console = home.console;
     const std::string front = home.head ? textOf(container, home.file, home.head) : std::string();

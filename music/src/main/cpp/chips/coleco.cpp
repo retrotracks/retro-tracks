@@ -68,6 +68,8 @@ public:
   void rest() override { s.pc = kRest, s.halt = true, s.soon = 0, s.vdp[1] |= 0x20; }
   bool resting() const override { return s.pc == kRest; }
   void still(bool on) override { still_ = on; }
+  void sit(int hands, int) override { hands_ = hands; }
+  int hands() const override { return hands_; }
   bool call(uint32_t function, const uint8_t* r, uint64_t, uint64_t most) override {
     s.a = r[0], s.f = r[1], s.b = r[2], s.c = r[3], s.d = r[4], s.e = r[5], s.h = r[6], s.l = r[7];
     s.halt = false;
@@ -234,6 +236,7 @@ private:
   uint8_t cart_[0x8000];
   std::vector<ChipWrite> writes_;
   bool still_ = false;
+  int hands_ = 0;
 
   void send(uint8_t v) {
     if (v & 0x80) s.reg = (v >> 4) & 7;
@@ -263,7 +266,7 @@ private:
     // First nobody; then the game is chosen with 1, and begun with the button, the star or the cross.
     const uint64_t frame = s.clock / (kLine * kLines);
     s.key = 0, s.fire = 0;
-    if (frame < 300) return;
+    if (frame < 300 || hands_ == kNobody) return;
     const uint64_t t = (frame - 300) % 480;
     if (t % 120 >= 10) return;
     static const uint8_t keys[] = {0x0D, 0, 0x09, 0x06};

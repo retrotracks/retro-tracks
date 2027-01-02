@@ -71,6 +71,8 @@ object Keys {
     fun vic20(context: Context, name: String) = file(context, name)
     /** tos.img, for Atari ST games. */
     fun atariSt(context: Context) = file(context, "tos.img")
+    /** kick34005.A500 (Kickstart 1.3), for the Amiga games that have to be played. */
+    fun amiga(context: Context) = file(context, "kick34005.A500")
     /** harmonix.keys, for Rock Band and other Harmonix games. */
     fun harmonix(context: Context) = file(context, "harmonix.keys")
     /** Any file holding the Wii's common key (the reader looks for it by its checksum). */

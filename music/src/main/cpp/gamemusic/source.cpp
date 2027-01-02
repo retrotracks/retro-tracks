@@ -176,6 +176,12 @@ const Entry* Container::find(const std::string& path) const {
   return findFolded(folded(path));
 }
 
+std::vector<Entry> Container::under(const std::string& folder) const {
+  std::vector<Entry> out;
+  for (const Entry& e : files()) if (e.path.compare(0, folder.size(), folder) == 0) out.push_back(e);
+  return out;
+}
+
 const Entry* Container::findFolded(const std::string& path) const {
   for (const auto& entry : files()) {
     if (folded(entry.path) == path) return &entry;

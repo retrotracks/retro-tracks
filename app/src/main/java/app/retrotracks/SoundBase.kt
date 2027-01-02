@@ -92,6 +92,10 @@ object SoundUpdates {
         val began = android.os.SystemClock.elapsedRealtime()
         runCatching { SoundTracker.remember(app) }
         val db = Soundtracks.db(app)
+        // (Playlists that were left behind with a song's old entry, by an app before this one.)
+        val behind = db.behind()
+        for (a in behind) runCatching { SoundTracker.give(app, a, db.printOf(a.id)) }.onFailure { android.util.Log.w("SoundUpdates", "${a.path}: its playlists: $it") }
+        if (behind.isNotEmpty()) runCatching { SoundTracker.remember(app); Soundtracks.changed() }
         val newer = ArrayList<Long>(); val older = ArrayList<Long>(); var quiet = 0
         for (part in db.signed().chunked(500)) {
             // One "print:sign" a disc; of a game scanned before these were written down only the first disc is known.
@@ -107,7 +111,7 @@ object SoundUpdates {
                 val signs = "${a.print}:${now[a.print]}"
                 if (songs.map { it.file to it.sub }.toSet() == was.map { it.file to it.sub }.toSet()) {
                     // The same songs: what is said of them may be put right at once.
-                    fun said(s: Song) = listOf(s.file, s.sub, s.title, s.kind, s.loops, "%.1f".format(s.seconds), "%.2f".format(s.gain))
+                    fun said(s: Song) = listOf(s.file, s.sub, s.title, s.sect, s.kind, s.loops, "%.1f".format(s.seconds), "%.2f".format(s.gain))
                     if (a.state == 1 && songs.isNotEmpty() && songs.map(::said).toSet() != was.map(::said).toSet()) { db.found(a.id, db.stamp(a.path).orEmpty(), "", songs); quiet++ }
                     db.setSigns(a.id, signs)
                     older += a.id

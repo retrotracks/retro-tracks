@@ -5,6 +5,8 @@
 // public write-ups (docs/soundtrack-methods.md); the code is Retro Tracks's own.
 #pragma once
 
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -19,6 +21,12 @@ struct MusyxBank {
   std::shared_ptr<Source> samples;
   int64_t at = -1;  // where its recordings begin in the pack itself (a cartridge)
   size_t from = 0;  // where it begins there
+  bool effects = false;  // it has only sound effects (musyxOwn)
+  // (musyxLevels: recordings that are read from a file of their own while they play, by number: where there, how many bytes.)
+  // (Rebel Strike's are Vorbis and hold both sides of a stereo sound: `both` gives them by turns, `other` is the number of the right side.)
+  struct Stream { std::shared_ptr<Source> file; int64_t from = 0, size = 0, samples = 0; int other = -1; std::function<std::vector<int16_t>()> both; };
+  std::map<int, Stream> streams;
+  bool shares = false;  // its instruments and recordings may lie in the other banks: numbers mean the same in all of them
 };
 struct MusyxNotes {
   std::string name;
@@ -26,8 +34,10 @@ struct MusyxNotes {
   size_t from = 0;  // where they lay in their pack
   int bank = -1;   // the bank it belongs to, when that is known
   int setup = -1;  // the number the game starts it by, when that is known
+  int group = -1;  // and its group's: then exactly that one plays it
   bool nameless = false;  // its name was made up here
   std::string folder;  // with its last '/', when it is a file of its own
+  int effect = -1;  // no notes at all: this instrument of the bank plays the song by itself, being told how long to wait (musyxOwn)
 };
 struct MusyxSong {
   int index = 0;
@@ -55,6 +65,11 @@ struct MusyxParts {
   std::vector<MusyxNotes> songs;
 };
 MusyxParts musyxParts(const std::vector<uint8_t>& pack, const std::string& named);
+// Capcom's Resident Evil and Resident Evil 3: one file holds a bank, its recordings and a song; or no song, and an instrument plays it.
+MusyxParts musyxOwn(const std::shared_ptr<Source>& file, const std::string& named);
+// Factor 5's own (Rogue Squadron II and III): all levels' banks and songs in one piece of a file, with a table that says which are whose. `stream`: the file
+// that holds the long recordings of a bank ("dg00021.vsp"). `vorbis`: both sides of such a file, by turns.
+MusyxParts musyxLevels(const std::shared_ptr<Source>& pack, const std::function<std::shared_ptr<Source>(int)>& stream, const std::function<std::vector<int16_t>(std::shared_ptr<Source>)>& vorbis);
 
 class MusyxPlayer {
 public:

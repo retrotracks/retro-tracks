@@ -100,6 +100,8 @@ public:
   void rest() override { s.seg[CS] = s.restCs = 0, s.ip = kRest, s.flags = uint16_t((s.flags | fI) & ~(fD | fT)), s.halt = false, s.deep = 0; }
   bool resting() const override { return s.ip == kRest && s.seg[CS] == s.restCs; }
   void still(bool on) override { still_ = on; }
+  void sit(int hands, int) override { hands_ = hands; }
+  int hands() const override { return hands_; }
   bool call(uint32_t function, const uint8_t* r, uint64_t mapper, uint64_t most) override {
     const uint16_t sp = s.r[SP], cs = s.seg[CS];
     s.r[AX] = uint16_t(r[0] | r[6] << 8), s.r[BX] = r[1], s.r[CX] = uint16_t(r[2] | r[7] << 8), s.r[DX] = uint16_t(r[3] | r[5] << 8);
@@ -232,6 +234,7 @@ private:
   Core s;
   Watch* w_ = nullptr;
   bool still_ = false;
+  int hands_ = 0;
 
   static uint32_t look(int c, uint8_t* r) {
     uint8_t* const v = r + c * 8;
@@ -380,7 +383,7 @@ private:
     // Nobody is there at first; then somebody presses Start, then A, now and then.
     const uint8_t was = s.pad;
     s.pad = 0;
-    if (s.frame > 200) {
+    if (s.frame > 200 && hands_ != kNobody) {
       const uint32_t t = (s.frame - 200) % 200;
       if (t < 8) s.pad = 2;
       else if (t >= 100 && t < 108) s.pad = 4;

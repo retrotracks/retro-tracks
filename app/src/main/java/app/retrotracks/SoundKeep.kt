@@ -141,7 +141,7 @@ object SoundKeep {
     private fun about(a: Soundtrack, part: String, whole: List<Song>, pieces: List<Song>) = JSONObject().put("v", 1).put("system", a.system)
         .put("title", a.title).put("file", File(a.path).name).put("part", part)
         .put("songs", JSONArray().apply {
-            for (s in whole) put(JSONArray(listOf(Soundtracks.playFile(s), s.sub, s.title, s.kind, s.seconds, if (s.loops) 1 else 0, s.gain.toDouble(), s.number, s.artist)))
+            for (s in whole) put(JSONArray(listOf(Soundtracks.playFile(s), s.sub, s.title, s.kind, s.seconds, if (s.loops) 1 else 0, s.gain.toDouble(), s.number, s.artist, s.sect)))
         })
         .put("pieces", JSONArray().apply {
             for (s in pieces) put(JSONArray(listOf(whole.indexOfFirst { it.file == s.file && it.sub == s.sub }, s.from, s.to, s.title, s.kind)))
@@ -227,7 +227,7 @@ object SoundKeep {
                 val list = o.getJSONArray("songs")
                 val songs = (0 until list.length()).map { list.getJSONArray(it) }.map { s ->
                     Song(0, 0, o.optString("part"), s.getString(0), s.getInt(1), s.getString(2), s.getInt(3) != SOUND, s.getDouble(4), s.getInt(5) == 1, s.getDouble(6).toFloat(), s.getInt(7), s.getString(8), false,
-                        jingle = s.getInt(3) == JINGLE)
+                        jingle = s.getInt(3) == JINGLE, sect = s.optString(9))
                 }
                 val id = db.ensure(o.getString("system"), "", true, f.path, o.getString("title"))
                 db.found(id, "${f.length()}-${f.lastModified()}", "", songs)

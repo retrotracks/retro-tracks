@@ -68,7 +68,7 @@ size_t madeUp(const std::string& path, bool first) {
   auto is = [&](size_t at) {
     const size_t next = at + 2;
     if (next < path.size() && path[next] >= '0' && path[next] <= '9') return true;
-    for (const char* kind : {"chip~", "song~", "score~", "join~", "film~"}) if (path.compare(next, std::char_traits<char>::length(kind), kind) == 0) return true;
+    for (const char* kind : {"chip~", "song~", "score~", "join~", "film~", "both~"}) if (path.compare(next, std::char_traits<char>::length(kind), kind) == 0) return true;
     return false;
   };
   size_t at = first ? path.find("/@") : path.rfind("/@");

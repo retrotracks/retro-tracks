@@ -90,6 +90,8 @@ public:
   }
   bool resting() const override { return s.pc == kRest; }
   void still(bool on) override { still_ = on; }
+  void sit(int hands, int) override { hands_ = hands; }
+  int hands() const override { return hands_; }
   void hold(bool on) override { hold_ = on; }
   bool call(uint32_t function, const uint8_t* r, uint64_t mapper, uint64_t most) override {
     const uint64_t was = mapperNow();
@@ -260,6 +262,7 @@ private:
   size_t banks_ = 1;
   bool codemasters_ = false;
   bool still_ = false;
+  int hands_ = 0;
   bool hold_ = false, held_ = false;  // the banks stay while a function of the recipe runs; one runs now
 
   bool banked(uint32_t function) const {
@@ -322,7 +325,7 @@ private:
     // Nobody is there at first; then somebody presses button 1 (Start on the Game Gear), then button 2, now and then.
     const uint64_t frame = s.clock / (kLine * lines_);
     uint8_t pad = 0;
-    if (frame > 700) {
+    if (frame > 700 && hands_ != kNobody) {
       const uint64_t t = (frame - 700) % 240;
       if (t < 8) pad = 1;
       else if (t >= 120 && t < 128) pad = 2;

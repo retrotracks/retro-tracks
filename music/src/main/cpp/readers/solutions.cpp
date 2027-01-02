@@ -498,12 +498,15 @@ std::vector<std::string> solutionFiles(const std::string& way) {
   return names;
 }
 
+std::string innerWay(const std::string& way) { return way.rfind("game ", 0) == 0 ? plain(way.substr(5)) : std::string(); }
+
 bool followSolution(Container& container, const Solution& solution, std::vector<Track>& tracks) {
   for (const std::string& way : solution.where) {
-    if (way.rfind("engine ", 0) == 0) {
+    if (way.rfind("game ", 0) == 0) {  // (a game inside this one: scanAlbum reads it)
+    } else if (way.rfind("engine ", 0) == 0) {
       if (!ps2Named(container, tracks)) return false;
     } else if (way == "scores") {
-      ps2Scores(container, tracks);
+      ps2Scores(container, tracks, container.find("&&systemdata/main.dol") != nullptr);
     } else if (way == "saturn") {
       addSaturn(container, tracks);
     } else if (way.rfind("chip ", 0) == 0) {
@@ -535,6 +538,12 @@ bool followSolution(Container& container, const Solution& solution, std::vector<
       const int said = std::sscanf(parts[1].c_str(), "%c%dx%di%dk%lld+%lld", &shape.codec, &shape.rate, &shape.channels, &shape.block, &period, &skip);
       if (!entry || said < 4 || shape.channels < 1 || shape.channels > 8 || shape.rate < 1000 || shape.block < 0) return false;
       if (said == 6) shape.period = period, shape.skip = skip;
+      if (shape.codec == 'x') {
+        const size_t roles = parts[1].find('@');
+        if (roles == std::string::npos || shape.channels != 2 || period < 2 || period > 16 || int64_t(parts[1].size() - roles - 1) != period || shape.block < 512 || shape.block % 16 || skip < 0 || skip % 16 || skip >= shape.block) return false;
+        shape.beside = parts[1].substr(roles + 1);
+      } else if (shape.codec == 'c' && (shape.channels != 2 || shape.block < 32 || shape.block % 16 || period != shape.block || skip < 16 || skip % 16 || skip > period)) return false;
+      else if (shape.codec == 'r' && (shape.channels != 2 || shape.block < 16 || shape.block % 16 || period < 3 || period > 16 || skip < 0 || skip % 100 >= period || skip / 100 >= period)) return false;
       for (const std::string& place : split(parts[2], ',')) {
         unsigned long long at = 0, size = 0;
         int number = 0, used = 0;
@@ -597,6 +606,10 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
   if (!engine.empty()) way("engine " + engine);
   for (const Track& t : tracks) {
     music += t.music && !t.jingle;  // (the short tunes are not counted: the numbers stay what they were)
+    if (const size_t inner = t.file.find(kInnerGame); inner != std::string::npos) {
+      way("game " + safe(t.file.substr(0, t.file.find('/', inner + 7))));
+      continue;
+    }
     if (!engine.empty()) continue;
     if (t.subsong > 0 && dosSongFile(container, t.file)) {
       way("dos");
@@ -604,6 +617,7 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
     }
     std::string path = t.file;
     if (hasSuffix(path, ".eapieces")) path.resize(madeUp(path));
+    if (const size_t both = path.rfind(kBothSides); both != std::string::npos) path.resize(both);  // (joined again when it is read)
     size_t mark = madeUp(path);
     // (A song kept as a recording in a Nintendo 64 cartridge: the cartridge is read whole for it.)
     if (mark != std::string::npos && mark >= 4 && path.compare(mark - 4, 4, ".n64") == 0) path.resize(mark), mark = std::string::npos;
@@ -637,7 +651,7 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
       way("files " + safe(patternOf(file)));  // (its films are looked at again when it has few songs: filmSongs)
     } else if (hasSuffix(rest, ".satseq")) {
       if (!saturn) saturn = true, way("saturn");
-    } else if (hasSuffix(rest, ".genh") && rawFrom(rest, sound) && sound.codec == 'd') {
+    } else if (hasSuffix(rest, ".genh") && rawFrom(rest, sound) && (sound.codec == 'd' || sound.codec == 'h' || sound.codec == 'i' || sound.codec == 'l' || sound.codec == 'k')) {
       // (GameCube sound from a game's own kind of file: that file is read again, which gives every song back whole.)
       way("files " + safe(patternOf(file)));
     } else if (hasSuffix(rest, ".genh") && rawFrom(rest, sound) && sound.codec == 'p' && sound.count > 0 && !sound.guessed) {
@@ -657,12 +671,13 @@ std::string solutionLine(Container& container, const std::vector<Track>& tracks,
       std::snprintf(text, sizeof text, ":%c%dx%di%d", sound.codec, sound.rate, sound.channels, sound.block);
       std::string key = "raw " + safe(file) + text;
       if (sound.period) key += "k" + std::to_string(sound.period) + "+" + std::to_string(sound.skip);
+      if (sound.codec == 'x') key += "@" + sound.beside;
       key += ":";
       const size_t space = t.title.rfind(' ');
       const int number = space == std::string::npos || titled(file) == t.title || titled(file, true) == t.title ? 0 : std::atoi(t.title.c_str() + space + 1);
       std::string place;
       std::snprintf(text, sizeof text, "%llx+%llx", static_cast<unsigned long long>(sound.offset), static_cast<unsigned long long>(sound.size)), place = text;
-      if (sound.codec == 'm') {
+      if (sound.codec == 'm' || sound.codec == 'c' || (sound.codec == 'p' && (sound.loopStart >= 0 || !sound.guessed))) {
         if (sound.loopStart >= 0) std::snprintf(text, sizeof text, "l%llx-%llx", static_cast<unsigned long long>(sound.loopStart), static_cast<unsigned long long>(sound.loopEnd)), place += text;
         if (sound.count > 0) std::snprintf(text, sizeof text, "n%llx", static_cast<unsigned long long>(sound.count)), place += text;
         if (!sound.guessed) place += "=";

@@ -52,7 +52,7 @@ std::shared_ptr<Source> openNintendoPacked(const std::shared_ptr<Source>& image)
 // RVZ and WIA: a Wii disc's game partition is kept decrypted in them.
 std::unique_ptr<Container> openWia(const std::shared_ptr<Source>& image);
 // The files of an already decrypted Wii partition.
-std::unique_ptr<Container> wiiFiles(const std::shared_ptr<Source>& partition);
+std::unique_ptr<Container> wiiFiles(const std::shared_ptr<Source>& partition, std::vector<std::shared_ptr<Source>> others = {});  // (others: the disc's other partitions)
 
 // --- Others ------------------------------------------------------------------------------------------------------
 std::unique_ptr<Container> openXboxDisc(const std::shared_ptr<Source>& image);
@@ -138,6 +138,8 @@ bool crystalFile(Container& container, const Entry& entry, std::vector<Track>& t
 std::string psxTitle(Container& disc, const std::string& said, const std::string& number);
 
 std::unique_ptr<Container> withArchives(std::unique_ptr<Container> base);
+// What Nintendo packed with Yaz0; empty when it is something else, or unpacks to more than `most` bytes.
+std::vector<uint8_t> unpackedYaz0(Source& file, size_t most);
 
 // Harmonix's games (harmonix.cpp): the files an archive's list (.hdr) names, each in one of its parts (.ark); songs
 // (.mogg) unlocked with the player's key file; the names and the mix of each song from the game's song lists.
@@ -157,6 +159,9 @@ bool harmonixKeysKnown();
 bool harmonixSong(Container& container, const std::string& path, std::string& name, std::string& artist);
 // What each channel of a song of many gives the left and the right: false for one or two channels.
 bool harmonixMix(Container& container, const std::string& path, int channels, std::vector<float>& left, std::vector<float>& right);
+// The same for every other song of more than two tracks (side_mix.cpp). song: a libvgmstream_t with every channel for itself.
+// False: adding the tracks by turns is right.
+bool sideMix(Source* file, void* song, std::vector<float>& left, std::vector<float>& right);
 
 // --- Cartridges whose music is a program (chips.cpp) ------------------------------------------------------------------
 // kind: what its file's name says it is ("sms", "gg" …), for cartridges without a head of their own.
@@ -203,17 +208,28 @@ struct RawSound {
                                  // letters; v = the Nintendo 64's packed samples (coefAt: where their code book is);
                                  // q = the sound of Square's films on the PlayStation (block 0: at 48,000 Hz);
                                  // h = d, the channels' last turn only as long as what is left (Keen Games);
+                                 // l = d, left and right are two of several layers (`skip`: how many, which two, two digits each), a turn of `block`
+                                 // bytes of each after the other, every layer `period` bytes, its last turn as short as what is left (`.the`);
+                                 // i = d, the right side in a file of its own beside this one, each with its filters (rightSide);
                                  // m = 8-bit samples as the Sega CD's sound chip takes them: a sign and a size;
                                  // u = the same out of Digital Pictures' films (block: the voice's number, period: its samples)
+                                 // z = mu-law, a byte a sample;
+                                 // r = p, left and right are two of several tracks woven turn by turn (`period`: how many, `skip`: which two,
+                                 // two digits each; The Ant Bully: six tracks, the first song is 1 and 3, the second 2 and 4);
+                                 // x = p, `period` tracks woven turn by turn, played together (`beside`: a letter each, l left, r right, c both
+                                 // sides, o left out, or all s: every turn is stereo itself, left and right taking 32768 bytes each; `skip`: so many bytes in front of every turn, or of every 32768 bytes of longer ones, are something else)
+                                 // c = p on two sides, the left side's first turn only `skip` bytes long (`period`: the same as `block`), the right one's last as long as what is left;
   int rate = 44100, channels = 1;
   int block = 0;                 // bytes of one channel before the next one's turn
-  int64_t period = 0, skip = 0;  // of every `period` bytes the first `skip` are something else
+  int64_t period = 0, skip = 0;  // of every `period` bytes the first `skip` are something else (period 0: only of each channel's first turn, its head)
   int64_t loopStart = -1, loopEnd = 0;  // in samples
   int64_t count = 0;             // samples, when known to be fewer than would fit
   bool guessed = false;          // its speed is a guess (the player may be told a better one)
   bool lips = false;             // begins with the speaker's lip movements ("LIP " and their length): skipped when opened
   int64_t coefAt = -1;           // DSP: where in the file the first channel's 16 coefficients are (high byte first),
   int coefStep = 0;              // and how far apart the channels' are (at most 4 channels)
+  bool halves = false;           // the 16 as eight and eight, not in pairs (Capcom)
+  std::string beside;            // they are in the file of the same name with this ending (Viewtiful Joe's "bkr"); "=" and hexadecimal numbers: they are these
   int64_t samples() const;
 };
 std::string rawName(const std::string& file, const RawSound& sound);
@@ -234,6 +250,38 @@ bool chipHead(Container& disc, const Entry& entry, std::vector<Track>& tracks);
 bool packetFilm(Container& disc, const Entry& entry, std::vector<Track>& tracks);  // (Digital Pictures' films)
 std::shared_ptr<Source> openPacketFilm(const std::shared_ptr<Source>& file, const RawSound& sound);
 int chipSpeed(const std::string& path);
+bool heavyIron(Container& disc, const Entry& entry, std::vector<Track>& tracks);  // dsp_find.cpp: kinds of their own
+bool midwayLists(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool musyxPair(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool streamHeads(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool dragonflySong(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool becSongs(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool stocSongs(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool shinySongs(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool lawSong(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool kaosSides(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool midwayBank(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool levelLayers(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool levelSong(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool capcomPcm(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool knowWonder(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool visMusic(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool listedStream(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool listedLayers(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool resStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool oneSide(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool konamiMusic(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool boltSongs(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool musyxSample(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+struct BoltItem { int64_t at, size; };
+std::vector<BoltItem> boltItems(Source& file);
+bool spawnPak(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool numberedSongs(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool kromeSong(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool capcomBank(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool dspSides(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool dspInside(Container& disc, const Entry& entry, const std::string& called, std::vector<Track>& tracks, const std::function<bool(int64_t)>& more = {}, double least = 4);
+void dspStudy(Container& disc);  // dsp_find.cpp: what is found of Nintendo's 4-bit sound, for studies
 void segaCdProbe(Container& disc, const std::function<void(const std::string&)>& say);
 const char* saturnDisguise(Container& disc, const Entry& entry);
 // A song in several files, from the first of them on.
@@ -260,11 +308,14 @@ bool ps2Named(Container& disc, std::vector<Track>& tracks, std::string* engine =
 // those whose heads lie at the places given (false: they do not); and those among sounds found without a header, which are
 // taken out of the list.
 bool koeiStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+// Guitar Hero's songs on the PlayStation 2 (.imf), its menu songs and samples (.isf), each track of a song on its own.
+bool heroSongs(Container& disc, const Entry& entry, std::vector<Track>& tracks);
+bool slowedSong(const Entry& entry);  // (MUSIC/125/0/0D9FEF33.MSV)
 bool koeiAt(Container& disc, const std::string& path, const std::vector<int64_t>& heads, std::vector<Track>& tracks);
 struct PsFound;
 void koeiLying(Container& disc, std::vector<PsFound>& found, std::vector<Track>& tracks);
 // Songs kept as notes and instruments: the ones in files of their own, a track for one, and the song behind a path.
-void ps2Scores(Container& disc, std::vector<Track>& tracks);
+void ps2Scores(Container& disc, std::vector<Track>& tracks, bool cube = false);  // (cube: only those of the GameCube)
 // A Saturn disc's songs for Sega's sound driver (album.cpp, saturn_music.cpp).
 void addSaturn(Container& disc, std::vector<Track>& tracks);
 void scoreTrack(const std::string& path, const std::shared_ptr<Ps2Score>& score, const std::string& title, std::vector<Track>& tracks);
@@ -278,6 +329,7 @@ struct EaPiece {
 struct EaSong {
   std::string file;  // where the pieces are
   std::vector<EaPiece> pieces;
+  int number = 0;    // the game's own (eaParts)
 };
 void addBig(Source& file, const std::string& path, std::vector<Entry>& inside);
 // lists.cpp: a .BIG of `size` bytes with its list in a .FAT beside it; Rockstar San Diego's .DAT.
@@ -287,6 +339,8 @@ void addVagWad(Source& list, int64_t size, const std::string& path, std::vector<
 void addDave(Source& file, const std::string& path, std::vector<Entry>& inside);
 // (Also of a .mus by itself: its pieces as they lie.)
 std::vector<EaSong> eaSongs(Container& container, const std::string& list);
+// A list that holds all songs of a game (SSX On Tour, NBA Street V3, FIFA Street 2), cut into its songs, each in the order it is played. Empty: it is another kind.
+std::vector<EaSong> eaParts(Container& container, const std::string& list);
 // The pieces that follow each other from `at` on; where the last one ends, 0 when none begins there.
 struct EaWalk {
   std::vector<EaPiece> pieces;
@@ -314,5 +368,12 @@ std::unique_ptr<Container> openTracks(const char* format, std::vector<DiscTrack>
 
 // Anything: a file or folder by its path. `why` says in one word what went wrong when the answer is null.
 std::unique_ptr<Container> openAnything(const std::string& path, std::string& why);
+// Games inside a game (open.cpp): the one a song's path names, and where in it the song lies; and the paths of all that are in there.
+inline constexpr char kInnerGame[] = "/@game~";
+// A song kept as two, the left side and the right side: "<left file>/@both~<name of the right file>", both in one folder,
+// (a bar for every stroke in it), or "<file>/@both~+<n>.<kind>" when the right side is the song n places further on in the same file.
+inline constexpr char kBothSides[] = "/@both~";
+std::shared_ptr<Container> innerGame(Container& container, const std::string& path, std::string& inside);
+std::vector<std::string> innerGames(Container& container);
 
 } // namespace gamemusic

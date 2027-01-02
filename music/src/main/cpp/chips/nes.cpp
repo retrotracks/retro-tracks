@@ -678,6 +678,7 @@ private:
   void press() {
     // Nobody is there at first; then somebody presses Start and A, and waits a moment in between.
     s.pad = 0;
+    if (hands_ == kNobody) return;
     if (hands_) {
       // (Somebody else: one button after the other as the lot falls, the same every time. For menus where Start and A alone
       // lead nowhere.)

@@ -49,6 +49,10 @@ std::unique_ptr<Container> openGba(const std::shared_ptr<Source>& image);
 std::unique_ptr<Container> openN64(const std::shared_ptr<Source>& image);
 std::unique_ptr<Container> openWii(const std::shared_ptr<Source>& image);
 std::unique_ptr<Container> openWiiPartition(const std::shared_ptr<Source>& data);
+std::unique_ptr<Container> openOldGame(const std::shared_ptr<Source>& data);
+// A Super Nintendo cartridge of the Virtual Console with its samples put back (empty: not readable). `var` may be null.
+std::vector<uint8_t> rejoinedCartridge(Source& rom, Source& pcm, Source* var);
+std::unique_ptr<Container> withPartitions(std::unique_ptr<Container> game, std::shared_ptr<Source> data, std::vector<std::shared_ptr<Source>> others);
 std::unique_ptr<Container> openWiiU(const std::shared_ptr<Source>& image);
 enum class JingleReadResult { Unsupported, Missing, Error, Found };
 JingleReadResult readWiiUJingle(const std::shared_ptr<Source>& image, std::vector<uint8_t>& bytes);

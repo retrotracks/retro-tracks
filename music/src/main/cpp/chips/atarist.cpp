@@ -619,7 +619,7 @@ private:
   }
   void press() {
     const bool asked = s.asking != 0;
-    if (!asked && (loading_ || s.frame < 400)) return;
+    if (!asked && (loading_ || s.frame < 400 || hands_ == kNobody)) return;
     const uint32_t since = asked ? s.frame - s.asking : s.frame - 400, each = asked ? 40 : 150, turn = since / each, at = since % each;
     if (at == 8) fire(0, false), fire(1, false), key(0);
     if (at) return;

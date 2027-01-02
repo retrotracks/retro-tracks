@@ -15,6 +15,9 @@ struct Ps2Score;  // the notes of one song and the instruments that play them
 
 // `circle`: Kingdom Hearts II's way of sharing a sound between the two sides.
 std::shared_ptr<Ps2Score> squareScore(const std::vector<uint8_t>& song, std::vector<uint8_t> bank, bool circle = false);
+// The same on the GameCube (Final Fantasy Crystal Chronicles): numbers with their high byte first, sounds in Nintendo's 4-bit form.
+bool squareCube(const uint8_t* head);  // 16 bytes of a song: is it one of these?
+std::shared_ptr<Ps2Score> squareCubeScore(std::vector<uint8_t> song, std::vector<uint8_t> bank);
 // `index`: which of the sequences in the file.
 std::shared_ptr<Ps2Score> sonyScore(const std::vector<uint8_t>& sequence, int index, const std::vector<uint8_t>& head, std::vector<uint8_t> body);
 int sonySequences(const std::vector<uint8_t>& sequence);

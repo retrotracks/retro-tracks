@@ -284,7 +284,7 @@ private:
     // Nobody is there at first; then somebody presses Start and A, and waits a moment in between.
     const uint64_t frame = s.clock / kFrame;
     uint8_t pad = 0;
-    if (hands_ && frame > 240) {
+    if (hands_ && hands_ != kNobody && frame > 240) {
       // Others who press: B as well, and then the directions too. (Gex goes on from its first page with B only.)
       static const uint8_t few[] = {0x10, 0x20, 0x80, 0x10}, many[] = {0x10, 0x08, 0x80, 0x01, 0x10, 0x20, 0x04, 0x80, 0x10, 0x02, 0x10, 0x01, 0x80, 0x08, 0x10, 0x20};
       const uint64_t every = hands_ & 1 ? 60 : 45, t = frame - 240, turn = t / every;

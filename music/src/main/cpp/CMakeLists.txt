@@ -67,7 +67,17 @@ file(READ "${vgm}/meta/ubi_sb.c" ubi_sb)
 string(REPLACE "if (sb->version == 0x00190002 && sb->platform == UBI_PS2) {" "if ((sb->version == 0x00190002 || sb->version == 0x00190005) && sb->platform == UBI_PS2) {" ubi_sb "${ubi_sb}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ubi_sb.c" "${ubi_sb}")
 list(REMOVE_ITEM vgm_sources "${vgm}/meta/ubi_sb.c")
-add_library(ms_vgmstream STATIC ${vgm_sources} "${CMAKE_CURRENT_BINARY_DIR}/ubi_sb.c" "${CMAKE_CURRENT_BINARY_DIR}/codec_info.c" "${CMAKE_CURRENT_BINARY_DIR}/vgmstream_init.c")
+# Eurocom's streams (Ice Age 3, Quantum of Solace): one side only when the samples they name are as many as all their bytes hold.
+file(READ "${vgm}/meta/musx.c" musx)
+string(REPLACE "    if (musx->channels == 0)
+        musx->channels = default_channels;" "    if (musx->channels == 0 && musx->version == 10 && (musx->codec == DAT || musx->codec == PSX) && musx->loops_offset == 0x30 && read_u32le(0x3c, sf) > 0 &&
+            ((uint64_t)read_u32le(0x40, sf) * 32 == (uint64_t)read_u32le(0x3c, sf) * 56 || (uint64_t)read_u32le(0x40, sf) * 32 == (uint64_t)read_u32le(0x48, sf) * 56))
+        musx->channels = 1;
+    if (musx->channels == 0)
+        musx->channels = default_channels;" musx "${musx}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/musx.c" "${musx}")
+list(REMOVE_ITEM vgm_sources "${vgm}/meta/musx.c")
+add_library(ms_vgmstream STATIC ${vgm_sources} "${CMAKE_CURRENT_BINARY_DIR}/musx.c" "${CMAKE_CURRENT_BINARY_DIR}/ubi_sb.c" "${CMAKE_CURRENT_BINARY_DIR}/codec_info.c" "${CMAKE_CURRENT_BINARY_DIR}/vgmstream_init.c")
 target_include_directories(ms_vgmstream PUBLIC "${vgm}" PRIVATE "${vgm}/base" "${vgm}/coding" "${vgm}/layout" "${vgm}/meta" "${vgm}/util" "${LIBS}/vgmstream")
 target_compile_definitions(ms_vgmstream PRIVATE VGM_USE_VORBIS VGM_USE_MPEG VGM_USE_FFMPEG VGM_USE_G7221 VGM_USE_G719 VGM_USE_ATRAC9 USE_ALLOCA)
 target_compile_options(ms_vgmstream PRIVATE -w)
@@ -119,10 +129,10 @@ target_compile_options(ms_saturn PRIVATE -w)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/readers/answers.bin")
   set_source_files_properties(readers/answers.cpp PROPERTIES COMPILE_DEFINITIONS "ANSWERS_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/readers/answers.bin\"" OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/readers/answers.bin")
 endif()
-add_library(ms_reader STATIC album.cpp chips/gb.cpp chips/nes.cpp chips/sms.cpp chips/vb.cpp chips/coleco.cpp chips/atari.cpp chips/atarist.cpp chips/lynx.cpp chips/commodore.cpp chips/vic20.cpp chips/wswan.cpp chips/ngp.cpp chips/msx.cpp chips/pce.cpp chips/board.cpp chips/arcade.cpp chips/genesis.cpp chips/mars.cpp chips/snes.cpp chips/snes_songs.cpp chips/gba.cpp chips/gba_songs.cpp chips/watch.cpp
-  gamemusic/aes.cpp gamemusic/chd.cpp gamemusic/containers.cpp gamemusic/disc.cpp gamemusic/gba_mp2k.cpp gamemusic/n64_music.cpp gamemusic/xm.cpp gamemusic/dse.cpp gamemusic/ps2_music.cpp gamemusic/nds_sseq.cpp gamemusic/nds_tracker.cpp gamemusic/nds_packs.cpp gamemusic/it.cpp gamemusic/nw_seq.cpp gamemusic/jai_seq.cpp gamemusic/musyx.cpp gamemusic/nintendo.cpp
-  gamemusic/sha256.cpp gamemusic/source.cpp gamemusic/wii_keys.cpp gamemusic/wiiu.cpp gamemusic/saturn_music.cpp gamemusic/dc_msb.cpp gamemusic/dc_dtpk.cpp gamemusic/dos_opl.cpp gamemusic/dos_notes.cpp gamemusic/dos_modules.cpp gamemusic/med_modules.cpp gamemusic/amiga_songs.cpp
-  readers/answers.cpp readers/archives.cpp readers/blocks.cpp readers/carve.cpp readers/chips.cpp readers/common.cpp readers/sega_streams.cpp readers/segacd.cpp readers/ea.cpp readers/harmonix.cpp readers/identity.cpp readers/keep.cpp readers/lists.cpp readers/notes.cpp readers/nx_bgm.cpp readers/lzma2.c readers/nintendo_discs.cpp readers/open.cpp readers/dos.cpp readers/dos_sierra.cpp readers/dos_adlib.cpp readers/dos_packed.cpp readers/pico8.cpp readers/amiga.cpp readers/boards.cpp readers/ps2.cpp readers/psadpcm.cpp readers/psx.cpp readers/raw.cpp readers/solutions.cpp readers/solutions_data.cpp readers/switch.cpp readers/tracks.cpp readers/xbox.cpp readers/zip.cpp
+add_library(ms_reader STATIC album.cpp chips/gb.cpp chips/nes.cpp chips/sms.cpp chips/vb.cpp chips/coleco.cpp chips/atari.cpp chips/atarist.cpp chips/amiga500.cpp chips/lynx.cpp chips/commodore.cpp chips/vic20.cpp chips/wswan.cpp chips/ngp.cpp chips/msx.cpp chips/pce.cpp chips/board.cpp chips/arcade.cpp chips/genesis.cpp chips/mars.cpp chips/snes.cpp chips/snes_songs.cpp chips/gba.cpp chips/gba_songs.cpp chips/watch.cpp
+  gamemusic/aes.cpp gamemusic/chd.cpp gamemusic/containers.cpp gamemusic/disc.cpp gamemusic/gba_mp2k.cpp gamemusic/n64_music.cpp gamemusic/syn_seq.cpp gamemusic/xm.cpp gamemusic/dse.cpp gamemusic/ps2_music.cpp gamemusic/nds_sseq.cpp gamemusic/nds_tracker.cpp gamemusic/nds_packs.cpp gamemusic/it.cpp gamemusic/nw_seq.cpp gamemusic/jai_seq.cpp gamemusic/musyx.cpp gamemusic/nintendo.cpp
+  gamemusic/sha256.cpp gamemusic/source.cpp gamemusic/wii_keys.cpp gamemusic/wiiu.cpp gamemusic/saturn_music.cpp gamemusic/dc_msb.cpp gamemusic/dc_dtpk.cpp gamemusic/dos_opl.cpp gamemusic/dos_notes.cpp gamemusic/dos_modules.cpp gamemusic/med_modules.cpp gamemusic/amiga_songs.cpp gamemusic/paula_song.cpp
+  readers/answers.cpp readers/archives.cpp readers/arduboy.cpp readers/blocks.cpp readers/carve.cpp readers/chips.cpp readers/common.cpp readers/dsp_find.cpp readers/sega_streams.cpp readers/segacd.cpp readers/ea.cpp readers/harmonix.cpp readers/identity.cpp readers/keep.cpp readers/lists.cpp readers/notes.cpp readers/nx_bgm.cpp readers/lzma2.c readers/nintendo_discs.cpp readers/open.cpp readers/dos.cpp readers/dos_sierra.cpp readers/dos_adlib.cpp readers/dos_packed.cpp readers/pico8.cpp readers/amiga.cpp readers/boards.cpp readers/ps2.cpp readers/ps_twins.cpp readers/psadpcm.cpp readers/psx.cpp readers/raw.cpp readers/side_mix.cpp readers/solutions.cpp readers/solutions_data.cpp readers/switch.cpp readers/tracks.cpp readers/xbox.cpp readers/zip.cpp
   packs/packs.cpp packs/tags.cpp)
 target_include_directories(ms_reader PUBLIC . gamemusic "${LIBS}/libchdr/deps/zstd-1.6.0" "${LIBS}/libchdr/deps/lzma-26.02/include" "${LIBS}/lzma2" "${LIBS}/libvgm")
 target_compile_options(ms_reader PRIVATE -Wall -Wno-unused-parameter)

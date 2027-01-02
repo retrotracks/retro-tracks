@@ -40,6 +40,7 @@ class MusicEngine(private val context: Context, private val name: String, privat
     private var loud = 1f                  // the volume asked for
     private var fadeSeconds = 0.25f
     private var thread: Thread? = null
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     @Volatile private var heard = 0.0      // seconds into the song, as heard
     @Volatile var song: Song? = null; private set
@@ -137,6 +138,11 @@ class MusicEngine(private val context: Context, private val name: String, privat
     /** How far ahead it may go out of sight, in seconds; 0: never (short sounds). */
     var deepest = 0f
 
+    /** A song being opened beside the engine. [left]: nobody waits for it any more, it closes what it got itself. */
+    private class Opening { var album: OpenAlbum? = null; var track: Playing? = null; var done = false; var left = false }
+    private var leaving = 0  // openings nobody waits for that are not through yet
+    private fun keyOf(r: Request) = "${r.album.path}\t${r.song.part}"
+
     private fun run() {
         val me = Thread.currentThread()
         var priority = Process.THREAD_PRIORITY_AUDIO
@@ -193,15 +199,30 @@ class MusicEngine(private val context: Context, private val name: String, privat
 
         fun open(r: Request): Boolean {
             track?.close(); track = null
-            val key = "${r.album.path}\t${r.song.part}"
-            if (key != albumKey) {
-                album?.close(); album = null
-                album = runCatching { Soundtracks.open(context, r.album, r.song.part) }.getOrNull()
-                albumKey = if (album != null) key else ""
+            val key = keyOf(r)
+            if (key != albumKey) { album?.close(); album = null; albumKey = "" }
+            // On a thread of its own: a big game takes seconds, and a tap on another game must not wait for that.
+            val o = Opening().also { it.album = album }
+            val rank = priority
+            Thread({
+                runCatching { Process.setThreadPriority(rank) }
+                val a = o.album ?: runCatching { Soundtracks.open(context, r.album, r.song.part) }.getOrNull()
+                val unasked = synchronized(lock) { o.left || want != null }
+                val t = if (unasked) null else a?.let { runCatching { it.play(r.song, r.forever) }.getOrNull() }
+                if (t != null && r.at > 0.05) runCatching { t.seek(r.at) }
+                val left = synchronized(lock) { o.album = a; o.track = t; o.done = true; if (o.left) leaving--; lock.notifyAll(); o.left }
+                if (left) { runCatching { t?.close() }; runCatching { a?.close() } }
+            }, "$name opens").apply { isDaemon = true; start() }
+            val done = synchronized(lock) {
+                fun wanted() = want?.let { keyOf(it) == key || leaving >= 2 } ?: true
+                try { while (!o.done && !quit && thread === me && wanted()) lock.wait() }
+                finally { if (!o.done) { o.left = true; leaving++; album = null; albumKey = "" } }
+                o.done
             }
-            val t = album?.let { a -> runCatching { a.play(r.song, r.forever) }.getOrNull() } ?: return false
+            if (!done) return false
+            album = o.album; albumKey = if (album != null) key else ""
+            val t = o.track ?: return false
             if (t.rate !in 4000..192_000) { t.close(); return false }
-            if (r.at > 0.05) runCatching { t.seek(r.at) }
             track = t; current = r; came = 0L
             made = 0; making = 0; thrifty = true
             return true
@@ -209,11 +230,17 @@ class MusicEngine(private val context: Context, private val name: String, privat
         /** The first of [r] and those after it that can be played; null when a dozen could not, or something else is asked for. */
         fun openAny(r: Request?): Request? {
             var q = r; var tries = 0
-            while (q != null && !open(q)) {
-                if (++tries >= 12 || synchronized(lock) { quit || thread !== me || want != null }) return null
-                q = onFail?.invoke(q)
-            }
-            return q
+            // A game that takes its time to open: seen after a moment, or the player looks stuck.
+            val said = Object(); var open = true
+            val late = Runnable { synchronized(said) { if (open && !waits) waiting(true) } }
+            if (out == null) main.postDelayed(late, 400)
+            try {
+                while (q != null && !open(q)) {
+                    if (++tries >= 12 || synchronized(lock) { quit || thread !== me || want != null }) return null
+                    q = onFail?.invoke(q)
+                }
+                return q
+            } finally { synchronized(said) { open = false }; main.removeCallbacks(late) }
         }
         fun nothing() {
             track?.close(); track = null; current = null; marks.clear(); over = -1L; replay = null; fade = 0f; fadeNow = 0f

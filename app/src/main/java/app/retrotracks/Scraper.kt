@@ -47,7 +47,7 @@ object Scraper {
     private val SYSTEMS = mapOf("nes" to 3, "fds" to 106, "snes" to 4, "gb" to 9, "gbc" to 10, "gba" to 12, "vb" to 11, "n64" to 14, "n64dd" to 122, "nds" to 15, "n3ds" to 17,
         "gc" to 13, "wii" to 16, "wiiu" to 18, "switch" to 225, "psx" to 57, "ps2" to 58, "ps3" to 59, "psp" to 61, "psvita" to 62, "xbox" to 32, "xbox360" to 33,
         "sg1000" to 109, "sms" to 2, "gg" to 21, "genesis" to 1, "segacd" to 20, "32x" to 19, "saturn" to 22, "dreamcast" to 23, "pcecd" to 114, "neocd" to 70, "3do" to 29,
-        "cdi" to 133, "cd32" to 130, "cdtv" to 129, "c64" to 66, "amiga" to 64, "a2600" to 26, "a5200" to 40, "a7800" to 41, "lynx" to 28, "jaguar" to 27, "atari800" to 43, "atarist" to 42, "vic20" to 73)
+        "cdi" to 133, "cd32" to 130, "cdtv" to 129, "c64" to 66, "amiga" to 64, "a2600" to 26, "a5200" to 40, "a7800" to 41, "lynx" to 28, "jaguar" to 27, "atari800" to 43, "atarist" to 42, "vic20" to 73, "arduboy" to 263)
     fun covers(system: String) = system in SYSTEMS
 
     // The app's own key for the site, put in when it is built (see build.gradle.kts). Without it there is no Scrape page.

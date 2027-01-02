@@ -21,8 +21,8 @@ android {
         applicationId = "app.retrotracks"
         minSdk = 30
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.8.5"
+        versionCode = 20
+        versionName = "0.8.6"
         manifestPlaceholders["label"] = "@string/app_name"
         manifestPlaceholders["cleartext"] = false
         // (-Pabi=arm64-v8a: for phones only, half the size.)

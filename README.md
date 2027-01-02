@@ -28,23 +28,23 @@ one long list, in playlists. From the NES to the Switch.
 
 ## How Retro Tracks plays your music
 
-**Doesn't it just play the music files inside a game?** Most games have none. The app's list knows 40,650 releases with music, and they keep
+**Doesn't it just play the music files inside a game?** Most games have none. The app's list knows 45,050 releases with music, and they keep
 it in three ways:
 
-- **55% have no music files at all** (22,295 releases: NES, Super Nintendo, Genesis, Game Boy, Commodore 64, arcade and more). The music is part of the
+- **58% have no music files at all** (26,042 releases: NES, Super Nintendo, Genesis, Game Boy, Commodore 64, Amiga and more). The music is part of the
   game's program, which tells the sound chip what to do about sixty times a second. Retro Tracks starts the game on a small console of its
   own, without a picture, finds out how the game asks for a song, and plays what the sound chip is told. Every one of these games needs
   its own instructions for that, and the list has them.
-- **21% hold sheet music** (8,693 releases: Nintendo 64, Nintendo DS, Game Boy Advance, Amiga, MS-DOS and more): which note, when, on which
+- **20% hold sheet music** (8,908 releases: Nintendo 64, Nintendo DS, Game Boy Advance, GameCube, MS-DOS and more): which note, when, on which
   instrument, with the instruments stored somewhere else in the game. Retro Tracks has to be the orchestra.
-- **24% hold recordings** (9,662 releases, most of them on discs), usually without a name and often buried inside huge files.
+- **22% hold recordings** (10,100 releases, most of them on discs), usually without a name and often buried inside huge files.
 
 | | In numbers |
 | ---: | :--- |
-| **811,000** | songs in the app's list |
-| **22** | small emulators, for 31 systems |
+| **869,000** | songs in the app's list |
+| **23** | small emulators, for 32 systems |
 | **About 65** | note players, one for each kind of sheet music |
-| **86** | sound formats |
+| **88** | sound formats |
 | **About 95** | games whose sound programs were disassembled and studied, one by one |
 
 **Some games took detective work.** Where a game would not give up its songs, its sound program was disassembled: turned from bare numbers back
@@ -62,65 +62,66 @@ The sound chips and most of the formats for recordings come from other free proj
 
 | System | Releases with music | Part of the program | Sheet music | Recordings |
 | --- | ---: | ---: | ---: | ---: |
-| NES | 4,034 | 4,034 | – | – |
-| Super Nintendo | 3,504 | 3,504 | – | – |
-| Game Boy Advance | 3,333 | 1,625 | 1,708 | – |
-| Genesis | 3,064 | 3,064 | – | – |
-| Nintendo DS | 2,671 | – | 1,968 | 703 |
-| Game Boy Color | 2,074 | 2,074 | – | – |
-| Game Boy | 1,992 | 1,992 | – | – |
-| PlayStation | 1,968 | – | 427 | 1,541 |
+| NES | 4,395 | 4,395 | – | – |
+| Super Nintendo | 3,743 | 3,743 | – | – |
+| Game Boy Advance | 3,427 | 1,684 | 1,743 | – |
+| Genesis | 3,158 | 3,158 | – | – |
+| Nintendo DS | 2,679 | – | 1,975 | 704 |
+| Game Boy Color | 2,345 | 2,345 | – | – |
+| Commodore 64 | 2,194 | 2,194 | – | – |
+| Game Boy | 2,132 | 2,132 | – | – |
+| Amiga | 2,121 | 1,206 | 915 | – |
+| PlayStation | 2,106 | – | 500 | 1,606 |
 | PICO-8 | 1,780 | – | 1,780 | – |
-| PlayStation 2 | 1,487 | – | 73 | 1,414 |
-| Dreamcast | 1,323 | – | 325 | 998 |
-| Commodore 64 | 1,271 | 1,271 | – | – |
-| PSP | 1,125 | – | 1 | 1,124 |
-| Wii | 1,027 | – | 33 | 994 |
-| Nintendo 64 | 997 | – | 956 | 41 |
-| Amiga | 912 | – | 912 | – |
-| Master System | 751 | 751 | – | – |
-| Game Gear | 703 | 703 | – | – |
-| Arcade | 622 | 622 | – | – |
+| PlayStation 2 | 1,492 | 1 | 73 | 1,418 |
+| Dreamcast | 1,393 | – | 342 | 1,051 |
+| PSP | 1,213 | – | 1 | 1,212 |
+| Wii | 1,052 | 2 | 33 | 1,017 |
+| Nintendo 64 | 1,009 | – | 968 | 41 |
+| Master System | 770 | 770 | – | – |
+| Game Gear | 731 | 731 | – | – |
+| MSX | 652 | 652 | – | – |
+| Arcade | 644 | 644 | – | – |
+| Switch | 637 | – | 5 | 632 |
+| GameCube | 616 | 1 | 51 | 564 |
 | Saturn | 611 | 155 | – | 456 |
-| Switch | 575 | – | 5 | 570 |
-| GameCube | 512 | – | 24 | 488 |
-| MSX | 452 | 452 | – | – |
 | Sega CD | 447 | – | – | 447 |
 | Nintendo 3DS | 387 | – | 35 | 352 |
 | MS-DOS | 346 | – | 333 | 13 |
-| Famicom Disk System | 316 | 316 | – | – |
-| PC Engine | 289 | 289 | – | – |
+| Famicom Disk System | 325 | 325 | – | – |
+| PC Engine | 313 | 313 | – | – |
+| Atari Lynx | 201 | 201 | – | – |
 | Atari 2600 | 189 | 189 | – | – |
 | Atari ST | 185 | 185 | – | – |
 | Neo Geo | 164 | 164 | – | – |
+| PC Engine CD | 133 | – | – | 133 |
+| WonderSwan | 123 | 123 | – | – |
 | Amiga CD32 | 121 | – | 40 | 81 |
-| WonderSwan | 118 | 118 | – | – |
-| SG-1000 | 114 | 114 | – | – |
-| ColecoVision | 110 | 110 | – | – |
-| Atari 7800 | 107 | 107 | – | – |
-| PC Engine CD | 107 | – | – | 107 |
-| WonderSwan Color | 99 | 99 | – | – |
-| Atari Lynx | 94 | 94 | – | – |
+| SG-1000 | 120 | 120 | – | – |
+| ColecoVision | 114 | 114 | – | – |
+| Atari 7800 | 113 | 113 | – | – |
+| WonderSwan Color | 111 | 111 | – | – |
+| Neo Geo CD | 102 | – | – | 102 |
 | 3DO | 92 | – | – | 92 |
-| Wii U | 90 | – | 2 | 88 |
-| Neo Geo CD | 76 | – | – | 76 |
-| Neo Geo Pocket Color | 70 | 70 | – | – |
+| Wii U | 92 | – | 2 | 90 |
+| Neo Geo Pocket Color | 77 | 77 | – | – |
 | Atari Jaguar | 64 | – | 64 | – |
 | Atari 5200 | 59 | 59 | – | – |
-| Commodore VIC-20 | 49 | 49 | – | – |
-| Sega 32X | 40 | 40 | – | – |
-| CD-i | 40 | – | – | 40 |
-| Virtual Boy | 21 | 21 | – | – |
-| Xbox | 18 | – | – | 18 |
+| Commodore VIC-20 | 51 | 51 | – | – |
+| CD-i | 43 | – | – | 43 |
+| Sega 32X | 42 | 42 | – | – |
+| Arduboy | 41 | – | 41 | – |
+| Xbox | 27 | – | – | 27 |
+| Virtual Boy | 24 | 24 | – | – |
 | Xbox 360 | 11 | – | – | 11 |
 | Atari 8-bit computers | 10 | 10 | – | – |
 | Neo Geo Pocket | 9 | 9 | – | – |
 | PlayStation 3 | 8 | – | – | 8 |
 | Nintendo 64DD | 7 | – | 7 | – |
 | SuperGrafx | 5 | 5 | – | – |
-| **All** | **40,650** | **22,295** | **8,693** | **9,662** |
+| **All** | **45,056** | **26,048** | **8,908** | **10,100** |
 
-A release is counted by what most of its songs are. About 1,400 mix two kinds. (Version 0.8.5)
+A release is counted by what most of its songs are. About 1,500 mix two kinds. (Version 0.8.6)
 
 </details>
 
@@ -135,50 +136,51 @@ A release is counted by what most of its songs are. About 1,400 mix two kinds. (
 | Genesis | 4 | – | – | both processors, both sound chips |
 | Nintendo DS | 9 | 6 | 18 | – |
 | Game Boy Color | 1 | – | – | whole console |
+| Commodore 64 | 1 | – | – | whole computer and its cassette drive |
 | Game Boy | 1 | – | – | whole console |
+| Amiga | 1 | 7 | – | whole computer, for games without music files |
 | PlayStation | 5 | 14 | 6 | – |
 | PICO-8 | 1 | 1 | – | – |
 | PlayStation 2 | 9 | 3 | 27 | – |
 | Dreamcast | 3 | 3 | 17 | – |
-| Commodore 64 | 1 | – | – | whole computer and its cassette drive |
 | PSP | 6 | 1 | 14 | – |
-| Wii | 2 | 2 | 34 | – |
+| Wii | 2 | 2 | 36 | – |
 | Nintendo 64 | 31 | 13 | 2 | – |
-| Amiga | 0 | 7 | – | – |
 | Master System | 1 | – | – | whole console |
 | Game Gear | 1 | – | – | whole console |
-| Arcade | 1 | – | – | sound half of 391 boards, 19 sound chips |
-| Saturn | 4 | – | 16 | sound half |
-| Switch | 3 | 3 | 29 | (a few GBA collections) |
-| GameCube | 2 | 2 | 22 | – |
 | MSX | 1 | – | – | whole computer |
+| Arcade | 1 | – | – | sound half of 391 boards, 19 sound chips |
+| Switch | 3 | 3 | 29 | (a few GBA collections) |
+| GameCube | 2 | 2 | 27 | – |
+| Saturn | 4 | – | 16 | sound half |
 | Sega CD | 1 | – | 5 | – |
 | Nintendo 3DS | 2 | 1 | 18 | – |
 | MS-DOS | 3 | 19 | 4 | – |
 | Famicom Disk System | 1 | – | – | console and disk drive |
 | PC Engine | 1 | – | – | whole console |
+| Atari Lynx | 1 | – | – | whole console |
 | Atari 2600 | 2 | – | – | whole console, 12 kinds of cartridge |
 | Atari ST | 1 | – | – | whole computer and its disk drive |
 | Neo Geo | 1 | – | – | sound half |
-| Amiga CD32 | 1 | – | 1 | – |
+| PC Engine CD | 1 | – | 1 | – |
 | WonderSwan | 1 | – | – | whole console |
+| Amiga CD32 | 1 | – | 1 | – |
 | SG-1000 | 1 | – | – | whole console |
 | ColecoVision | 1 | – | – | whole console |
 | Atari 7800 | 1 | – | – | whole console, 7 kinds of cartridge |
-| PC Engine CD | 1 | – | 1 | – |
 | WonderSwan Color | 1 | – | – | whole console |
-| Atari Lynx | 1 | – | – | whole console |
+| Neo Geo CD | 1 | – | 1 | – |
 | 3DO | 1 | – | 6 | – |
 | Wii U | 2 | 1 | 16 | – |
-| Neo Geo CD | 1 | – | 1 | – |
 | Neo Geo Pocket Color | 1 | – | – | both processors |
 | Atari Jaguar | 0 | 1 | – | – |
 | Atari 5200 | 1 | – | – | whole console |
 | Commodore VIC-20 | 1 | – | – | whole computer |
-| Sega 32X | 1 | – | – | Genesis plus the 32X's two processors |
 | CD-i | 1 | – | 2 | – |
-| Virtual Boy | 1 | – | – | whole console |
+| Sega 32X | 1 | – | – | Genesis plus the 32X's two processors |
+| Arduboy | 1 | 1 | – | – |
 | Xbox | 2 | – | 6 | – |
+| Virtual Boy | 1 | – | – | whole console |
 | Xbox 360 | 2 | – | 7 | – |
 | Atari 8-bit computers | 1 | – | – | whole computer and its disk drive |
 | Neo Geo Pocket | 1 | – | – | both processors |
@@ -401,8 +403,8 @@ loses scans of your own that the database doesn't have. A copy lies in the folde
 
 ## What it can read
 
-46 systems, from the NES to the Switch, and 11 as an experiment: MS-DOS, Commodore 64 (cassettes and cartridges), Amiga, VIC-20,
-Atari 2600, 5200, 7800, Lynx, Jaguar, ST and 8-bit computers. The app comes with a list of about 40,000 releases and where their music
+46 systems, from the NES to the Switch, and 12 as an experiment: MS-DOS, Commodore 64 (cassettes, cartridges and disks), Amiga, VIC-20,
+Atari 2600, 5200, 7800, Lynx, Jaguar, ST and 8-bit computers, and the Arduboy. The app comes with a list of about 45,000 releases and where their music
 lies, so those are read in seconds. Other games are searched, which takes a little longer.
 
 <details>
@@ -410,61 +412,62 @@ lies, so those are read in seconds. Other games are searched, which takes a litt
 
 | Console | Releases tried | With music |
 | --- | ---: | ---: |
-| Nintendo Entertainment System | 5,981 | 4,034 |
-| Famicom Disk System | 387 | 316 |
-| Super Nintendo | 3,907 | 3,504 |
-| Game Boy | 2,199 | 1,992 |
-| Game Boy Color | 2,614 | 2,074 |
-| Game Boy Advance | 3,832 | 3,333 |
-| Virtual Boy | 22 | 21 |
-| Nintendo 64 | 1,296 | 997 |
+| Nintendo Entertainment System | 6,365 | 4,395 |
+| Famicom Disk System | 399 | 325 |
+| Super Nintendo | 4,162 | 3,743 |
+| Game Boy | 2,623 | 2,132 |
+| Game Boy Color | 3,543 | 2,345 |
+| Game Boy Advance | 3,881 | 3,427 |
+| Virtual Boy | 27 | 24 |
+| Nintendo 64 | 1,322 | 1,009 |
 | Nintendo 64DD | 15 | 7 |
-| Nintendo DS | 3,030 | 2,671 |
-| Nintendo 3DS | 440 | 387 |
-| GameCube | 669 | 512 |
-| Wii | 1,355 | 1,027 |
-| Wii U | 113 | 90 |
-| Nintendo Switch | 1,080 | 575 |
-| PlayStation | 2,158 | 1,968 |
-| PlayStation Portable | 1,285 | 1,125 |
-| PlayStation 2 | 1,647 | 1,487 |
+| Nintendo DS | 3,040 | 2,679 |
+| Nintendo 3DS | 441 | 387 |
+| GameCube | 687 | 616 |
+| Wii | 1,355 | 1,052 |
+| Wii U | 116 | 92 |
+| Nintendo Switch | 1,155 | 637 |
+| PlayStation | 2,299 | 2,106 |
+| PlayStation Portable | 1,377 | 1,213 |
+| PlayStation 2 | 1,651 | 1,492 |
 | PlayStation 3 | 10 | 8 |
-| SG-1000 | 188 | 114 |
-| Master System | 1,025 | 751 |
-| Game Gear | 800 | 703 |
-| Genesis / Mega Drive | 3,587 | 3,064 |
+| SG-1000 | 188 | 120 |
+| Master System | 1,037 | 770 |
+| Game Gear | 823 | 731 |
+| Genesis / Mega Drive | 3,645 | 3,158 |
 | Sega CD / Mega-CD | 506 | 447 |
-| Sega 32X | 50 | 40 |
+| Sega 32X | 50 | 42 |
 | Sega Saturn | 650 | 611 |
-| Dreamcast | 1,379 | 1,323 |
-| Xbox | 21 | 18 |
+| Dreamcast | 1,451 | 1,393 |
+| Xbox | 33 | 27 |
 | Xbox 360 | 18 | 11 |
-| PC Engine / TurboGrafx-16 | 297 | 289 |
+| PC Engine / TurboGrafx-16 | 323 | 313 |
 | SuperGrafx | 5 | 5 |
-| PC Engine CD / TurboGrafx-CD | 108 | 107 |
-| Arcade | 770 | 622 |
+| PC Engine CD / TurboGrafx-CD | 134 | 133 |
+| Arcade | 806 | 644 |
 | Neo Geo | 174 | 164 |
-| Neo Geo CD | 77 | 76 |
+| Neo Geo CD | 105 | 102 |
 | Neo Geo Pocket | 9 | 9 |
-| Neo Geo Pocket Color | 73 | 70 |
-| WonderSwan | 138 | 118 |
-| WonderSwan Color | 117 | 99 |
+| Neo Geo Pocket Color | 82 | 77 |
+| WonderSwan | 146 | 123 |
+| WonderSwan Color | 133 | 111 |
+| Arduboy | 423 | 41 |
 | Atari 2600 | 837 | 189 |
 | Atari 5200 | 117 | 59 |
-| Atari 7800 | 228 | 107 |
-| Atari Lynx | 114 | 94 |
+| Atari 7800 | 228 | 113 |
+| Atari Lynx | 321 | 201 |
 | Atari Jaguar | 264 | 64 |
 | Atari 8-bit computers | 33 | 10 |
 | Atari ST | 321 | 185 |
-| ColecoVision | 185 | 110 |
-| Commodore Amiga | 6,262 | 912 |
+| ColecoVision | 185 | 114 |
+| Commodore Amiga | 6,270 | 2,121 |
 | Amiga CD32 | 154 | 121 |
 | Commodore CDTV | 4 | 0 |
-| Commodore 64 | 2,120 | 1,271 |
-| Commodore VIC-20 | 232 | 49 |
-| MSX and MSX2 | 682 | 452 |
-| MS-DOS | 1,745 | 346 |
-| Philips CD-i | 54 | 40 |
+| Commodore 64 | 3,750 | 2,194 |
+| Commodore VIC-20 | 232 | 51 |
+| MSX and MSX2 | 941 | 652 |
+| MS-DOS | 1,753 | 346 |
+| Philips CD-i | 58 | 43 |
 | 3DO | 196 | 92 |
 | PICO-8 | 2,533 | 1,780 |
 
@@ -479,8 +482,9 @@ The app contains **no games, no music, no console keys and no system files**, an
 - Android 11 or newer.
 - Your own games, in folders named after their consoles (`gba`, `N64`, `PlayStation 2`...). Any folder can be matched by hand.
 - For Nintendo Switch: `prod.keys` from your own console. For Famicom Disk System: `disksys.rom`. For ColecoVision: `colecovision.rom`. For Rock Band: `harmonix.keys`.
-- For the computers and one Atari console, their system files: Commodore 64 `c64-kernal.bin` and `c64-basic.bin`, VIC-20 `vic20-kernal.bin` and
-  `vic20-basic.bin`, Atari ST `tos.img` (TOS 1.02), Atari 8-bit `ATARIXL.ROM`, Atari 5200 `5200.rom`.
+- For the computers and one Atari console, their system files: Commodore 64 `c64-kernal.bin` and `c64-basic.bin` (and `drive-1541.bin` for disks), VIC-20 `vic20-kernal.bin` and
+  `vic20-basic.bin`, Atari ST `tos.img` (TOS 1.02), Atari 8-bit `ATARIXL.ROM`, Atari 5200 `5200.rom`. For some Amiga games:
+  `kick34005.A500` (Kickstart 1.3).
 - For Wii: an installed Dolphin emulator (the app looks for the common key in it), or a file with the key.
 
 Import them in Settings, Keys, or put them into `keys` in the `Retro Tracks` folder yourself. The app never sends them anywhere.

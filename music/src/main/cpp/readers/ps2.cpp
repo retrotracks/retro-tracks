@@ -36,11 +36,12 @@ std::string plainName(std::string name) {
 // Every scene has a list of its sounds (.WHD): short ones lie in the .WAV next to it, long ones in STREAMS.WAV.
 bool hitman(Container& disc, std::vector<Track>& tracks) {
   const size_t before = tracks.size();
-  std::string streams;
+  std::string streams, index;
   std::vector<const Entry*> lists;
   for (const Entry& e : disc.files()) {
     const std::string name = lowerCase(e.path);
     if (name == "streams.wav" || hasSuffix(name, "/streams.wav")) streams = e.path;
+    if (name == "streams.idx" || hasSuffix(name, "/streams.idx")) index = e.path;
     if (hasSuffix(name, ".whd")) lists.push_back(&e);
     if (hasSuffix(name, ".str") && e.size > 0x1000) {
       // Blood Money: one file with one list for the whole game.
@@ -150,19 +151,41 @@ bool hitman(Container& disc, std::vector<Track>& tracks) {
     }
   }
   const Entry* big = streams.empty() ? nullptr : disc.find(streams);
+  // Freedom Fighters: one list for the whole game, "IndexFileVer200"; from 128, for each sound 256 bytes of name and its record (the same as below).
+  if (const Entry* all = big && !index.empty() ? disc.find(index) : nullptr) {
+    const std::vector<uint8_t> d = whole(disc, *all, 8 << 20);
+    if (d.size() > 128 && std::memcmp(d.data(), "IndexFileVer200", 15) == 0) {
+      const bool cube = disc.find("&&systemdata/main.dol") != nullptr;  // (Its numbers too are written low byte first, the sound itself is not.)
+      for (size_t at = 128; at + 304 <= d.size(); at += 304) {
+        const uint8_t* v = d.data() + at + 256;
+        const std::string name(reinterpret_cast<const char*>(d.data() + at), strnlen(reinterpret_cast<const char*>(d.data() + at), 256));
+        const uint32_t rate = le32(v + 12), size = le32(v + 20), channels = le32(v + 28), where = le32(v + 32);
+        if (le32(v) != 6 || le32(v + 16) != 16 || name.empty() || rate < 4000 || rate > 48000 || channels < 1 || channels > 2 || int64_t(where) + size > big->size || size < 0x8000) continue;
+        RawSound s;
+        // (The GameCube takes each side from memory of its own: left and right change every 65,536 bytes there, in Hitman 2 every 32,768.)
+        s.offset = where, s.size = size, s.codec = cube ? 'b' : 's', s.rate = int(rate), s.channels = int(channels), s.block = cube && channels == 2 ? 0x10000 : 2;
+        tracks.push_back(rawTrack(big->path, s, plainName(name)));
+        tracks.back().about = name;
+      }
+      if (tracks.size() > before) return true;
+    }
+  }
   if (!big || lists.empty()) return false;
   std::set<int64_t> seen;
   for (const Entry* list : lists) {
     const std::vector<uint8_t> d = whole(disc, *list, 4 << 20);
+    // (On the GameCube everything is written high byte first.)
+    const bool cube = d.size() > 16 && le32(d.data()) > d.size() && be32(d.data()) < d.size();
+    auto number = [&](size_t at) { return cube ? be32(d.data() + at) : le32(d.data() + at); };
     for (size_t at = 16; at + 48 <= d.size(); at += 4) {
       // A record follows its own name: 6, where the name is, the coding, the speed, bits, bytes, bytes, channels, where.
-      const uint32_t text = le32(d.data() + at + 4), coding = le32(d.data() + at + 8);
-      if (le32(d.data() + at) != 6 || coding != 0x80000001u || text >= at || at - text > 260) continue;
+      const uint32_t text = number(at + 4), coding = number(at + 8);
+      if (number(at) != 6 || coding != 0x80000001u || text >= at || at - text > 260) continue;
       const std::string name(reinterpret_cast<const char*>(d.data() + text), strnlen(reinterpret_cast<const char*>(d.data() + text), at - text));
-      const uint32_t rate = le32(d.data() + at + 12), size = le32(d.data() + at + 24), channels = le32(d.data() + at + 28), where = le32(d.data() + at + 32);
+      const uint32_t rate = number(at + 12), size = number(at + 24), channels = number(at + 28), where = number(at + 32);
       if (name.empty() || rate < 4000 || rate > 48000 || channels < 1 || channels > 2 || int64_t(where) + size > big->size || size < 0x8000 || !seen.insert(where).second) continue;
       RawSound s;
-      s.offset = where, s.size = size, s.codec = 's', s.rate = int(rate), s.channels = int(channels), s.block = 2;
+      s.offset = where, s.size = size, s.codec = cube ? 'b' : 's', s.rate = int(rate), s.channels = int(channels), s.block = cube && channels == 2 ? 0x8000 : 2;
       tracks.push_back(rawTrack(big->path, s, plainName(name)));
       tracks.back().about = name;
     }
@@ -457,14 +480,15 @@ void scoreTrack(const std::string& path, const std::shared_ptr<Ps2Score>& score,
   track.samples = length;
   track.loops = to > from && from >= 0;
   track.loopStart = from, track.loopEnd = to;
-  track.codec = path.find("/@score~notes~a") != std::string::npos ? "Dreamcast sequence" : psxNotes(path) ? "PS1 sequence" : "PS2 sequence";
+  track.codec = path.find("/@score~notes~a") != std::string::npos ? "Dreamcast sequence" : path.find("/@score~cube") != std::string::npos ? "GameCube sequence" : psxNotes(path) ? "PS1 sequence" : "PS2 sequence";
   track.about = "music/song";
   tracks.push_back(std::move(track));
 }
 
-void ps2Scores(Container& disc, std::vector<Track>& tracks) {
+void ps2Scores(Container& disc, std::vector<Track>& tracks, bool cube) {
   for (const Entry& e : disc.files()) {
     const std::string kind = lowerCase(e.path.size() > 4 ? e.path.substr(e.path.size() - 4) : "");
+    if (cube && kind != ".bgm") continue;
     if ((kind == ".mus" || kind == ".bnk" || kind == ".sbk") && e.size > 0x100 && e.size < 8 << 20) {
       uint8_t h[64];
       auto file = disc.open(e);
@@ -479,6 +503,15 @@ void ps2Scores(Container& disc, std::vector<Track>& tracks) {
           scoreTrack(e.path + "/@score~nine~" + std::to_string(index) + ".ps2score", nineScore(bank, index), plainName(e.path) + (number > 1 ? " (version " + std::to_string(number) + ")" : ""), tracks);
         }
       }
+      continue;
+    }
+    if (kind == ".bgm" && e.size >= 0x28 && e.size < 4 << 20) {
+      uint8_t h[16];
+      const auto file = disc.open(e);
+      if (!file || !file->read(0, h, sizeof h) || !squareCube(h)) continue;
+      if (scanStopped()) return;
+      const std::string path = e.path + "/@score~cube.ps2score";
+      if (const auto score = openScore(disc, path)) scoreTrack(path, score, plainName(e.path), tracks);
       continue;
     }
     if (!hasSuffix(lowerCase(e.path), ".sq") || e.size < 0x60 || e.size > 4 << 20) continue;
@@ -502,6 +535,18 @@ std::shared_ptr<Ps2Score> openScore(Container& disc, const std::string& path) {
   if (std::sscanf(said, "nine~%d", &number) == 1) {
     const Entry* bank = disc.find(path.substr(0, mark));
     return bank ? nineScore(whole(disc, *bank, 8 << 20), number) : nullptr;
+  }
+  if (std::strncmp(said, "cube", 4) == 0) {
+    // (The song names its instruments by number: "Wave/wave0100.wd" beside its own folder.)
+    const Entry* song = disc.find(path.substr(0, mark));
+    auto notes = song ? whole(disc, *song, 4 << 20) : std::vector<uint8_t>();
+    const size_t slash = path.rfind('/', mark - 1), above = slash == std::string::npos || !slash ? slash : path.rfind('/', slash - 1);
+    if (notes.size() < 0x28 || slash == std::string::npos) return nullptr;
+    char name[24];
+    std::snprintf(name, sizeof name, "wave%04d.wd", notes[6] << 8 | notes[7]);
+    const Entry* bank = disc.find(path.substr(0, slash + 1) + name);
+    if (!bank) bank = disc.find((above == std::string::npos ? "" : path.substr(0, above + 1)) + "Wave/" + name);
+    return bank ? squareCubeScore(std::move(notes), whole(disc, *bank, 8 << 20)) : nullptr;
   }
   if (std::sscanf(said, "sony~%d", &number) == 1) {
     const Entry* song = disc.find(path.substr(0, mark));
@@ -567,6 +612,90 @@ Track koeiTrack(const std::string& path, const RawSound& sound, const std::strin
 int64_t koeiNext(const RawSound& sound) { return (sound.offset + sound.count / 28 * 16 * sound.channels + kKoeiHead - 1) & ~(kKoeiHead - 1); }
 
 }  // namespace
+
+// Guitar Hero III to Smash Hits, and Band Hero. The later songs begin with a list of their tracks (the song's number, then
+// for each: where it lies, how long a turn is, its size, speed, volume and sides); the earlier ones, the menu's songs and the
+// samples have a head with a name at the beginning of every side instead, and turns of 0x20000 bytes.
+bool heroSongs(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
+  auto file = disc.open(entry);
+  uint8_t h[0x200];
+  if (!file || file->size() < 0x40000 || !file->read(0, h, sizeof h)) return false;
+  constexpr int64_t kHead = 48, kTurn = 0x20000;
+  const auto headed = [](const uint8_t* p) { return std::memcmp(p, "MSVp", 4) == 0 && be32(p + 4) == 0x20; };
+  const auto called = [](const uint8_t* p) {
+    std::string name(reinterpret_cast<const char*>(p + 32), strnlen(reinterpret_cast<const char*>(p + 32), 16));
+    // ("BossDevil_Guitar", "CherubRock_Guita": without the track's own part, cut off or not.)
+    if (const size_t part = name.rfind('_'); part != std::string::npos && part > 2) {
+      const std::string rest = lowerCase(name.substr(part + 1));
+      for (const char* word : {"guitar", "song", "rhythm", "preview", "crowd", "bass"}) if (std::string(word).compare(0, rest.size(), rest) == 0) { name.resize(part); break; }
+    }
+    std::string out;
+    for (size_t i = 0; i < name.size(); ++i) {
+      // ("BellyOfAShark": in front of the S as well.)
+      if (i && std::isupper(uint8_t(name[i])) && (std::islower(uint8_t(name[i - 1])) || (i + 1 < name.size() && std::isupper(uint8_t(name[i - 1])) && std::islower(uint8_t(name[i + 1]))))) out += ' ';
+      out += name[i];
+    }
+    return titled(out + ".");
+  };
+  RawSound s;
+  s.codec = 'k', s.channels = 2;
+  std::string title;
+  if (std::memcmp(h, "494D463\x06", 8) == 0) {
+    int64_t at = 0x10000, samples = 0;
+    s.block = 0x10000, s.offset = at;
+    char text[8];
+    for (size_t i = 16; i + 28 <= sizeof h; i += 28) {
+      const uint8_t* t = h + i;
+      const int64_t place = le32(t + 4), turn = le32(t + 8), size = le32(t + 12), rate = le32(t + 16);
+      float volume;
+      const uint32_t bits = le32(t + 20);
+      std::memcpy(&volume, &bits, 4);
+      if (!place && !rate) break;
+      const int sides = t[24];
+      if (place != at || sides < 1 || sides > 2 || turn != (sides == 2 ? 0x10000 : 0x8000) || rate < 8000 || rate > 48000 || !(volume >= 0 && volume < 9.99f)) return false;
+      if (sides == 2) s.rate = int(rate);
+      samples = std::max(samples, size / 16 * 28 * (sides == 2 ? 1 : 2));
+      std::snprintf(text, sizeof text, "%c%03d", sides == 2 ? 's' : 'm', int(volume * 100 + 0.5f));
+      s.beside += text, at += turn * sides;
+    }
+    if (s.beside.empty() || s.rate < 8000 || (at - s.offset) % s.block) return false;
+    s.period = (at - s.offset) / s.block;
+    s.size = (file->size() - s.offset) / (at - s.offset) * (at - s.offset);
+    s.count = samples;
+    // (Its name stands in the sample of it, which has the same number.)
+    const std::string number = lowerCase(plainName(entry.path));
+    for (const Entry& e : disc.files()) {
+      uint8_t p[kHead];
+      if (extensionOf(e.path) != "isf" || lowerCase(plainName(e.path)) != number) continue;
+      if (auto sample = disc.open(e); sample && sample->read(0, p, sizeof p) && headed(p)) title = called(p);
+      break;
+    }
+  } else if (headed(h)) {
+    uint8_t p[kHead];
+    s.rate = int(be32(h + 16)), s.count = int64_t(be32(h + 12)) / 16 * 28, s.block = kTurn, s.skip = kHead, title = called(h);
+    for (int64_t sides = 1; sides <= 16 && file->read(sides * kTurn, p, sizeof p) && headed(p) && be32(p + 12) == be32(h + 12) && be32(p + 16) == be32(h + 16); ++sides) {
+      if (sides % 2) s.beside += "s100", s.period += 2;
+    }
+    if (s.beside.empty() || s.rate < 8000 || s.rate > 48000) return false;
+    s.size = file->size() / (s.period * kTurn) * (s.period * kTurn);
+  } else return false;
+  const int64_t most = s.size / (s.period * s.block) * (s.block / 16) * 28;
+  s.count = std::min(s.count, most);
+  if (s.size <= 0 || s.count < s.rate) return false;
+  const std::string path = lowerCase(entry.path);
+  // (The menu's samples: in a folder of their own, or beside the songs.)
+  const bool sample = path.find("previews/") == 0 || (path.find("music/") == 0 && extensionOf(path) == "isf");
+  // (A song's own number, the checksum of its short name, is written in capitals everywhere.)
+  if (title.empty() || lowerCase(title) == lowerCase(plainName(entry.path))) title = titled(entry.path);
+  tracks.push_back(rawTrack(entry.path, s, title + (sample ? " (Sample)" : "")));
+  tracks.back().about = sample ? "sounds/sample" : path.find("music/") != std::string::npos ? "music/song" : "";
+  return true;
+}
+
+bool slowedSong(const Entry& entry) {
+  const std::string path = lowerCase(entry.path);
+  return path.rfind("music/125/", 0) == 0 || path.rfind("music/150/", 0) == 0 || path.rfind("music/200/", 0) == 0;
+}
 
 bool koeiStreams(Container& disc, const Entry& entry, std::vector<Track>& tracks) {
   const auto file = disc.open(entry);

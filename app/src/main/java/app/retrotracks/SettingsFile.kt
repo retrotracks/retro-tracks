@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object SettingsFile {
     const val FILE = "settings.json"
     private val FLAGS = setOf("art_on", "art_mobile", "console_grid", "console_models", "rest_when_warm", "scan_on_charger", "scrape_videos", "cover_square", "even", "hide_hacks", "db_names",
-        "count_plays", "crt", "viz_match", "viz_crt", "viz_video", "shuffle", "data_by_name")
+        "count_plays", "crt", "viz_match", "viz_crt", "viz_video", "viz_bars", "shuffle", "data_by_name")
     private val WORDS = setOf("console_theme", "accent_main", "accent_second", "look", "viz_order", "viz_id", "viz_new_song", "export_kinds")
     private val NUMBERS = setOf("console_sort", "track_sort", "list_sort", "columns", "viz_fps", "repeat")
     private val SETS = setOf("viz_off", "scan_off", "scrape_off")

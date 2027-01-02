@@ -99,7 +99,7 @@ object SoundtrackPlayer {
         e.onStart = { r -> main.post { shown(r) } }
         e.onEnd = { following(it, false) }
         e.onFail = { r ->
-            val lacks = Soundtracks.lacks(c.applicationContext, r.album.system)
+            val lacks = Soundtracks.lacks(c.applicationContext, r.album.system, r.song.file)
             main.post {
                 asked = null
                 android.widget.Toast.makeText(app, lacks ?: tr("“{1}” can't be played", r.song.title), if (lacks != null) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT).show()

@@ -1,4 +1,6 @@
 #include "packs.h"
+
+#include "../gamemusic/paula_song.h"
 #include "../chips/gba_songs.h"
 
 #include <algorithm>
@@ -622,6 +624,50 @@ private:
 
 
 // A Game Boy Advance game that plays one of its songs itself.
+// An Amiga's: written down in a form of its own (it has the same ending as the other computers' songs).
+class PaulaPlayer : public PackPlayer {
+public:
+  PaulaPlayer(std::vector<uint8_t> bytes, bool forever) : song_(PaulaSong::open(std::move(bytes))) {
+    if (!song_) return;
+    const double loop = song_->loop() >= 0 ? song_->seconds() - song_->loop() : 0;
+    play_ = forever && loop > 0 ? -1 : int64_t((song_->seconds() + loop + (loop > 0 ? kFade : 0)) * kRate);
+    fade_ = loop > 0 ? int64_t(kFade) * kRate : 1;
+  }
+  static bool is(Container& container, const Entry& entry, std::vector<uint8_t>& bytes) { return bytesOf(container, entry, bytes) && PaulaSong::is(bytes.data(), bytes.size()); }
+  bool good() const { return song_ != nullptr; }
+  void info(PackSong& song) const {
+    song.samples = int64_t(song_->seconds() * kRate);
+    if (song_->loop() >= 0) song.loopStart = int64_t(song_->loop() * kRate), song.loopEnd = song.samples;
+    song.play = play_;
+  }
+  int rate() const override { return kRate; }
+  int render(int16_t* stereo, int frames) override {
+    if (play_ >= 0) frames = int(std::min<int64_t>(frames, play_ - at_));
+    if (frames <= 0) return 0;
+    song_->render(stereo, frames);
+    for (int i = 0; play_ >= 0 && fade_ > 1 && i < frames; ++i) {
+      if (at_ + i <= play_ - fade_) continue;
+      const double left = std::clamp(double(play_ - at_ - i) / double(fade_), 0.0, 1.0);
+      stereo[i * 2] = int16_t(stereo[i * 2] * left), stereo[i * 2 + 1] = int16_t(stereo[i * 2 + 1] * left);
+    }
+    at_ += frames;
+    return frames;
+  }
+  void seek(int64_t sample) override {
+    sample = std::max<int64_t>(0, sample);
+    if (sample < at_) song_->restart(), at_ = 0;
+    while (at_ < sample) {
+      const int n = int(std::min<int64_t>(1 << 20, sample - at_));
+      song_->render(nullptr, n), at_ += n;
+    }
+  }
+  int64_t position() const override { return at_; }
+  int64_t length() const override { return play_; }
+
+private:
+  std::unique_ptr<PaulaSong> song_;
+  int64_t play_ = -1, fade_ = 1, at_ = 0;
+};
 class GbaPlayer : public PackPlayer {
 public:
   GbaPlayer(Container& container, const Entry& entry, bool forever) : song_(openGbaSong(container.open(entry))) {
@@ -902,6 +948,12 @@ std::vector<PackSong> packSongs(Container& container, const Entry& entry) {
   const std::string kind = extensionOf(entry.path);
   if (gmeFile(kind)) {
     gmeSongs(container, entry, songs);
+  } else if (std::vector<uint8_t> bytes; kind == "vgm" && PaulaPlayer::is(container, entry, bytes)) {
+    PaulaPlayer player(std::move(bytes), false);
+    if (player.good()) {
+      songs.emplace_back();
+      player.info(songs.back());
+    }
   } else if (vgmFile(kind)) {
     ChipPlayer player(container, entry, false);
     if (player.good()) {
@@ -937,6 +989,10 @@ std::unique_ptr<PackPlayer> openPack(Container& container, const Entry& entry, i
       gme_free_info(info);
     }
     auto player = std::make_unique<GmePlayer>(emu, song, ms * kRate / 1000 + int64_t(fade) * kRate, fade, loopForever);
+    return player->good() ? std::move(player) : nullptr;
+  }
+  if (std::vector<uint8_t> bytes; kind == "vgm" && PaulaPlayer::is(container, entry, bytes)) {
+    auto player = std::make_unique<PaulaPlayer>(std::move(bytes), loopForever);
     return player->good() ? std::move(player) : nullptr;
   }
   if (vgmFile(kind)) {

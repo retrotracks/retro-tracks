@@ -264,7 +264,7 @@ fun NowPlayingScreen(shell: Shell) {
     val cover: @Composable (Modifier, Boolean) -> Unit = { m, wide ->
         NowPlayingPicture(now.album, now.song.id, m,
             (if (wide) Modifier.focusProperties { down = playFocus } else Modifier).focusRing(RoundedCornerShape(12.dp), zoom = false)) {
-            SoundtrackCover(now.album, Modifier.fillMaxSize(), RoundedCornerShape(12.dp))
+            SoundtrackCover(now.album, Modifier.fillMaxSize(), RoundedCornerShape(12.dp), frame = !Visualizers.hideBars(c))
             LevelBars(Modifier.align(Alignment.BottomEnd).padding(8.dp).size(34.dp, 26.dp), MaterialTheme.colorScheme.primary)
         }
     }

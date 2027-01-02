@@ -49,6 +49,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -195,15 +196,18 @@ fun rememberSongPosition(): Double {
     return pos
 }
 
-/** A soundtrack's picture: the game's box art, whole. */
+/** A soundtrack's picture: the game's box art, whole. Without [frame] nothing is drawn around it. */
 @Composable
-fun SoundtrackCover(a: Soundtrack, modifier: Modifier = Modifier, shape: Shape = lookShape(8.dp)) {
+fun SoundtrackCover(a: Soundtrack, modifier: Modifier = Modifier, shape: Shape = lookShape(8.dp), frame: Boolean = true) {
     val c = LocalContext.current
+    var looked by remember { mutableStateOf(false) }
     val pictures by BoxArt.version.collectAsState()
-    val file by produceState<File?>(null, a.id, pictures) { value = withContext(Dispatchers.IO) { runCatching { SoundtrackArt.file(c, a) }.getOrNull() } }
-    Box(modifier.clip(shape).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+    val file by produceState<File?>(null, a.id, pictures) { value = withContext(Dispatchers.IO) { runCatching { SoundtrackArt.file(c, a) }.getOrNull() }; looked = true }
+    // (A game without a picture keeps the frame for its note; until that is known there is neither.)
+    val bare = !frame && (file != null || !looked)
+    Box(modifier.clip(shape).then(if (bare) Modifier else Modifier.background(MaterialTheme.colorScheme.surfaceVariant)), contentAlignment = Alignment.Center) {
         if (file != null) AsyncImage(file, a.title, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        else Icon(SongIcons.Note, null, Modifier.fillMaxSize(0.5f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        else if (!bare) Icon(SongIcons.Note, null, Modifier.fillMaxSize(0.5f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -294,7 +298,11 @@ fun MiniPlayer(shell: Shell) {
             @Composable fun button(icon: ImageVector, label: String, run: () -> Unit) = Icon(icon, label,
                 Modifier.padding(horizontal = 4.dp).size(38.dp).clip(CircleShape).focusProperties { canFocus = false }.clickable(onClick = run).padding(6.dp))
             button(SongIcons.Previous, tr("Previous")) { SoundtrackPlayer.previous() }
-            button(if (SoundtrackPlayer.playing) AppIcons.Pause else Icons.Filled.PlayArrow, if (SoundtrackPlayer.playing) tr("Pause") else tr("Play")) { SoundtrackPlayer.toggle(c) }
+            // (A game that takes its time to open: a ring around it, as on Now playing.)
+            Box(contentAlignment = Alignment.Center) {
+                button(if (SoundtrackPlayer.playing) AppIcons.Pause else Icons.Filled.PlayArrow, if (SoundtrackPlayer.playing) tr("Pause") else tr("Play")) { SoundtrackPlayer.toggle(c) }
+                if (SoundtrackPlayer.waiting) CircularProgressIndicator(Modifier.size(38.dp), strokeWidth = 2.dp)
+            }
             button(SongIcons.Next, tr("Next")) { SoundtrackPlayer.next() }
         }
     }
@@ -470,7 +478,7 @@ fun SongListBody(shell: Shell, songs: List<Song>, name: String, modifier: Modifi
             if (name != null) Text(name, Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = if (i == 0) 6.dp else 18.dp, bottom = 4.dp),
                 style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
             else SongRow(s, i + 1, listOfNotNull(tr("Hidden").takeIf { s.hidden }, if (showPlays && s.plays > 0) trPlural(s.plays, "Played once", "Played {1} times", s.plays) else null,
-                if (showGame) games[s.album] else s.artist.ifEmpty { null }).joinToString("  ·  "),
+                if (showGame) listOfNotNull(games[s.album], s.sect.ifEmpty { null }).joinToString("  ·  ") else s.artist.ifEmpty { null }).joinToString("  ·  "),
                 s.id == now || s.id == sounding,
                 start = begin && (if (focused != null) focused == s.id else header == null && i == 0),
                 onFocus = { focused = s.id; onFocused(s.id) }, onPlay = { if (ticked != null) tick(s) else play(s) }, onMenu = { focused = s.id; menuFor = s },
@@ -1246,7 +1254,7 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
     // The other copies of the game (regions, revisions, hacks): what each has that was not there before comes after its own.
     val copies by produceState<List<Soundtrack>>(emptyList(), album?.id, v) { value = album?.let { a -> withContext(Dispatchers.IO) { db.group(a.id) } }.orEmpty() }
     val songs by produceState<List<Song>?>(null, album?.id, copies, v) {
-        value = album?.let { a -> withContext(Dispatchers.IO) { db.songs(a.id) + copies.filter { it.id != a.id }.flatMap { db.ownSongs(it.id) } } }
+        value = album?.let { a -> withContext(Dispatchers.IO) { byGame(db.songs(a.id)) + copies.filter { it.id != a.id }.flatMap { byGame(db.ownSongs(it.id)) } } }
     }
     LaunchedEffect(v) { SoundGroups.refresh(c) }
     // Not looked at yet: looked through now.
@@ -1352,7 +1360,7 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
                 BarIcon(Icons.Outlined.Search, tr("Search")) { shell.open(Screen.SoundtrackSearch) }
             }
             SoundtrackJobs()
-            val lacks = remember(album?.system, shell.resumeTick) { album?.takeIf { it.own }?.let { Soundtracks.lacks(c, it.system) } }
+            val lacks = remember(album?.system, shell.resumeTick) { album?.takeIf { it.own }?.let { Soundtracks.lacks(c, it.system, toPlay.firstOrNull()?.file) } }
             val header: @Composable () -> Unit = {
                 Column(Modifier.padding(bottom = 6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1407,8 +1415,11 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
                     songs == null || lookPart >= 0f || album?.state == 0 || (album != null && album.state >= 2) -> null
                     shown == SOUND -> tr("No sounds here.")
                     else -> tr("No music here. A short song may be under Jingles or Sounds.")
-                }, sectionOf = remember(copies, songs) { { s: Song ->
-                    if (s.part.isNotEmpty() && (copies.size < 2 || s.album == album?.id)) discName(s.part)
+                }, sectionOf = remember(copies, songs) { val games = songs.orEmpty().any { it.sect.isNotEmpty() }; { s: Song ->
+                    if (s.sect.isNotEmpty()) s.sect
+                    // (The songs of the disc itself, beside the games on it.)
+                    else if (games && copies.size < 2 && s.part.isEmpty()) title
+                    else if (s.part.isNotEmpty() && (copies.size < 2 || s.album == album?.id)) discName(s.part)
                     else copies.firstOrNull { it.id == s.album }?.let { a -> discName(File(a.path).name) }.orEmpty()
                 } }, header = header)
             MiniPlayer(shell)
@@ -1462,6 +1473,9 @@ fun SoundtrackScreen(shell: Shell, gameId: Long?, albumId: Long?) {
             }
         }, onNo = { dropping = false })
 }
+
+/** The songs of a disc with several games on it, those of one game together (in the order the games come), as each game gets one heading. */
+private fun byGame(songs: List<Song>): List<Song> = if (songs.all { it.sect.isEmpty() }) songs else songs.groupBy { it.sect }.values.flatten()
 
 /** What a disc or another copy of a game is called over its songs: "Disc 2", else its file's name. */
 private fun discName(file: String): String {

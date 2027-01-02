@@ -10,7 +10,7 @@ namespace gamemusic {
 
 namespace {
 
-constexpr uint32_t kBase = 0x08000000;
+constexpr uint32_t kBase = 0x08000000, kWorkBase = 0x02000000, kWork = 256 << 10;
 constexpr double kFrameRate = 59.7275;
 constexpr double kSamplesPerFrame = Mp2kPlayer::kRate / kFrameRate;
 const uint8_t kLengths[49] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
@@ -21,8 +21,9 @@ struct Image {
   std::vector<uint8_t> data;
   std::shared_ptr<std::vector<uint8_t>> used;  // the pages that were read, when someone wants to know
   uint8_t* mark = nullptr;
-  bool pointer(uint32_t p) const { return p >= kBase && p - kBase < data.size(); }
-  uint32_t at(uint32_t p) const { return p - kBase; }
+  uint32_t base = kBase;
+  bool pointer(uint32_t p) const { return p >= base && p - base < data.size(); }
+  uint32_t at(uint32_t p) const { return p - base; }
   uint8_t u8(uint32_t o) const {
     if (o >= data.size()) return 0;
     if (mark) mark[o / kUsedPage] = 1;
@@ -38,7 +39,17 @@ struct Image {
     if (source.size() < 0x200 || source.size() > (32 << 20)) return false;
     used = source.pages();
     data.resize(size_t(source.size()));
-    return source.read(0, data.data(), data.size()) && data[0xB2] == 0x96;
+    if (!source.read(0, data.data(), data.size()) || data[0xB2] != 0x96) return false;
+    // (A game that came over the link cable, from a GameCube or from another handheld, lies in the work memory: its addresses tell.)
+    if (data.size() <= kWork) {
+      int there = 0, here = 0;
+      for (size_t o = 0; o + 4 <= data.size(); o += 4) {
+        const uint32_t p = le32(data.data() + o);
+        there += p >= kWorkBase && p - kWorkBase < data.size(), here += p >= kBase && p - kBase < data.size();
+      }
+      if (there > here * 2 && there > 200) base = kWorkBase;
+    }
+    return true;
   }
 
   bool song(uint32_t p, bool allowEmpty) const {

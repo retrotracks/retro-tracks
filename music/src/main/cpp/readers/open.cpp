@@ -3,17 +3,23 @@
 #include "boards.h"
 #include "dos.h"
 #include "amiga.h"
+#include "arduboy.h"
 #include "pico8.h"
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <zlib.h>
 #include <zstd.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 
+#include "../chips/gba.h"
 #include "../gamemusic/aes.h"
+#include "../gamemusic/nds_packs.h"
 #include "../gamemusic/sha256.h"
 #include "../packs/packs.h"
 
@@ -234,7 +240,7 @@ std::unique_ptr<Container> openImage(std::shared_ptr<Source> image, const std::s
       return game;
     }
     // (A PICO-8 cart beside the programs made from it: the cart.)
-    const auto cart = [](const ZipEntry& e) { const std::string n = lowerCase(e.name); return hasSuffix(n, ".p8") || hasSuffix(n, ".p8.png"); };
+    const auto cart = [](const ZipEntry& e) { const std::string n = lowerCase(e.name); return hasSuffix(n, ".p8") || hasSuffix(n, ".p8.png") || hasSuffix(n, ".hex"); };
     const auto biggest = std::max_element(entries.begin(), entries.end(), [&](const ZipEntry& a, const ZipEntry& b) { return cart(a) != cart(b) ? cart(b) : a.size < b.size; });
     if (biggest->method != 0 && biggest->method != 8) why = "packing";
     auto inner = openZipEntry(image, *biggest, path);
@@ -268,6 +274,7 @@ std::unique_ptr<Container> openImage(std::shared_ptr<Source> image, const std::s
     }
   }
   if (auto cart = openPico(image)) return cart;
+  if (auto game = openArduboy(image)) return game;
   if (stDisk(*image, kind.empty() ? extensionOf(path) : kind)) {
     // (A game's other disks lie beside its first one: "Name (Europe) (Disk 1).ipf", "... (Disk B).st".)
     if (const size_t at = depth ? std::string::npos : path.rfind("Disk "); at != std::string::npos && at + 5 < path.size() && (path[at + 5] == '1' || path[at + 5] == 'A')) {
@@ -293,7 +300,20 @@ std::unique_ptr<Container> openImage(std::shared_ptr<Source> image, const std::s
       if (k != other) if (auto more = openFile(path.substr(0, path.size() - 2) + other)) parts.emplace_back(other, more);
     if (auto game = openVic20(parts)) return game;
   }
-  if (auto disk = openAmiga(image, kind.empty() ? extensionOf(path) : kind)) return disk;
+  if (const std::string k = kind.empty() ? extensionOf(path) : kind; amigaDisk("." + k)) {
+    // (Its other disks lie beside it: "Name (Europe) (Disk 1).ipf", "... (Disk 1 of 3).adf".)
+    AmigaDisks others;
+    if (const size_t at = depth ? std::string::npos : path.rfind("Disk "); at != std::string::npos && at + 5 < path.size() && (path[at + 5] == '1' || path[at + 5] == 'A'))
+      for (char d = char(path[at + 5] + 1); d <= path[at + 5] + 3; ++d) {
+        std::string other = path;
+        other[at + 5] = d;
+        if (auto more = openFile(other)) others.emplace_back(other, more);
+        else break;
+      }
+    if (auto disk = openAmiga(image, k, others)) return disk;
+  } else if (auto disk = openAmiga(image, k)) {
+    return disk;
+  }
   if (auto cartridge = openCartridge(image, kind.empty() ? extensionOf(path) : kind)) return cartridge;
   if (auto cartridge = openJaguar(image, kind.empty() ? extensionOf(path) : kind)) return cartridge;
   auto plain = openContainer(image);
@@ -323,7 +343,7 @@ bool findWiiKey(const uint8_t* data, size_t size) {
   return false;
 }
 
-std::unique_ptr<Container> wiiFiles(const std::shared_ptr<Source>& partition) { return openWiiPartition(partition); }
+std::unique_ptr<Container> wiiFiles(const std::shared_ptr<Source>& partition, std::vector<std::shared_ptr<Source>> others) { return withPartitions(openWiiPartition(partition), partition, std::move(others)); }
 
 std::shared_ptr<Source> openZ3ds(const std::shared_ptr<Source>& image) {
   uint8_t head[0x20];
@@ -377,6 +397,322 @@ std::unique_ptr<Container> openPs3Disc(const std::shared_ptr<Source>& image, con
 std::unique_ptr<Container> openFolder(const std::string& path) {
   auto folder = std::make_unique<Folder>(path);
   return folder->files().empty() ? nullptr : std::move(folder);
+}
+
+// A Game Boy Advance cartridge that plays a game of the first Nintendo console (Classic NES Series, Famicom Mini) unpacks it into its memory: it is run
+// for a second, and the game is taken from there. A cartridge: its parts from `at` on, `head` = the four bytes of a .nes file that say how many
+// there are and on which board. A disk: its sides without what only the drive needs, `head` = up to which number files are loaded at the start.
+static std::vector<uint8_t> unpackedGame(Source& cartridge, uint32_t at, uint32_t head, bool disk) {
+  std::vector<uint8_t> out;
+  auto rom = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(cartridge.size()));
+  if (rom->size() > (32 << 20) || !cartridge.read(0, rom->data(), rom->size())) return out;
+  GbaMachine machine(rom);
+  if (!machine.ok()) return out;
+  machine.power();
+  machine.run(uint64_t(GbaMachine::kClocks));
+  constexpr uint32_t kSize = 0x40000;
+  auto in = [&](uint32_t a) { return a < kSize ? machine.memory(0x02000000 + a) : uint8_t(0); };
+  if (!disk) {
+    const size_t program = size_t(head >> 24) * 0x4000, pictures = size_t(head >> 16 & 255) * 0x2000;
+    if (!program || at + program > kSize) return out;
+    out = {'N', 'E', 'S', 0x1A, uint8_t(head >> 24), uint8_t(head >> 16), uint8_t(head >> 8), uint8_t(head), 0, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t i = 0; i < program; ++i) out.push_back(in(at + uint32_t(i)));
+    // (Big games keep their pictures elsewhere; the music doesn't need them.)
+    for (size_t i = 0; i < pictures; ++i) out.push_back(program + pictures <= 0x10000 ? in(at + uint32_t(program + i)) : uint8_t(0));
+    return out;
+  }
+  // (From the maker's number on.)
+  for (size_t side = 0; side < 8 && in(at) && in(at + 6) < 2 && in(at + 10) == 2 && in(at + 12) == 3; ++side) {
+    std::vector<uint8_t> s = {1, '*', 'N', 'I', 'N', 'T', 'E', 'N', 'D', 'O', '-', 'H', 'V', 'C', '*'};
+    for (uint32_t i = 0; i < 10; ++i) s.push_back(in(at + i));
+    s.push_back(uint8_t(head));
+    s.resize(56);
+    s.push_back(2), s.push_back(in(at + 11));
+    for (at += 12; in(at) == 3 && in(at + 8) == 4;) {
+      const uint32_t size = in(at + 5) | in(at + 6) << 8;
+      if (at + 9 + size > kSize) return {};
+      s.insert(s.end(), {3, in(at + 1), in(at + 2)});
+      s.insert(s.end(), 8, uint8_t(' '));
+      for (uint32_t i = 3; i < 9; ++i) s.push_back(in(at + i));
+      for (uint32_t i = 0; i < size; ++i) s.push_back(in(at + 9 + i));
+      at += 9 + size;
+    }
+    at = (at + 3) & ~3u;
+    if (s.size() > 65500) return {};
+    s.resize(65500);
+    out.insert(out.end(), s.begin(), s.end());
+  }
+  return out;
+}
+
+// Animal Crossing keeps its games of the first Nintendo console packed, and its one disk game as the drive reads it, with two bytes of checking after
+// every block: both become what other copies of such games look like.
+static std::shared_ptr<Source> plainGame(std::shared_ptr<Source> source) {
+  uint8_t h[16];
+  if (!source || !source->read(0, h, sizeof h) || std::memcmp(h, "Yaz0", 4) != 0) return source;
+  std::vector<uint8_t> d = unpackedYaz0(*source, 16 << 20);
+  if (d.size() < 16 || d.size() % 0x10000 || d[0] != 1 || std::memcmp(&d[1], "*NINTENDO-HVC*", 14) != 0) return d.empty() ? nullptr : bytesSource(std::move(d));
+  std::vector<uint8_t> out;
+  for (size_t side = 0; side < d.size(); side += 0x10000) {
+    std::vector<uint8_t> s;
+    size_t at = side, file = 0;
+    const size_t end = side + 0x10000;
+    while (at < end) {
+      const size_t size = d[at] == 1 ? 56 : d[at] == 2 ? 2 : d[at] == 3 ? 16 : d[at] == 4 ? 1 + file : 0;
+      if (!size || at + size + 2 > end) break;
+      if (d[at] == 3) file = size_t(d[at + 13]) | size_t(d[at + 14]) << 8;
+      s.insert(s.end(), d.begin() + long(at), d.begin() + long(at + size));
+      at += size + 2;
+    }
+    s.resize(65500);
+    out.insert(out.end(), s.begin(), s.end());
+  }
+  return bytesSource(std::move(out));
+}
+
+// Nintendo's packing for the Wii (LZH8): two trees, for bytes and lengths (9 bits a step) and for how many bits a distance has (5 bits), then the
+// steps. In a tree a step leads to a pair (the low bits say how far on), and the flag beside it says whether what stands there is the answer.
+static std::vector<uint8_t> unpackedLzh8(Source& file, size_t most) {
+  std::vector<uint8_t> d(static_cast<size_t>(file.size()));
+  if (d.size() < 16 || d.size() > most || !file.read(0, d.data(), d.size()) || d[0] != 0x40) return {};
+  size_t length = d[1] | d[2] << 8 | d[3] << 16, at = 4;
+  if (!length) length = d[4] | d[5] << 8 | d[6] << 16 | size_t(d[7]) << 24, at = 8;
+  if (!length || length > most) return {};
+  size_t bit = 0;
+  const size_t all = d.size() * 8;
+  bool good = true;
+  const auto next = [&]() -> unsigned {
+    if (bit >= all) { good = false; return 0; }
+    const unsigned b = d[bit >> 3] >> (7 - (bit & 7)) & 1;
+    ++bit;
+    return b;
+  };
+  const auto tree = [&](size_t head, int width) {
+    std::vector<uint16_t> t{0};
+    const size_t end = (at + ((head == 2 ? size_t(d[at] | d[at + 1] << 8) : size_t(d[at])) + 1) * 4) * 8;
+    if (end > all) { good = false; return t; }
+    for (bit = (at + head) * 8; bit + size_t(width) <= end;) {
+      unsigned v = 0;
+      for (int i = 0; i < width; ++i) v = v << 1 | next();
+      t.push_back(uint16_t(v));
+    }
+    bit = end, at = end / 8;
+    return t;
+  };
+  const std::vector<uint16_t> steps = tree(2, 9), backs = good && at < d.size() ? tree(1, 5) : std::vector<uint16_t>();
+  const auto walk = [&](const std::vector<uint16_t>& t, unsigned flag) -> unsigned {
+    for (size_t k = 1; good && k < t.size();) {
+      const unsigned way = next(), x = t[k];
+      const size_t to = (k & ~size_t(1)) + ((x & (flag - 1) & 0x7F) + 1) * 2 + way;
+      if (to >= t.size()) break;
+      if (x & (flag * 2 >> way)) return t[to];
+      k = to;
+    }
+    good = false;
+    return 0;
+  };
+  std::vector<uint8_t> out;
+  out.reserve(length);
+  while (good && out.size() < length) {
+    const unsigned step = walk(steps, 0x80);
+    if (step < 0x100) { out.push_back(uint8_t(step)); continue; }
+    const unsigned bits = walk(backs, 8);
+    size_t back = bits ? 1 : 0;
+    for (unsigned i = 1; i < bits; ++i) back = back << 1 | next();
+    if (back >= out.size()) return {};
+    for (unsigned i = 0; i < (step & 0xFF) + 3 && out.size() < length; ++i) out.push_back(out[out.size() - back - 1]);
+  }
+  return good ? std::move(out) : std::vector<uint8_t>();
+}
+
+// A Super Nintendo cartridge as a Wii collection keeps it (Kirby's Dream Collection, Super Mario All-Stars): "LZH8<name>.rom" with its samples beside it.
+static std::shared_ptr<Source> wiiCartridge(Container& container, const std::string& path, Source& rom) {
+  const std::string stem = path.substr(0, path.size() - 4);
+  const size_t name = stem.find_last_of('/') + 1;
+  const Entry* pcm = container.find(stem + ".pcm");
+  const Entry* var = container.find(stem.substr(0, name) + stem.substr(name + 4) + ".var");
+  const auto packed = pcm ? container.open(*pcm) : nullptr;
+  if (!packed) return nullptr;
+  const auto program = bytesSource(unpackedLzh8(rom, 16 << 20)), samples = bytesSource(unpackedLzh8(*packed, 16 << 20));
+  const auto lines = var ? container.open(*var) : nullptr;
+  if (program->size() < 0x8000 || samples->size() < 32) return nullptr;
+  std::vector<uint8_t> whole = rejoinedCartridge(*program, *samples, lines.get());
+  return whole.empty() ? nullptr : bytesSource(std::move(whole));
+}
+
+static bool packedCartridge(const std::string& path) { return path.ends_with(".rom") && path.compare(path.find_last_of('/') + 1, 4, "LZH8") == 0; }
+
+// Games inside a game: a collection that plays cartridges (The Legend of Zelda: Collector's Edition), or small discs on a disc. In a song's path
+// "<file>/@game~<from>-<size>.<kind>/" stands before the path inside that game (size 0: the whole file is the game). Each is opened once.
+// Sega Genesis Collection (PlayStation 2 and PSP) keeps each old game in one file: first a table as text ("52 80 6144": entries, bytes a line, where the
+// first one begins; then place, size, channels, rate, bits and name), and under "….68k.QZ" the whole cartridge: its size in four bytes, then zlib.
+std::string collectedCartridge(const Entry& entry, Source& source) {
+  char text[81] = {};
+  int count = 0, wide = 0;
+  long long base = 0;
+  if (!source.read(0, text, 32) || std::sscanf(text, "%d %d %lld", &count, &wide, &base) != 3 || count < 1 || count > 2000 || wide != 80) return {};
+  const char* line = std::strchr(text, '\n');
+  if (!line) return {};
+  const int64_t first = line + 1 - text;
+  for (int i = 0; i < count; ++i) {
+    long long at = 0, size = 0;
+    char name[81] = {};
+    if (!source.read(first + int64_t(i) * 80, text, 80) || std::sscanf(text, "%lld %lld %*d %*d %*d %80s", &at, &size, name) != 3) continue;
+    std::string named = name;
+    for (char& c : named) c = char(std::tolower(uint8_t(c)));
+    if (!named.ends_with(".68k.qz") || size < 1024 || base + at + size > entry.size) continue;
+    return entry.path + kInnerGame + std::to_string(base + at) + "-" + std::to_string(size) + ".qz";
+  }
+  return {};
+}
+
+std::shared_ptr<Source> uncollected(Source& source) {
+  std::vector<uint8_t> packed(static_cast<size_t>(source.size()));
+  if (packed.size() < 16 || packed.size() > (8 << 20) || !source.read(0, packed.data(), packed.size())) return nullptr;
+  const uint32_t size = le32(packed.data());
+  if (size < 0x8000 || size > (8 << 20)) return nullptr;
+  std::vector<uint8_t> game(size);
+  uLongf got = size;
+  if (uncompress(game.data(), &got, packed.data() + 4, uLong(packed.size() - 4)) != Z_OK || got != size) return nullptr;
+  return bytesSource(std::move(game));
+}
+
+std::shared_ptr<Container> innerGame(Container& container, const std::string& path, std::string& inside) {
+  const size_t mark = path.find(kInnerGame), slash = mark == std::string::npos ? mark : path.find('/', mark + 7);
+  if (slash == std::string::npos) return nullptr;
+  const std::string here = path.substr(0, slash), key = "inner:" + here;
+  inside = path.substr(slash + 1);
+  {
+    std::lock_guard<std::mutex> lock(container.noteLock);
+    if (const auto it = container.notes.find(key); it != container.notes.end()) return std::static_pointer_cast<Container>(it->second);
+  }
+  long long from = 0, size = 0;
+  const Entry* entry = container.find(path.substr(0, mark));
+  std::string kind = extensionOf(here);
+  unsigned at = 0, head = 0;
+  std::shared_ptr<Source> source;
+  // Where the cartridge's own emulator wants to step in, it put a byte no processor knows; after a '+' stands what the game had there:
+  // the place in five digits and the bytes, a '.' between two.
+  const auto putBack = [&](std::vector<uint8_t>& game) {
+    const size_t dot = here.rfind('.');
+    for (size_t k = here.find('+', mark); k != std::string::npos && k < dot; k = here.find('.', k + 1)) {
+      const std::string one = here.substr(k + 1, here.find('.', k + 1) - k - 1);
+      if (k == dot || one.size() < 7) break;
+      size_t to = std::strtoul(one.substr(0, 5).c_str(), nullptr, 16) + (kind == "fds" ? 0 : 16);
+      for (size_t i = 5; i + 1 < one.size() && to < game.size(); i += 2) game[to++] = uint8_t(std::strtoul(one.substr(i, 2).c_str(), nullptr, 16));
+    }
+  };
+  if (std::sscanf(path.c_str() + mark + 7, "ram%x-%x", &at, &head) == 2) {
+    const auto cartridge = entry ? container.open(*entry) : nullptr;
+    std::vector<uint8_t> game = cartridge ? unpackedGame(*cartridge, at, head, kind == "fds") : std::vector<uint8_t>();
+    if (game.empty()) return nullptr;
+    putBack(game);
+    source = bytesSource(std::move(game));
+  } else {
+    source = entry && std::sscanf(path.c_str() + mark + 7, "%lld-%lld", &from, &size) == 2 ? container.open(*entry) : nullptr;
+    if (!source || from < 0 || size < 0 || from + size > source->size()) return nullptr;
+    if (size) source = slice(source, from, size);
+    if (!size) {
+      if (kind == "nes" || kind == "fds") source = plainGame(source);
+      else if (kind == "sfc" && packedCartridge(entry->path)) source = wiiCartridge(container, entry->path, *source);
+    } else if (kind == "nes" && here.find('+', mark) != std::string::npos) {
+      std::vector<uint8_t> game(static_cast<size_t>(size));
+      if (!source->read(0, game.data(), game.size())) return nullptr;
+      putBack(game);
+      source = bytesSource(std::move(game));
+    } else if (kind == "qz") {
+      source = uncollected(*source);
+    }
+    if (kind == "qz" || kind == "sga") kind = "md";
+    if (!source) return nullptr;
+  }
+  std::string why;
+  std::shared_ptr<Container> game = withArchives(kind == "vc" ? openOldGame(source) : openImage(source, "game." + kind, 1, why, kind));
+  if (!game) return nullptr;
+  std::lock_guard<std::mutex> lock(container.noteLock);
+  return std::static_pointer_cast<Container>(container.notes.emplace(key, std::move(game)).first->second);
+}
+
+std::vector<std::string> innerGames(Container& container) {
+  std::vector<std::string> out;
+  const auto& files = container.files();
+  const std::string format = container.format();
+  if (format == "Game Boy Advance" && files.size() == 1) {
+    // Whole cartridges with their heads (Hudson's Best Collection), or one that is unpacked first: a disk tells by itself what it is.
+    std::vector<uint8_t> d(static_cast<size_t>(files[0].size));
+    const auto source = container.open(files[0]);
+    if (!source || !source->read(0, d.data(), d.size())) return out;
+    for (size_t o = 0; o + 16 < d.size(); o += 4) {
+      if (std::memcmp(&d[o], "NES\x1A", 4) != 0 || !d[o + 4] || d[o + 4] > 64 || d[o + 5] > 64 || (d[o + 7] & 0x04)) continue;
+      const size_t size = 16 + size_t(d[o + 4]) * 0x4000 + size_t(d[o + 5]) * 0x2000;
+      if (o + size <= d.size()) out.push_back(files[0].path + kInnerGame + std::to_string(o) + "-" + std::to_string(size) + ".nes");
+    }
+    if (out.empty() && d.size() > 0xC0 && d[0xAC] == 'F' && !unpackedGame(*source, 0, 0x0F, true).empty()) out.push_back(files[0].path + kInnerGame + "ram0-f.fds");
+    return out;
+  }
+  if (format != "GameCube" && format != "Wii" && format != "Nintendo DS") {
+    // Sega's collections on other discs: packed cartridges (above), or plain ones (Sega Smash Pack).
+    for (const Entry& e : files) {
+      const std::string kind = extensionOf(e.path);
+      if (kind != "sr" && kind != "sga") continue;
+      const auto source = container.open(e);
+      uint8_t h[4];
+      if (!source) continue;
+      if (kind == "sr") {
+        if (std::string game = collectedCartridge(e, *source); !game.empty()) out.push_back(std::move(game));
+      } else if (source->read(0x100, h, 4) && !std::memcmp(h, "SEGA", 4)) {
+        out.push_back(e.path + kInnerGame + "0-0.sga");
+      }
+    }
+    return out;
+  }
+  for (const Entry& e : files) {
+    const std::string kind = extensionOf(e.path);
+    if (format == "Nintendo DS" && kind != "nes") continue;  // (Contra 4 has the first two games in it.)
+    if (format == "Wii" && packedCartridge(e.path) && e.size >= 0x8000) {
+      if (container.find(e.path.substr(0, e.path.size() - 4) + ".pcm")) out.push_back(e.path + kInnerGame + "0-0.sfc");
+      continue;
+    }
+    // (A Game Boy cartridge under its number: "DMGKYE-0.553".)
+    if (format != "Nintendo DS" && e.size >= 0x8000 && e.size <= (8 << 20) && !(e.size & (e.size - 1))) {
+      uint8_t g[0x150];
+      const auto cartridge = container.open(e);
+      if (cartridge && cartridge->read(0, g, sizeof g) && be32(g + 0x104) == 0xCEED6666u && be32(g + 0x108) == 0xCC0D000Bu) {
+        out.push_back(e.path + kInnerGame + "0-0." + (g[0x143] & 0x80 ? "gbc" : "gb"));
+        continue;
+      }
+    }
+    const bool program = e.path == "&&systemdata/main.dol" || (format != "Nintendo DS" && kind == "dol"), bare = format == "Wii" && (e.path == "rom" || e.path.ends_with("/rom"));  // (the Virtual Console's Nintendo 64 cartridge)
+    if (kind == "szs" && format == "GameCube" && e.size >= 0x2000) {
+      // (The first bytes of something packed stand there as they are.)
+      uint8_t p[32];
+      const auto packed = container.open(e);
+      if (!packed || !packed->read(0, p, sizeof p) || std::memcmp(p, "Yaz0", 4) != 0) continue;
+      if ((p[16] & 0xF0) == 0xF0 && !std::memcmp(p + 17, "NES\x1A", 4)) out.push_back(e.path + kInnerGame + "0-0.nes");
+      if (p[16] == 0xFF && !std::memcmp(p + 17, "\x01*NINTEN", 8)) out.push_back(e.path + kInnerGame + "0-0.fds");
+      continue;
+    }
+    uint8_t h[0x110];
+    if (e.size < 0x4000 || (!program && !bare && kind != "tgc" && kind != "vc" && kind != "n64" && kind != "z64" && kind != "nes" && (kind != "srl" || e.size < (1 << 20)) && kind != "md" && kind != "smd" && kind != "gen" && kind != "gba" && kind != "sfc" && kind != "smc") || e.path.rfind("&&systemdata/audiorom", 0) == 0) continue;
+    const auto source = container.open(e);
+    if (!source || !source->read(0, h, sizeof h)) continue;
+    if (program) {
+      // (A cartridge of the first Nintendo console in the program itself.)
+      if (e.size > (8 << 20)) continue;
+      std::vector<uint8_t> d(static_cast<size_t>(e.size));
+      if (!source->read(0, d.data(), d.size())) continue;
+      for (size_t o = 0; o + 16 < d.size(); o += 4) {
+        if (std::memcmp(&d[o], "NES\x1A", 4) != 0 || !d[o + 4] || d[o + 4] > 64 || d[o + 5] > 64 || (d[o + 7] & 0x04)) continue;
+        const size_t size = 16 + size_t(d[o + 4]) * 0x4000 + size_t(d[o + 5]) * 0x2000;
+        if (o + size > d.size()) continue;
+        out.push_back(e.path + kInnerGame + std::to_string(o) + "-" + std::to_string(size) + ".nes");
+      }
+      continue;
+    }
+    const bool good = kind == "srl" ? h[0xB2] == 0x96 && be32(h + 4) == 0x24FFAE51u : bare ? be32(h) == 0x80371240u : kind == "vc" ? be32(h + 0x18) == 0x5D1C9EA3u : kind == "tgc" ? be32(h) == 0xAE0F38A2u : kind == "n64" || kind == "z64" ? be32(h) == 0x80371240u : kind == "nes" ? !std::memcmp(h, "NES\x1A", 4) : kind == "gba" ? h[0xB2] == 0x96 : kind == "sfc" || kind == "smc" ? true : !std::memcmp(h + 0x100, "SEGA", 4);
+    if (good) out.push_back(e.path + kInnerGame + "0-0." + (bare ? "z64" : kind == "srl" ? "gba" : kind));
+  }
+  return out;
 }
 
 std::unique_ptr<Container> openAny(const std::string& path, std::string& why);

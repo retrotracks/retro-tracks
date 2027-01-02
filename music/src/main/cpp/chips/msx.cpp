@@ -164,6 +164,8 @@ public:
   }
   bool resting() const override { return s.pc == kRest; }
   void still(bool on) override { still_ = on; }
+  void sit(int hands, int) override { hands_ = hands; }
+  int hands() const override { return hands_; }
   bool call(uint32_t function, const uint8_t* r, uint64_t mapper, uint64_t most) override {
     const uint64_t was = mapperNow();
     s.a = r[0], s.f = r[1], s.b = r[2], s.c = r[3], s.d = r[4], s.e = r[5], s.h = r[6], s.l = r[7];
@@ -390,6 +392,7 @@ private:
   Banks kind_ = Banks::None;
   uint32_t base_ = 0x4000;
   bool still_ = false;
+  int hands_ = 0;
   const uint8_t* seen_[8] = {};
   uint8_t system_[0x4000], nothing_[0x2000];
 
@@ -486,7 +489,7 @@ private:
     // Nobody is there at first; then keys are pressed now and then: space and the joystick's button most of all.
     const uint64_t frame = s.clock / (kLine * kLines);
     s.key = 0xFF, s.pad = 0;
-    if (frame < 400) return;
+    if (frame < 400 || hands_ == kNobody) return;
     static const uint8_t keys[] = {0x80, 0x01, 0x80, 0x77, 0x80, 0x65, 0x80, 0x71};  // space, 1, return, F1, F5
     const uint64_t t = (frame - 400) % 960;
     if (t % 120 >= 8) return;

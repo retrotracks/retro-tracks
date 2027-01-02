@@ -90,7 +90,7 @@ import android.view.KeyEvent as AKey
  * two (Mega Man). A song may have some of the words in its game's name instead ("zelda kakariko").
  */
 object SoundSearch {
-    /** A game that was found: its soundtrack [a], and the [name] found: its own, or that of a copy or hack shown with it ([inside]). */
+    /** A game that was found: its soundtrack [a], and the [name] found: its own, or that of a copy or hack shown with it or of a game it holds ([inside]). */
     class GameHit(val a: Soundtrack, val name: String, val inside: Boolean)
 
     /** What there is for [text]; the first few of the songs ([tracks]: all of them, as they are to be played) with it. */
@@ -209,7 +209,7 @@ object SoundSearch {
         "genesis" to "md megadrive", "segacd" to "scd megacd", "32x" to "32x sega", "saturn" to "ss", "dreamcast" to "dc", "neocd" to "neogeo", "neogeo" to "neogeo aes mvs", "pce" to "pce tg16 tg 16", "pcecd" to "pce tgcd",
         "ngp" to "ngp neogeo", "ngpc" to "ngpc neogeo", "ws" to "ws", "wsc" to "wsc", "nds" to "nds", "n3ds" to "3ds n3ds", "gc" to "gc ngc", "switch" to "ns", "switch2" to "ns2", "xbox360" to "x360",
         "arcade" to "mame fbneo", "coleco" to "coleco", "cd32" to "amiga", "cdtv" to "amiga",
-        "c64" to "c64 cbm", "amiga" to "amiga", "a2600" to "a2600 vcs", "a5200" to "a5200", "a7800" to "a7800", "lynx" to "lynx", "jaguar" to "jaguar", "atari800" to "atari800 a800 800xl 130xe", "atarist" to "atari st", "vic20" to "vic20 vic-20")
+        "c64" to "c64 cbm", "amiga" to "amiga", "a2600" to "a2600 vcs", "a5200" to "a5200", "a7800" to "a7800", "lynx" to "lynx", "jaguar" to "jaguar", "atari800" to "atari800 a800 800xl 130xe", "atarist" to "atari st", "vic20" to "vic20 vic-20", "arduboy" to "arduboy")
 
     // ---- what there is ----------------------------------------------------------------------------------------------
 
@@ -223,11 +223,16 @@ object SoundSearch {
         val db = Soundtracks.db(c)
         val shown = SoundLists.games(c, null, hidden)
         val byId = shown.associateBy { it.id }
-        val games = shown.map { GameHit(it, it.title, false) } + db.copies(hidden).mapNotNull { (lead, title) -> byId[lead]?.takeIf { it.title != title }?.let { GameHit(it, title, true) } }.distinctBy { it.a.id to it.name }
+        val games = shown.map { GameHit(it, it.title, false) } + (db.copies(hidden) + db.inner()).mapNotNull { (lead, title) -> byId[lead]?.takeIf { it.title != title }?.let { GameHit(it, title, true) } }.distinctBy { it.a.id to it.name }
         val titles = HashMap<Long, String>()
         for ((id, t) in db.titles()) titles[id] = fold(t)
         val ids = ArrayList<Long>(); val names = ArrayList<String>(); val from = ArrayList<String>()
-        db.names(hidden) { id, album, name -> ids += id; names += fold(name); from += titles[album].orEmpty() }
+        val inner = HashMap<String, String>()
+        db.names(hidden) { id, album, name, sect ->
+            ids += id; names += fold(name)
+            val game = titles[album].orEmpty()
+            from += if (sect.isEmpty()) game else inner.getOrPut("$album $sect") { game + fold(sect) }
+        }
         return Index(stamp, games, games.map { fold(it.name) }, ids.toLongArray(), names.toTypedArray(), from.toTypedArray()).also { index = java.lang.ref.SoftReference(it) }
     }
 
@@ -239,7 +244,7 @@ object SoundSearch {
         fun <T> best(l: List<T>, fit: (Int) -> Int): List<T> = l.indices.map { it to fit(it) }.filter { it.second >= 0 }.sortedBy { it.second }.map { l[it.first] }
         val rows = all.games.filter { !it.inside }.map { it.a }.groupBy { it.system }.map { (id, l) -> consoleRow(shell, id, l) }.filter { it.tunes > 0 }.sortedBy { it.name.lowercase() }
         val consoles = best(rows) { i -> rows[i].let { r -> words.fit(fold(r.name)).let { f -> if (f >= 0) f else if (words.fit(fold(r.name + " " + r.maker + " " + CALLED[r.id].orEmpty())) >= 0) 4 else -1 } } }
-        // (A hack or another copy only when the game it is shown with isn't found by its own name.)
+        // (A hack, another copy or a game inside only when the game it is shown with isn't found by its own name.)
         val games = best(all.games) { i -> words.fit(all.gameNames[i]).let { f -> if (f >= 0 && all.games[i].inside) 4 else f } }.distinctBy { it.a.id }
         val places = ArrayList<Int>(); val fits = ArrayList<Int>()
         for (i in all.names.indices) { val f = words.fit(all.names[i], all.from[i]); if (f >= 0) { places += i; fits += f } }

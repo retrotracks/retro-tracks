@@ -1,6 +1,8 @@
 #include "psadpcm.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <complex>
 #include <cstring>
@@ -428,12 +430,352 @@ std::pair<double, double> tuning(const std::vector<float>& x, double rate) {
 
 std::pair<double, double> heardTuning(const std::vector<float>& x, double rate) { return tuning(x, rate); }
 
+namespace {
+
+// How roughly a song in turns of `turn` bytes goes on from a turn to the one `ways` turns later, for 1 to 16 (log2 of the bend
+// at the join over the bend elsewhere: near 0 where the sound really goes on there, 9 where it can't be told). Of the turns only
+// the joins are read. rough[1]: with each turn's first 16 bytes left out. From kSided on: 1 to 5 tracks that are stereo themselves,
+// their turns two pieces left and two right (left, right, left, right of `turn` bytes): the sound goes on two pieces later, then
+// in the track's next turn.
+constexpr int kSided = 17;
+bool psJoins(Source& file, int64_t at, int64_t size, int turn, std::vector<double> (&rough)[2]) {
+  const int64_t all = size / turn, many = std::min<int64_t>(all, 800), first = (all - many) / 2;
+  rough[0].assign(kSided + 6, 9), rough[1].assign(kSided + 6, 9);
+  if (turn < 512 || turn % 16 || many < 14) return false;
+  constexpr int kBefore = 384;
+  struct Join { float a = 0, b = 0, usual = 0; uint8_t next[32]; };
+  std::vector<Join> joins(static_cast<size_t>(many));  // the end of turn t, the beginning of turn t
+  std::vector<uint8_t> data(kBefore + 32);
+  float x[28];
+  for (int64_t t = -1; t < many; ++t) {
+    // (What stands at the end of turn t and the beginning of the next.)
+    const int64_t from = at + (first + t + 1) * turn - kBefore;
+    const bool before = t >= 0, after = t + 1 < many;
+    const int64_t begin = before ? from : from + kBefore;
+    const size_t skip = before ? 0 : kBefore, length = size_t(after ? kBefore + 32 : kBefore) - skip;
+    if (!file.read(begin, data.data() + skip, length)) return false;
+    if (after) std::memcpy(joins[size_t(t + 1)].next, data.data() + kBefore, 32);
+    if (!before) continue;
+    Join& j = joins[size_t(t)];
+    float h1 = 0, h2 = 0, p = 0, q = 0;
+    double bend = 0;
+    for (int f = 0; f < kBefore / 16; ++f) {
+      psDecode(data.data() + f * 16, x, h1, h2);
+      for (const float v : x) {
+        if (f >= kBefore / 32) bend += std::abs(v - 2 * p + q);
+        q = p, p = v;
+      }
+    }
+    j.a = h1, j.b = h2, j.usual = float(bend / (kBefore / 32 * 28));
+  }
+  for (int lead = 0; lead < 2; ++lead) {
+    for (int way = 1; way < kSided + 6; ++way) {
+      double sum = 0;
+      int n = 0;
+      for (int64_t t = 0; t < many; ++t) {
+        const int64_t ways = way < kSided ? way : way == kSided ? many : (first + t) % 4 < 2 ? 2 : (way - kSided) * 4 - 2;
+        if (t + ways >= many) continue;
+        const Join& j = joins[size_t(t)];
+        if (j.usual < 2) continue;
+        float h1 = j.a, h2 = j.b, p = j.a, q = j.b;
+        psDecode(joins[size_t(t + ways)].next + lead * 16, x, h1, h2);
+        double bend = 0;
+        for (int i = 0; i < 6; ++i) bend += std::abs(x[i] - 2 * p + q), q = p, p = x[i];
+        sum += std::log2((bend / 6 + 1) / (j.usual + 1)), ++n;
+      }
+      if (n > 8) rough[lead][size_t(way)] = sum / n;
+    }
+  }
+  return true;
+}
+
+// The tracks of a song woven from several, each for itself: about `seconds` from its middle.
+std::vector<std::vector<float>> psTracks(Source& file, const RawSound& s, int tracks, int lead, int seconds) {
+  const int64_t round = int64_t(s.block) * tracks, rounds = std::min<int64_t>(s.size / round, std::max<int64_t>(2, int64_t(seconds) * 44100 / 28 * 16 / s.block));
+  std::vector<uint8_t> data(static_cast<size_t>(rounds * round));
+  std::vector<std::vector<float>> out;
+  if (rounds < 1 || !file.read(s.offset + (s.size / round - rounds) / 2 * round, data.data(), data.size())) return out;
+  for (int c = 0; c < tracks; ++c) {
+    std::vector<float> x;
+    x.reserve(data.size() / size_t(tracks) / 16 * 28);
+    float h1 = 0, h2 = 0, pcm[28];
+    for (int64_t r = 0; r < rounds; ++r) {
+      for (int at = lead; at + 16 <= s.block; at += at % kPsPiece == kPsPiece - 16 ? 16 + lead : 16) psDecode(data.data() + r * round + int64_t(c) * s.block + at, pcm, h1, h2), x.insert(x.end(), pcm, pcm + 28);
+    }
+    out.push_back(std::move(x));
+  }
+  return out;
+}
+
+// How alike two tracks go louder and softer, each part of the sound for itself (1: the two sides of one thing).
+std::vector<std::vector<double>> psRhythm(const std::vector<std::vector<float>>& tracks) {
+  constexpr int kSize = 4096, kBands = 32;
+  std::vector<std::vector<double>> level(tracks.size());
+  std::vector<std::complex<float>> f(kSize);
+  for (size_t c = 0; c < tracks.size(); ++c) {
+    const size_t steps = tracks[c].size() / kSize;
+    std::vector<double> mean(kBands);
+    for (size_t s = 0; s < steps; ++s) {
+      for (int i = 0; i < kSize; ++i) f[size_t(i)] = tracks[c][s * kSize + size_t(i)] * float(0.5 - 0.5 * std::cos(2 * kPi * i / kSize));
+      transform(f);
+      int from = 3;
+      for (int b = 0; b < kBands; ++b) {
+        const int to = std::max(from + 1, int(4 * std::pow(375.0, double(b + 1) / kBands)));
+        double sum = 0;
+        for (int i = from; i < to; ++i) sum += std::abs(f[size_t(i)]);
+        level[c].push_back(std::log(sum / (to - from) + 100)), mean[size_t(b)] += level[c].back() / double(steps), from = to;
+      }
+    }
+    double length = 1e-9;
+    for (size_t i = 0; i < level[c].size(); ++i) level[c][i] -= mean[i % kBands], length += level[c][i] * level[c][i];
+    for (double& v : level[c]) v /= std::sqrt(length);
+  }
+  std::vector<std::vector<double>> same(tracks.size(), std::vector<double>(tracks.size()));
+  for (size_t a = 0; a < tracks.size(); ++a) {
+    for (size_t b = 0; b < tracks.size(); ++b) for (size_t i = 0; i < level[a].size() && i < level[b].size(); ++i) same[a][b] += level[a][i] * level[b][i];
+  }
+  return same;
+}
+
+// Of how many tracks the headless songs of a file are woven, heard at the joins (see psJoins), and whether 16 bytes of something
+// else stand in front of each turn. What one song says softly counts when several others say it clearly.
+class PsCounter {
+public:
+  explicit PsCounter(Source& file) : file_(file) {}
+
+  void add(RawSound* sound, const std::vector<int>& turns) {
+    const RawSound& s = *sound;
+    if (s.period || s.skip || (s.channels != 1 && s.channels != 2)) return;
+    Song song{sound};
+    if (s.channels == 1) {
+      // (One track goes on smoothly wherever it is cut.)
+      for (int turn : turns) {
+        if (turn < 2048 || s.size < int64_t(turn) * 40) continue;
+        const Look c = look(s, turn);
+        const double one = c.v.empty() ? 9 : c.v[1];
+        if (one > 8 || one < 0.45 || c.tracks < 2 || c.low > one - 0.45 || (c.tracks > 2 && !c.clear)) continue;
+        song.own = c;
+        break;
+      }
+      if (!song.own.tracks) return;
+    } else {
+      if (s.block < 1024) return;
+      song.own = look(s, s.block);
+      // (Nothing stands out: the turns may be longer or shorter than they seemed. What only holds at another size has to be clear.)
+      if (!song.own.tracks && !song.own.sided) {
+        for (int turn : {s.block * 2, s.block * 4, s.block / 2, s.block / 4}) {
+          if (turn < 2048 || turn > 262144 || turn % 16 || s.size < int64_t(turn) * 60) continue;
+          if (song.own.lead && turn < s.block) break;  // (bytes in front of the turns: there they do begin)
+          const Look c = look(s, turn);
+          if (!c.sided && (c.tracks < 2 || c.stands < 5.5 || (c.tracks > 2 && !c.clear))) continue;
+          song.own = c;
+          break;
+        }
+      }
+    }
+    songs_.push_back(std::move(song));
+  }
+
+  void finish() {
+    std::map<std::pair<int, int>, int> said, sided;  // (turn, tracks): how many songs say so clearly
+    std::map<int, std::pair<int, int>> front;  // turn: how many songs, how many with 16 bytes in front
+    for (const Song& song : songs_) {
+      const Look& c = song.own;
+      if (c.clear && c.tracks > 2) ++said[{c.turn, c.tracks}];
+      if (c.sided) ++sided[{c.turn, c.sided}];
+      if (c.joins >= 60) ++front[c.turn].first, front[c.turn].second += c.lead > 0;
+    }
+    for (Song& song : songs_) {
+      Look& c = song.own;
+      const auto f = front.find(c.turn);
+      const int songs = f == front.end() ? 0 : f->second.first, leads = f == front.end() ? 0 : f->second.second;
+      const int lead = leads >= 3 && leads * 10 >= songs * 6 && c.turn % kPsPiece == 0 ? 16 : leads >= 3 || c.better > 0.8 ? c.lead : 0;
+      if (lead != c.lead) c.lead = lead, judge(c);
+      if (c.sided && !c.strong && sided[{c.turn, c.sided}] < 3) c.sided = 0;
+      if (c.tracks > 2 && !(c.strong || (c.clear && said[{c.turn, c.tracks}] >= 2))) c.tracks = 0, c.clear = false;
+      if (c.tracks != 1 && !c.clear && !c.sided) {
+        int most = 2;
+        Look best;
+        for (const auto& [way, n] : said) {
+          if (n <= most || song.sound->size < int64_t(way.first) * way.second * 5) continue;
+          Look other = way.first == c.turn ? c : look(*song.sound, way.first);
+          const size_t k = size_t(way.second);
+          if (other.v.empty() || other.v[k] > std::min(other.v[k - 1], other.v[k + 1]) - 0.04 || other.v[k] > other.low + 0.08) continue;
+          other.tracks = way.second, best = other, most = n;
+        }
+        if (best.tracks) c = best;
+      }
+      settle(*song.sound, c);
+    }
+    songs_.clear();
+  }
+
+private:
+  struct Look {
+    int turn = 0, lead = 0, tracks = 0, sided = 0;
+    int64_t joins = 0;
+    double stands = 0, low = 9, better = 0;
+    bool clear = false, strong = false;  // strong: to be believed though no other song of the file says so
+    std::vector<double> v, rough[2];
+  };
+  struct Song { RawSound* sound; Look own; };
+
+  Look look(const RawSound& s, int turn) {
+    Look c;
+    c.turn = turn, c.joins = std::min<int64_t>(s.size / turn, 800);
+    if (!psJoins(file_, s.offset, s.size, turn, c.rough)) return c;
+    double low[2] = {9, 9};
+    for (int l = 0; l < 2; ++l) for (int k = 1; k < kSided + 6; ++k) if (k <= 10 || k > kSided) low[l] = std::min(low[l], c.rough[l][size_t(k)]);
+    c.better = low[0] - low[1];
+    if (c.better > 0.35 && low[0] > 0.3) c.lead = 16;
+    judge(c);
+    if (std::getenv("PSSAY")) {
+      std::fprintf(stderr, "PS %llx turn %d lead %d tracks %d%s (%.1f) sided %d:", static_cast<unsigned long long>(s.offset), turn, c.lead, c.tracks, c.clear ? " clear" : "", c.stands, c.sided);
+      for (int j = 1; j < kSided + 6; ++j) std::fprintf(stderr, j == kSided ? " |" : " %.2f", c.v[size_t(j)]);
+      std::fprintf(stderr, "\n");
+    }
+    return c;
+  }
+
+  // A number of tracks is right where the joins are smooth and at the numbers beside it they aren't: how far it stands out from
+  // the numbers that don't divide by it, measured by how much those differ among themselves.
+  static void judge(Look& c) {
+    const std::vector<double>& v = c.v = c.rough[c.lead ? 1 : 0];
+    c.tracks = c.sided = 0, c.stands = 0, c.clear = c.strong = false, c.low = 9;
+    if (v.empty()) return;
+    for (int k = 1; k <= 10; ++k) c.low = std::min(c.low, v[size_t(k)]);
+    for (int k = 1; k <= 10 && !c.tracks; ++k) {
+      if (v[size_t(k)] > c.low + 0.12) continue;
+      std::vector<double> o;
+      for (int j = 1; j <= 16; ++j) if (v[size_t(j)] < 9 && (k > 2 ? j % k && (j + 1) % k && (j - 1) % k : k == 2 ? j % 2 == 1 : j > 2)) o.push_back(v[size_t(j)]);
+      if (o.size() < 4) continue;
+      std::sort(o.begin(), o.end());
+      const double middle = o[o.size() / 2];
+      if (middle - v[size_t(k)] < 0.12) continue;
+      for (double& x : o) x = std::abs(x - middle);
+      std::sort(o.begin(), o.end());
+      const double stands = (middle - v[size_t(k)]) / std::max(0.03, o[o.size() / 2] * 1.5);
+      if (stands < 4) continue;
+      c.tracks = k, c.stands = stands;
+      if (k > 2) {
+        const double side = std::min(v[size_t(k - 1)], v[size_t(k + 1)]) - v[size_t(k)];
+        c.clear = side >= (k % 2 ? 0.15 : 0.08), c.strong = side >= 0.15 && stands >= 6;
+      }
+    }
+    if (c.tracks && (c.tracks <= 2 || c.clear)) return;
+    std::vector<double> o(v.begin() + 1, v.begin() + kSided);
+    std::sort(o.begin(), o.end());
+    int best = 0;
+    double next = 9;
+    for (int k = 1; k <= 5; ++k) {
+      const double x = v[size_t(kSided + k)];
+      if (!best || x < v[size_t(kSided + best)]) next = best ? v[size_t(kSided + best)] : 9, best = k; else next = std::min(next, x);
+    }
+    const double x = v[size_t(kSided + best)];
+    if (x < o[o.size() / 2] - 0.2 && x < next - 0.08 && x < o[0] - 0.04) c.sided = best, c.tracks = 0, c.strong = x < o[0] - 0.12 && x < next - 0.15;
+  }
+
+  // (Where pieces of kPsPiece bytes make up a turn, each has its 16 bytes.)
+  static void front(RawSound& s, int lead) {
+    if (lead) s.period = std::min(s.block, kPsPiece), s.skip = lead;
+  }
+
+  void settle(RawSound& s, const Look& c) {
+    const int lead = c.lead, k = c.tracks;
+    if (c.sided > 1 && c.turn == kPsPiece && s.size >= int64_t(c.turn) * 4 * c.sided * 3) {
+      s.channels = 2, s.codec = 'x', s.block = c.turn * 4, s.period = c.sided, s.skip = lead, s.beside = std::string(size_t(c.sided), 's');
+      return;
+    }
+    if (c.sided == 1) s.channels = 2, s.block = c.turn * 2;
+    else if (k) s.channels = 2, s.block = c.turn;
+    if (k == 1) {
+      const auto sides = psTracks(file_, s, 2, lead, 20);
+      if (sides.size() == 2) {
+        std::vector<float> l = sides[0], r = sides[1];
+        steps(l), steps(r);
+        if (std::abs(alike(l.data(), r.data(), int(l.size()))) < 0.08) {
+          front(s, lead);
+          s.channels = 1, s.block = 0;
+          return;
+        }
+      }
+    }
+    if (k >= 3 && s.size >= int64_t(s.block) * k * 5) {
+      const auto tracks = psTracks(file_, s, k, lead, 24);
+      if (int(tracks.size()) == k) {
+        const auto same = psRhythm(tracks);
+        // Which neighbours are the two sides of one thing: the best way of pairing them; what is left over is heard on both sides.
+        const double least = k % 2 ? 0.3 : 0.1;
+        std::vector<double> sum(size_t(k) + 1);
+        std::vector<bool> pair(size_t(k) + 1);
+        double surest = 0;
+        for (int i = 1; i <= k; ++i) {
+          sum[size_t(i)] = sum[size_t(i - 1)];
+          if (i < 2) continue;
+          const double here = same[size_t(i - 2)][size_t(i - 1)];
+          surest = std::max(surest, here);
+          if (sum[size_t(i - 2)] + here - least > sum[size_t(i)]) sum[size_t(i)] = sum[size_t(i - 2)] + here - least, pair[size_t(i)] = true;
+        }
+        if (surest >= 0.5) {
+          std::string roles(size_t(k), 'c');
+          for (int i = k; i > 0;) if (pair[size_t(i)]) roles[size_t(i - 2)] = 'l', roles[size_t(i - 1)] = 'r', i -= 2; else --i;
+          s.codec = 'x', s.period = k, s.skip = lead, s.beside = roles;
+          return;
+        }
+      }
+    }
+    if (lead && s.channels == 2) {
+      const int pieces = (s.block + kPsPiece - 1) / kPsPiece;
+      front(s, lead);
+      s.block -= pieces * lead;
+    }
+  }
+
+  Source& file_;
+  std::vector<Song> songs_;
+};
+
+// Those that still seem to have one track, listened to closely; what turns out to be two is then counted like the others.
+void twinsAndMore(Source& file, const std::vector<RawSound*>& sounds, const std::function<bool()>& more, std::map<const RawSound*, std::vector<RawSound>>* glued) {
+  std::map<RawSound*, RawSound> were;
+  for (RawSound* s : sounds) were[s] = *s;
+  const auto seams = [&] { if (glued) psCut(file, sounds, *glued, more && !std::getenv("SOLUTION") && !std::getenv("FRESH") ? 0x400000 : 0); };
+  if (!psTwins(file, sounds, more, glued)) return seams();
+  std::vector<std::pair<RawSound*, RawSound>> changed;
+  for (const auto& [s, was] : were) if (s->codec == 'p' && s->channels == 2 && (s->offset != was.offset || s->block != was.block || s->channels != was.channels)) changed.push_back({s, *s});
+  if (glued) for (auto& [s, more] : *glued) for (RawSound& one : more) if (one.codec == 'p' && one.channels == 2) changed.push_back({&one, one});
+  PsCounter again(file);
+  for (auto& [s, now] : changed) again.add(s, {s->block});
+  again.finish();
+  // (That left and right are alike is the better proof: only more tracks than two are believed here.)
+  for (auto& [s, now] : changed) if (s->codec != 'x') *s = now;
+  seams();
+}
+
+} // namespace
+
+void psRecount(Source& file, const std::vector<RawSound*>& sounds, std::map<const RawSound*, std::vector<RawSound>>* glued) {
+  PsCounter counter(file);
+  std::map<RawSound*, RawSound> were;
+  for (RawSound* s : sounds) {
+    were[s] = *s;
+    std::vector<int> turns{s->block};
+    for (int b : {65536, 32768, 16384, 8192, 131072}) if (b != s->block) turns.push_back(b);
+    counter.add(s, turns);
+  }
+  counter.finish();
+  // (Two sides found before don't become one: pieces longer than were tried sound like that.)
+  for (auto& [s, was] : were) if (s->codec == 'p' && s->channels == 1 && was.channels > 1) *s = was;
+  twinsAndMore(file, sounds, nullptr, glued);
+}
+
 void psShape(Container& container, std::vector<PsFound>& found, const std::function<bool(double done)>& more) {
   // The longest of each file are heard; the short ones follow them.
   std::map<std::string, std::vector<PsFound*>> files;
   for (PsFound& f : found) files[f.file].push_back(&f);
   size_t done = 0;
   std::vector<std::pair<PsFound*, double>> music;  // for the speed
+  std::vector<PsFound> hung;  // songs found on the end of others
   for (auto& [path, sounds] : files) {
     const Entry* entry = container.find(path);
     auto file = entry ? container.open(*entry) : nullptr;
@@ -469,6 +811,7 @@ void psShape(Container& container, std::vector<PsFound>& found, const std::funct
     int block = 0;
     double most = 0.1;
     for (const auto& [b, v] : votes) if (v > most) block = b, most = v;
+    PsCounter counter(*file);
     size_t stereo = 0;
     for (size_t i = 0; i < order.size(); ++i) {
       PsFound& f = *order[i];
@@ -509,11 +852,32 @@ void psShape(Container& container, std::vector<PsFound>& found, const std::funct
       else if (way.pad) s.block = way.block;
       else if (way.lead) s.period = way.block, s.skip = way.lead;
       if (s.size < 0x4000) s.channels = 0;
-      if (i < 10 && s.samples() > 44100 * 20) music.push_back({&f, double(s.samples())});
+      else if (i < 400 && !s.period) {
+        std::vector<int> turns;
+        for (const auto& [b, v] : votes) if (v >= 0.3) turns.push_back(b);
+        for (int b : {65536, 32768, 16384, 8192, 131072}) if (std::find(turns.begin(), turns.end(), b) == turns.end()) turns.push_back(b);
+        counter.add(&s, turns);
+      }
     }
+    counter.finish();
+    {
+      std::vector<RawSound*> all;
+      for (size_t i = 0; i < order.size() && i < 400; ++i) all.push_back(&order[i]->sound);
+      std::map<const RawSound*, std::vector<RawSound>> glued;
+      twinsAndMore(*file, all, [&] { return !more || more(double(done) / double(found.size())); }, &glued);
+      for (const PsFound* f : order) {
+        const auto behind = glued.find(&f->sound);
+        if (behind != glued.end()) for (const RawSound& s : behind->second) hung.push_back({path, {s.offset, s.offset + s.size}, s});
+      }
+      if (more && !more(double(done) / double(found.size()))) return;
+    }
+    for (size_t i = 0; i < order.size() && i < 10; ++i) if (order[i]->sound.samples() > 44100 * 20) music.push_back({order[i], double(order[i]->sound.samples())});
   }
   // One speed for all.
-  std::sort(music.begin(), music.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+  // (Songs on two sides first: the longest pieces on one side are often a commentator's.)
+  const auto sides = [](const auto& m) { return m.first->sound.codec == 'x' || m.first->sound.channels > 1; };
+  std::sort(music.begin(), music.end(), [&](const auto& a, const auto& b) { return sides(a) != sides(b) ? sides(a) : a.second > b.second; });
+  if (std::count_if(music.begin(), music.end(), sides) >= 3) music.erase(std::find_if_not(music.begin(), music.end(), sides), music.end());
   double side = 0, weight = 0;
   for (size_t i = 0; i < music.size() && i < 10; ++i) {
     if (more && !more(1)) return;
@@ -521,6 +885,14 @@ void psShape(Container& container, std::vector<PsFound>& found, const std::funct
     const Entry* entry = container.find(f.file);
     auto file = entry ? container.open(*entry) : nullptr;
     const RawSound& s = f.sound;
+    if (s.codec == 'x') {
+      const auto tracks = psTracks(*file, s, int(s.period), int(s.skip), 24);
+      for (const auto& x : tracks) {
+        const auto [re, im] = tuning(x, 44100);
+        side += re / double(tracks.size()), weight += std::sqrt(re * re + im * im) / double(tracks.size());
+      }
+      continue;
+    }
     const int64_t whole = s.period ? s.period : s.block, round = std::max<int64_t>(16, whole * s.channels);
     const int64_t size = std::min<int64_t>(s.size, 2 << 20) / round * round, at = s.offset + s.skip + (s.size - size) / 2 / round * round;
     std::vector<uint8_t> data(static_cast<size_t>(size));
@@ -528,7 +900,9 @@ void psShape(Container& container, std::vector<PsFound>& found, const std::funct
     const auto [re, im] = tuning(psUnweave(data.data(), data.size(), PsWeave{s.channels, int(whole), 1, 0, int(s.skip)}, 0), 44100);
     // (48000 heard as 44100 is 47 cents off: the other side of the circle.)
     side += re, weight += std::sqrt(re * re + im * im);
+    if (std::getenv("PSSAY")) std::fprintf(stderr, "PSRATE %s %llx %dch %.0f s: %+.2f %+.2f\n", f.file.c_str(), static_cast<unsigned long long>(s.offset), s.channels, double(s.samples()) / 44100, re, im);
   }
+  found.insert(found.end(), hung.begin(), hung.end());
   if (side < -0.25 && side < -0.5 * weight) for (PsFound& f : found) f.sound.rate = 48000;
 }
 

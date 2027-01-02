@@ -189,7 +189,8 @@ std::vector<Pair> pairsOf(Source& file) {
 // Ordinary MIDI files stand beside the instrument banks as well (Silver, World Neverland Plus, everything written with
 // Windows CE). Here one becomes a sequence bank of one song, in steps of a quarter of a millisecond, so that no tempo is
 // left in it. Which bank of instruments (controllers 0 and 32) is left out: those are PC sound cards' numbers.
-bool midiEvents(const Bytes& m, Bytes& out) {
+// (`marks`: controller 31 says where the endless part begins and, the second time, where it ends.)
+bool midiEvents(const Bytes& m, Bytes& out, bool marks = false) {
   auto be = [&](size_t at, int n) {
     uint32_t v = 0;
     for (int i = 0; i < n; ++i) v = v << 8 | (at + size_t(i) < m.size() ? m[at + size_t(i)] : 0);
@@ -205,7 +206,7 @@ bool midiEvents(const Bytes& m, Bytes& out) {
   };
   std::vector<One> all;
   std::vector<std::pair<int64_t, uint32_t>> tempos;
-  int64_t end = 0, loop = -1;
+  int64_t end = 0, loop = -1, cut = -1;
   size_t at = 8 + be(4, 4);
   for (uint32_t t = 0; t < parts && at + 8 <= m.size(); ++t) {
     const size_t size = be(at + 4, 4), stop = std::min(m.size(), at + 8 + size);
@@ -243,6 +244,7 @@ bool midiEvents(const Bytes& m, Bytes& out) {
       if (status < 0x80) return false;
       const int kind = status >> 4, a = at < stop ? m[at++] & 0x7F : 0, second = kind == 0xC || kind == 0xD ? 0 : at < stop ? m[at++] & 0x7F : 0;
       const int key = (status & 15) << 8 | a;
+      if (marks && kind == 0xB && a == 31) (loop < 0 ? loop : cut) = tick;
       if (kind == 8 || (kind == 9 && !second)) {
         auto& waiting = held[key];
         if (!waiting.empty()) all[waiting.front()].until = tick, waiting.erase(waiting.begin());
@@ -257,6 +259,12 @@ bool midiEvents(const Bytes& m, Bytes& out) {
     for (One& e : all) if (e.until < 0) e.until = tick;
     end = std::max(end, tick);
     at = stop;
+  }
+  if (cut > loop) {
+    end = cut;
+    std::erase_if(all, [&](const One& e) { return e.tick >= cut; });
+  } else if (marks) {
+    loop = -1;
   }
   if (all.empty()) return false;
   std::stable_sort(all.begin(), all.end(), [](const One& x, const One& y) { return x.tick != y.tick ? x.tick < y.tick : ((x.status >> 4) == 9) < ((y.status >> 4) == 9); });
@@ -314,9 +322,9 @@ bool midiEvents(const Bytes& m, Bytes& out) {
 }
 
 // The sequence bank: one song, `again` (if there is any) following it over and over.
-Bytes fromMidi(const Bytes& m, const Bytes& again = {}) {
+Bytes fromMidi(const Bytes& m, const Bytes& again = {}, bool marks = false) {
   Bytes out = {'S', 'M', 'S', 'B', 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'S', 'M', 'S', 'D', 16, 0, 0, 0, 0, 4, 0, 0};
-  if (!midiEvents(m, out)) return {};
+  if (!midiEvents(m, out, marks)) return {};
   if (!again.empty()) {
     for (const int c : {0x82, 0, 0}) out.push_back(uint8_t(c));
     if (!midiEvents(again, out)) return {};
@@ -386,6 +394,109 @@ std::vector<NobGroup> nobGroups(Source& file) {
   return groups;
 }
 
+// The same driver on the GameCube (Harvest Moon: Magical Melody): "gcaxMLT", high byte first, and in it "gcaxMPBW" (the samples), "gcaxMPBP" (the instruments) and for
+// each song a "gcaxMSBM": two bytes and an ordinary MIDI file. Each part's size stands at 12, its data begins at 16. The instruments have the Dreamcast chip's own
+// numbers in bytes of their own: here they become a Dreamcast bank. At 0, 4 and 8 how many (a byte) samples, curves for the velocity and programs there are and where:
+// - samples, 0x50 bytes: a Nintendo head (how many, rate at 8, at 13 whether it goes round, from and to at 16 and 20, filters at 28), 0x4A the kind (10: 16-bit), 0x4C the place;
+// - programs: how many layers (a byte) and where; a layer, 16 bytes: how many splits and where, the bender's reach up and down;
+// - splits, 0x40 bytes: sample, curve at 5, velocities 6-7, keys 8-9, volume, side, key, fine, at 15 the decay's end, attack, decay, the second decay, the keys' share,
+//   release, at 23 the vibrato's speed, its shape and depth, the same for the volume.
+bool cubeImage(Source& file, bool notes, Sound& s) {
+  const Bytes all = file.size() <= kMost ? take(file, 0, file.size()) : Bytes();
+  auto u32 = [&](size_t at) { return at + 4 <= all.size() ? uint32_t(all[at]) << 24 | uint32_t(all[at + 1]) << 16 | uint32_t(all[at + 2]) << 8 | all[at + 3] : 0u; };
+  size_t waves = 0, sounds = 0;
+  for (size_t at = 0x10; at + 16 <= all.size();) {
+    if (std::memcmp(&all[at], "gcax", 4)) { ++at; continue; }
+    const size_t size = u32(at + 12), from = at + 16;
+    const std::string kind(reinterpret_cast<const char*>(&all[at + 4]), 4);
+    if (from + size > all.size()) return false;
+    if (kind == "MPBW") waves = from;
+    if (kind == "MPBP") sounds = from;
+    if (kind == "MSBM" && size > 24) {
+      Unit u;
+      u.number = int(s.sequences.size()) + 1;
+      u.bytes = fromMidi(Bytes(all.begin() + int64_t(from) + 2, all.begin() + int64_t(from + size)), {}, true);
+      s.sequences.push_back(std::move(u));
+    }
+    at = from + (kind == "MPBW" || kind == "MPBP" || kind == "MSBM" ? size : 0);
+  }
+  if (!waves || !sounds || s.sequences.empty()) return false;
+  Bytes b(0x20);
+  auto low = [&](size_t at, uint32_t v, int n = 4) { for (int i = 0; i < n; ++i) b[at + size_t(i)] = uint8_t(v >> 8 * i); };
+  auto room = [&](size_t n) { const size_t at = b.size(); b.resize(at + n); return at; };
+  const size_t samples = u32(sounds) >> 24, heads = sounds + (u32(sounds) & 0xFFFFFF), curves = u32(sounds + 4) >> 24, curveAt = sounds + (u32(sounds + 4) & 0xFFFFFF);
+  const size_t programs = u32(sounds + 8) >> 24, list = sounds + (u32(sounds + 8) & 0xFFFFFF);
+  if (!samples || !curves || !programs || heads + samples * 0x50 > all.size() || curveAt + curves * 128 > all.size() || list + programs * 4 > all.size()) return false;
+  std::memcpy(b.data(), "SMPB", 4), b[4] = 1;
+  const size_t places = room(programs * 4);
+  low(0x10, uint32_t(places)), low(0x14, uint32_t(programs)), low(0x18, uint32_t(room(curves * 128)));
+  std::memcpy(&b[b.size() - curves * 128], &all[curveAt], curves * 128);
+  std::vector<std::pair<size_t, size_t>> asks;  // split, sample
+  for (size_t p = 0; p < programs; ++p) {
+    const uint32_t layers = u32(list + p * 4);
+    if (!(layers >> 24)) continue;
+    const size_t program = room(16);
+    low(places + p * 4, uint32_t(program));
+    for (size_t l = 0; l < std::min<size_t>(layers >> 24, 4); ++l) {
+      const size_t from = sounds + (layers & 0xFFFFFF) + l * 16, splits = u32(from) >> 24, first = sounds + (u32(from) & 0xFFFFFF);
+      if (from + 16 > all.size() || first + splits * 0x40 > all.size()) return false;
+      const size_t layer = room(16), to = room(splits * 0x30);
+      low(program + l * 4, uint32_t(layer)), low(layer, uint32_t(splits)), low(layer + 4, uint32_t(to)), b[layer + 13] = all[from + 4], b[layer + 14] = all[from + 5];
+      for (size_t i = 0; i < splits; ++i) {
+        const uint8_t* x = &all[first + i * 0x40];
+        const size_t y = to + i * 0x30;
+        low(y + 8, uint32_t(x[18] & 31) << 11 | uint32_t(x[17] & 31) << 6 | (x[16] & 31), 2);
+        low(y + 10, uint32_t(x[19] & 15) << 10 | uint32_t(x[15] & 31) << 5 | (x[20] & 31), 2);
+        low(y + 14, uint32_t(x[23] & 31) << 10 | uint32_t(x[24] & 3) << 8 | uint32_t(x[25] & 7) << 5 | uint32_t(x[26] & 3) << 3 | (x[27] & 7), 2);
+        b[y + 0x12] = x[11] & 31, b[y + 0x13] = x[10] & 15, b[y + 0x14] = 0x20;
+        for (size_t c = 0; c < 5; ++c) low(y + 0x16 + c * 2, 0x1FF8, 2);
+        b[y + 0x24] = x[8], b[y + 0x25] = x[9], b[y + 0x26] = x[12], b[y + 0x27] = x[13];
+        b[y + 0x2B] = x[6], b[y + 0x2C] = x[7], b[y + 0x2A] = uint8_t(std::min<size_t>(x[5], curves - 1));
+        asks.push_back({y, (size_t(x[0]) << 24 | size_t(x[1]) << 16 | size_t(x[2]) << 8 | x[3])});
+      }
+    }
+  }
+  std::map<size_t, size_t> there;
+  for (const auto& [split, number] : asks) {
+    if (number >= samples) return false;
+    const uint8_t* h = &all[heads + number * 0x50];
+    const size_t head = heads + number * 0x50, from = waves + u32(head + 0x4C);
+    const bool plain = h[0x4A] == 10;
+    // (A Nintendo place counts half bytes, each frame's first byte with them.)
+    auto place = [&](size_t at) { const size_t v = u32(head + at); return plain ? v : v / 16 * 14 + (v % 16 > 2 ? v % 16 - 2 : 0); };
+    const size_t end = std::min<size_t>(place(0x14) + 1, 65535), loop = std::min(place(0x10), end - 1);
+    size_t at = 0;
+    if (!notes) {
+      if (from + (plain ? end * 2 : (end + 13) / 14 * 8) > all.size()) return false;
+      auto [it, fresh] = there.emplace(number, b.size());
+      at = it->second;
+      if (fresh) {
+        room(end * 2 + 4);
+        int one = 0, two = 0;
+        for (size_t i = 0; i < end; ++i) {
+          int v;
+          if (plain) {
+            v = all[from + i * 2] << 8 | all[from + i * 2 + 1];
+          } else {
+            const uint8_t* f = &all[from + i / 14 * 8];
+            const int c = (f[0] >> 4 & 7) * 4, n = f[1 + i % 14 / 2] >> (i % 2 ? 0 : 4) & 15;
+            const int a = int16_t(h[28 + c] << 8 | h[29 + c]), d = int16_t(h[30 + c] << 8 | h[31 + c]);
+            v = std::clamp((((n > 7 ? n - 16 : n) * (1 << (f[0] & 15)) * 2048) + 1024 + a * one + d * two) >> 11, -32768, 32767);
+            two = one, one = v;
+          }
+          low(at + i * 2, uint32_t(v), 2);
+        }
+      }
+    }
+    low(split, uint32_t(at >> 16 & 0x7F) | (h[13] ? 0x200 : 0), 2), low(split + 2, uint32_t(at & 0xFFFF), 2), low(split + 4, uint32_t(loop), 2), low(split + 6, uint32_t(end), 2);
+  }
+  low(8, uint32_t(b.size()));
+  Unit bank;
+  bank.bytes = std::move(b);
+  s.banks.push_back(std::move(bank));
+  return true;
+}
+
 // (Only the sequences are read whole when `notes` is asked for; `song`: the one that will be played.)
 Sound soundOf(Container& container, const Entry& entry, bool notes = false, int song = -1) {
   Sound s;
@@ -409,6 +520,9 @@ Sound soundOf(Container& container, const Entry& entry, bool notes = false, int 
     if (bank) add(*bank, -1);
     else for (const auto& [whose, e] : numbered(container, entry.path)) if (song < 0 || song == whose) add(*e, whose);
     if (s.banks.empty()) return {};
+  } else if (!std::memcmp(h, "gcaxMLT ", 8)) {
+    if (!cubeImage(*file, notes, s)) s = {};
+    return s;
   } else if (!std::memcmp(h, "MThd", 4) && ending(entry.path) == "mid") {
     s.banks = banksFor(container, entry.path, notes);
     if (s.banks.empty()) return {};
@@ -1113,6 +1227,7 @@ std::vector<MsbSong> msbSongs(Container& container, const Entry& entry) {
   std::vector<MsbSong> songs;
   const Sound sound = soundOf(container, entry, true);
   if (sound.banks.empty()) return songs;
+  const bool cube = container.find("&&systemdata/main.dol");
   for (size_t u = 0; u < sound.sequences.size(); ++u) {
     const Bytes& bank = sound.sequences[u].bytes;
     const int count = songsIn(bank);
@@ -1149,6 +1264,13 @@ std::vector<MsbSong> msbSongs(Container& container, const Entry& entry) {
         s.music = o.notes >= 16 && all.size() >= 5 && o.end >= int64_t(4096) * 8000;
       }
       s.maybe = tune && most >= 4 && o.notes >= 5;
+      if (cube) {
+        // (Each of these sequences is a MIDI file as well; the effects have a note or three, the river and the sea six.)
+        std::set<int> all;
+        for (const auto& k : o.keys) all.insert(k.second.begin(), k.second.end());
+        const bool notes = all.size() >= 4 && o.notes >= (o.end >= int64_t(4096) * 12000 ? 20 : 12);
+        s.music = notes && o.end >= int64_t(4096) * 12000, s.maybe = notes && !s.music;
+      }
       s.length = samplesAt(o.end) + (o.loopStart >= 0 ? 0 : MsbPlayer::kRate);  // (and the last notes dying away)
       if (o.loopStart >= 0) s.loopStart = samplesAt(o.loopStart), s.loopEnd = s.length;
       songs.push_back(s);

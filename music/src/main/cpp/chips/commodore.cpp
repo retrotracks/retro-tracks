@@ -93,6 +93,7 @@ struct Cartridge {
 struct Loaded {
   uint64_t file;
   std::vector<uint8_t> state;
+  bool busy, stops;  // (the drive goes on with it; the picture stops the processor)
 };
 std::mutex loadedLock;
 std::vector<Loaded> loadedLately;
@@ -110,7 +111,7 @@ public:
 
   int loose() const override { return 2; }
 
-  C64(std::shared_ptr<const std::vector<uint8_t>> file, bool usa) : file_(std::move(file)), usa_(usa) {
+  C64(std::shared_ptr<const std::vector<uint8_t>> file, bool usa, bool onward) : file_(std::move(file)), usa_(usa), onward_(onward) {
     const auto& f = *file_;
     basic_ = commodoreRoms()[0], kernal_ = commodoreRoms()[1], letters_ = commodoreRoms()[2];
     if (kernal_.size() != 0x2000 || basic_.size() != 0x2000) return;
@@ -137,19 +138,21 @@ public:
     s.event = 1;
     if (drive_) drive_->power();
     if (!tape_.pulses.empty() || drive_) {
-      const uint64_t file = numberOf(*file_, usa_);
+      const uint64_t file = numberOf(*file_, usa_) ^ (onward_ ? 0x9E3779B97F4A7C15ull : 0);
       {
         std::lock_guard<std::mutex> hold(loadedLock);
-        for (const Loaded& l : loadedLately) if (l.file == file) loaded_ = l.state;
+        for (const Loaded& l : loadedLately) if (l.file == file) loaded_ = l.state, busy_ = l.busy, stops_ = l.stops;
       }
       if (!loaded_.empty()) { back(loaded_); return; }
       drive_ ? boot() : load();
+      if (onward_ && !drive_) handsOff();
       keep(loaded_);
       std::lock_guard<std::mutex> hold(loadedLock);
       if (loadedLately.size() >= 6) loadedLately.erase(loadedLately.begin());
-      loadedLately.push_back({file, loaded_});
+      loadedLately.push_back({file, loaded_, busy_, stops_});
       return;
     }
+    if (onward_) handsOff();
     keep(loaded_);
   }
 
@@ -288,6 +291,9 @@ private:
   Disk disk_;
   std::unique_ptr<Drive> drive_;
   bool stops_ = true;  // the picture stops the processor (disks only)
+  // The second way with a disk ("rom.on.d64"): nobody touches anything while there is music (California Games, whose title goes away
+  // at the first press), and where it ends a key is pressed to make the disk go on. The first way stays as it is, for the songs known by it.
+  const bool onward_;
   bool hangs_ = false;  // the drive is still busy, and nothing has come of it
   uint64_t reached_ = 0;  // how long it loaded
   std::vector<uint8_t> basic_, kernal_, letters_, turning_, loaded_;
@@ -340,6 +346,40 @@ private:
     if (on) s.motorOff = kNeverAgain, s.pulseEnd = s.clock + 20000 + (s.pulse < tape_.pulses.size() ? tape_.pulses[s.pulse] : 0), s.listened = s.clock;
     else s.motorOff = s.clock, s.pulseEnd = kNeverAgain;
     s.event = s.clock;
+  }
+  // The second way with a cassette or a cartridge ("rom.on.tap", "rom.on.crt"): the game is there, and nobody touches anything while
+  // there is music; where there is none, a key. It begins right before the longest stretch of music.
+  void handsOff() {
+    loading_ = true;
+    const double second = clocksASecond();
+    std::vector<uint8_t> silent, before, fullest;
+    keep(silent), before = silent;
+    uint32_t most = 0, first = s.gates, last = s.gates;
+    uint64_t sounded = 0, silentAt = s.clock, began = 0, quiet = s.clock;
+    const uint64_t patience = s.clock + uint64_t(240 * second);
+    for (int presses = 0; s.clock < patience && !s.lost;) {
+      run(s.clock + 5000, nullptr);
+      const bool playing = sounded && double(s.clock - sounded) < 4 * second;
+      if (s.gates != last) {
+        if (!playing) before = silent, first = last, began = s.clock;
+        last = s.gates, sounded = quiet = s.clock, s.asking = last - first >= 4 ? 0 : s.asking;
+        if (last - first > std::max<uint32_t>(most, 11)) most = last - first, fullest = before;
+        if (last - first >= 90 && double(s.clock - began) > 40 * second) break;
+        continue;
+      }
+      if (playing) continue;
+      if (double(s.clock - silentAt) > 0.5 * second) silentAt = s.clock, keep(silent);
+      if (double(s.clock - quiet) < (s.asking ? 25 : most ? 6 : 20) * second) continue;
+      quiet = s.clock;
+      if (s.asking) { s.asking = 0; continue; }
+      if (++presses > 4) break;
+      s.asking = s.frame + 1;
+    }
+    s.asking = 0;
+    if (!fullest.empty()) back(fullest);
+    s.asking = 0;
+    beginTime();
+    loading_ = false;
   }
   // As the user does it: SHIFT and RUN/STOP, then PLAY. Until nobody has listened to the tape for a while.
   void load() {
@@ -506,11 +546,28 @@ private:
     uint32_t gates = 0;
     int asked = 0, runs = 0, ready = 0;
     bool waited = false, busy = false;
+    // (The second way: the longest stretch of music since the start, and how the console stood right before it.)
+    std::vector<uint8_t> silent, before, fullest;
+    uint32_t most_ = 0, first = 0, last = 0;
+    uint64_t sounded = 0, silentAt = 0, began = 0;
+    int onwards = 0;
     busy_ = false;
     uint64_t look = uint64_t(180 * second);
     uint32_t heard = 0;
     while (s.clock < most && !s.lost) {
       run(s.clock + 2000, nullptr);
+      if (onward_) {
+        const bool playing = sounded && double(s.clock - sounded) < 4 * second;
+        if (s.gates != last) {
+          if (!playing) before = silent, first = last, began = s.clock;
+          last = s.gates, sounded = s.clock;
+          if (last - first > std::max<uint32_t>(most_, 11)) most_ = last - first, fullest = before;
+          if (last - first >= 90 && double(s.clock - began) > 40 * second) break;
+          continue;
+        }
+        if (playing) continue;
+        if (!silentAt || double(s.clock - silentAt) > 0.5 * second) silentAt = s.clock, keep(silent);
+      }
       // (Autoduel plays its music and never leaves the drive alone. Then the drive goes on with it.)
       if (s.clock > look) {
         if (look > uint64_t(200 * second) && s.gates - heard >= 120) { hangs_ = false, busy = true; break; }
@@ -529,9 +586,22 @@ private:
       }
       // (As it stood when the drive had given its last word: a game moves the cable itself once more when it begins, and its
       // first tune may have been asked for by then: Arkanoid, Beach Volley.)
-      if (s.answered != when && double(s.clock - s.answered) > 0.002 * second) when = s.answered, gates = s.gates, keep(stood);
+      if (s.answered != when && double(s.clock - s.answered) > 0.002 * second) {
+        when = s.answered, gates = s.gates, keep(stood);
+      }
       // (A sector that can't be read keeps the drive busy for nine seconds and a half, and some disks have such ones on purpose.)
       if (s.answered != when || double(s.clock - s.talked) < (drive_->turning() ? 14 : 9) * second) continue;
+      // (Quiet by now, and nothing is being loaded: a key.)
+      if (onward_ && most_) {
+        if (++onwards > 6) break;
+        s.asking = s.frame + 1;
+        const uint64_t enough = s.clock + uint64_t(25 * second), word = s.answered;
+        while (s.clock < enough && !s.lost && s.answered == word && s.gates - last < 4) run(s.clock + 20000, nullptr);
+        s.asking = 0;
+        if (s.lost || (s.answered == word && s.gates - last < 4)) break;
+        when = 0, waited = false, asked = 0;
+        continue;
+      }
       hangs_ = drive_->turning() && s.gates < 6;
       // (A picture or a text may stand for half a minute before it goes on, and a key would begin it anew.)
       if (s.gates - gates < 6 && !waited) {
@@ -554,6 +624,8 @@ private:
       back(stood);
       break;
     }
+    if (!fullest.empty()) back(fullest), hangs_ = false;
+    if (onward_) busy = true;  // (some wait for the drive's answer before they sing)
     static int dumped = 0;
     if (const char* to = std::getenv("C64DUMP"); to && !dumped++) {
       if (std::FILE* f = std::fopen(to, "wb")) std::fwrite(s.drive.ram, 1, sizeof s.drive.ram, f), std::fwrite(s.ram, 1, sizeof s.ram, f), std::fclose(f);
@@ -827,7 +899,7 @@ private:
       }
       return;
     }
-    if (loading_ || s.frame < 400) return;
+    if (loading_ || onward_ || s.frame < 400) return;
     const uint32_t turn = (s.frame - 400) / 150, at = (s.frame - 400) % 150;
     if (at >= 8) return;
     const uint32_t l = hands_ ? lot(turn, hands_) % 10 : turn % 10;
@@ -850,10 +922,10 @@ std::array<std::vector<uint8_t>, 4>& commodoreRoms() {
   return roms;
 }
 
-std::unique_ptr<ChipMachine> commodore64(std::shared_ptr<const std::vector<uint8_t>> file, bool usa) {
+std::unique_ptr<ChipMachine> commodore64(std::shared_ptr<const std::vector<uint8_t>> file, bool usa, bool onward) {
   if (!file) return nullptr;
   if (const char* kind = std::getenv("C64KIND")) usa = *kind == 'u';
-  auto m = std::make_unique<C64>(std::move(file), usa);
+  auto m = std::make_unique<C64>(std::move(file), usa, onward);
   return m->good() ? std::move(m) : nullptr;
 }
 

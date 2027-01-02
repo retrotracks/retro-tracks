@@ -242,6 +242,8 @@ public:
   }
   bool resting() const override { return zWatch_ ? s.z.pc == ZHost::kZ80Rest : s.pc == kRest; }
   void still(bool on) override { still_ = on; }
+  void sit(int hands, int) override { hands_ = hands; }
+  int hands() const override { return hands_; }
   bool arrive(uint32_t function, uint64_t most) override {
     if (zWatch_) return false;
     for (const uint64_t until = s.clock + most; s.clock < until && !s.lost;) {
@@ -412,6 +414,7 @@ private:
   Watch* watch_ = nullptr;  // the one given to run()
   Watch* see_ = nullptr;    // the 68000's (none when the Z80 is watched)
   bool still_ = false, big_ = false, sramOver_ = false, zWatch_ = false, fromZ_ = false;
+  int hands_ = 0;
   const bool late_;         // the finer points
   int board_ = 0;           // 1 and 2: Acclaim's, whose memory for scores is asked bit by bit (2: a bigger one); 3: in the Mega-CD's memory; 4: Sega's small one
   std::vector<uint8_t> cd_;
@@ -664,7 +667,8 @@ private:
     // Nobody is there at first; then somebody presses Start, then A, now and then.
     const uint64_t frame = s.lines / lines_;
     uint8_t pad = 0;
-    if (late_) {  // (somebody who is in more of a hurry, and tries every button)
+    if (hands_ == kNobody) {
+    } else if (late_) {  // (somebody who is in more of a hurry, and tries every button)
       static constexpr uint8_t kTurns[] = {0x80, 0x40, 0x20, 0x10, 0x80, 0x02, 0x40, 0x08};  // Start A C B Start down A right
       if (frame > 300 && (frame - 300) % 60 < 8) pad = kTurns[(frame - 300) / 60 % 8];
     } else if (frame > 700) {

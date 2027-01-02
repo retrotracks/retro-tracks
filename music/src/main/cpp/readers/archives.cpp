@@ -201,6 +201,41 @@ void addAfs(Source& file, const std::string& path, std::vector<Entry>& inside) {
   }
 }
 
+// Its later kind, "ATG CORE CEMENT LIBRARY" (The Incredible Hulk: Ultimate Destruction, Crash Tag Team Racing): at 0x20 2, 1 when the numbers are high byte first;
+// 0x24 and 0x28 the list's place and size, 0x2C and 0x30 the names', 0x34 0 when nothing is packed, 0x38 how many, then from 0x3C a hash, place and size for each.
+// The songs are called by sums ("sound/rsd/0/00d96b50c8d51958.rsd"), but say themselves which file they were made of ("..\\..\\sounds\\music\\c1m2\\c1m2_main.wav").
+void addLaterRcf(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[0x3C];
+  if (!file.read(0, head, sizeof head) || head[0x20] != 2 || head[0x21] != 1) return;
+  const bool big = be32(head + 0x24) == 0x3C;  // (the GameCube's and the Wii's; low byte first on the PlayStation 2)
+  const auto u32 = [big](const uint8_t* p) { return big ? be32(p) : le32(p); };
+  if (u32(head + 0x34) != 0) return;
+  const uint32_t at = u32(head + 0x24), count = u32(head + 0x38);
+  if (at != 0x3C || !count || count > 200000) return;
+  std::vector<uint8_t> table(size_t(count) * 12);
+  if (!file.read(at, table.data(), table.size())) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const int64_t from = u32(&table[i * 12 + 4]), size = u32(&table[i * 12 + 8]);
+    uint8_t h[0xA0];
+    if (size < 0x8000 || from + size > file.size() || !file.read(from, h, sizeof h) || std::memcmp(h, "RSD", 3) != 0) continue;
+    std::string name(reinterpret_cast<const char*>(h + 0x18), strnlen(reinterpret_cast<const char*>(h + 0x18), sizeof h - 0x18));
+    std::replace(name.begin(), name.end(), '\\', '/');
+    while (name.rfind("../", 0) == 0) name.erase(0, 3);
+    // ("d:/depot/empire/game/export/sound/source/music/...")
+    if (name.size() > 3 && name[1] == ':') {
+      const size_t sound = lowerCase(name).find("/sound");
+      name.erase(0, sound != std::string::npos ? sound + 1 : name.rfind('/') + 1);
+    }
+    if (const size_t dot = name.rfind('.'); dot != std::string::npos && name.size() - dot == 4) name.resize(dot);
+    if (name.empty() || name.find(':') != std::string::npos || std::any_of(name.begin(), name.end(), [](char c) { return uint8_t(c) < 32 || uint8_t(c) > 126; })) {
+      char number[16];
+      std::snprintf(number, sizeof number, "%05u", i);
+      name = number;
+    }
+    inside.push_back({path + "/" + name + ".rsd", from, size});
+  }
+}
+
 // Radical's "RADCORE CEMENT LIBRARY" (.rcf: The Simpsons Hit & Run and Road Rage, Hulk, Dark Summit, Tetris Worlds, Crash
 // Tag Team Racing): at 0x2C where the list is; the list is how many files, where their names are, how long they are,
 // four bytes more, then for each a hash of its name, its place and size (sorted by the hash). The names (each its length, itself and four bytes more) come in
@@ -208,7 +243,9 @@ void addAfs(Source& file, const std::string& path, std::vector<Entry>& inside) {
 // order (high byte first on the GameCube), the names' always low byte first.
 void addRcf(Source& file, const std::string& path, std::vector<Entry>& inside) {
   uint8_t head[0x30];
-  if (!file.read(0, head, sizeof head) || std::memcmp(head, "RADCORE CEMENT LIBRARY", 22) != 0) return;
+  if (!file.read(0, head, sizeof head)) return;
+  if (!std::memcmp(head, "ATG CORE CEMENT LIBRARY", 23)) return addLaterRcf(file, path, inside);
+  if (std::memcmp(head, "RADCORE CEMENT LIBRARY", 22) != 0) return;
   for (const bool big : {true, false}) {
     auto u32 = [big](const uint8_t* p) { return big ? be32(p) : le32(p); };
     const int64_t list = u32(head + 0x2C) ? u32(head + 0x2C) : u32(head + 0x24);
@@ -835,6 +872,305 @@ void addArcDir(Source& file, const std::string& path, std::vector<Entry>& inside
   }
 }
 
+// Pokemon XD's packs that hold a song: "FSYS", at 12 how many files, at 0x40 where their list is; each at 4 its place, at 8 its size, at 12 whether it is packed
+// (0x80000000), at 0x1C where its name is. Songs are "x.ish" (the head) and "x.isd".
+void addFsys(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[0x44];
+  if (!file.read(0, head, sizeof head) || std::memcmp(head, "FSYS", 4) != 0) return;
+  const uint32_t count = be32(head + 12), list = be32(head + 0x40);
+  if (!count || count > 64) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint8_t at[4], e[0x28];
+    char name[64] = {};
+    if (!file.read(list + i * 4, at, 4) || !file.read(be32(at), e, sizeof e) || be32(e + 12) & 0x80000000u) continue;
+    const int64_t named = be32(e + 0x1C), from = be32(e + 4), size = be32(e + 8);
+    if (named + 1 >= file.size() || !file.read(named, name, size_t(std::min<int64_t>(sizeof name - 1, file.size() - named)))) continue;
+    const std::string own = lowerCase(name);
+    if ((hasSuffix(own, ".ish") || hasSuffix(own, ".isd")) && from + size <= file.size()) inside.push_back({path + "/" + name, from, size});
+  }
+}
+
+// Whether the GameCube's disc-drive sound (DTK, ".adp") lies there: of every 32 bytes the third and fourth are the first and second again.
+bool discSound(Source& file, int64_t at) {
+  uint8_t f[0x400];
+  if (!file.read(at, f, sizeof f)) return false;
+  int sounding = 0;
+  for (size_t i = 0; i < sizeof f; i += 32) {
+    if (f[i] != f[i + 2] || f[i + 1] != f[i + 3] || (f[i] >> 4) > 3 || (f[i] & 15) > 12 || (f[i + 1] >> 4) > 3 || (f[i + 1] & 15) > 12) return false;
+    sounding += f[i + 5] != 0 || f[i + 11] != 0 || f[i + 20] != 0;
+  }
+  return sounding > 4;
+}
+
+// Z-Axis's banks on the GameCube (Aggressive Inline, BMX XXX, Dave Mirra Freestyle BMX 2): "ZSND", "GCUB", how big, where the lists end, then for each list how many
+// and where; the third list has for each song where it is and how big. (The later kind has one more number for each list and says "ADP " after each song.)
+void addZsnd(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t h[0x48];
+  if (!file.read(0, h, sizeof h) || std::memcmp(h, "ZSNDGCUB", 8) != 0) return;
+  bool first = true;
+  for (int i = 0x14; i < 0x44; i += 8) first = first && be32(h + i) <= be32(h + i + 8 - (i == 0x3C ? 8 : 0));
+  const uint32_t count = be32(h + (first ? 0x20 : 0x28)), list = be32(h + (first ? 0x24 : 0x30)), step = first ? 8 : 12;
+  for (uint32_t i = 0; i < count && count < 5000; ++i) {
+    uint8_t e[8];
+    if (!file.read(list + int64_t(i) * step, e, sizeof e)) return;
+    const int64_t from = be32(e), size = be32(e + 4);
+    if (size > 0x20000 && from + size <= file.size() && discSound(file, from + size / 64 * 32)) inside.push_back({path + "/Song " + std::to_string(i + 1) + ".adp", from, size});
+  }
+}
+
+// Capcom's packs of ordinary Ogg files (Mega Man X Collection): "PACK", 1, how many, then for each where, how long, and a number; low byte first.
+void addOggPack(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[12];
+  if (!file.read(0, head, sizeof head) || std::memcmp(head, "PACK", 4) != 0 || le32(head + 4) != 1) return;
+  const uint32_t count = le32(head + 8);
+  if (!count || count > 4000) return;
+  std::vector<uint8_t> list(size_t(count) * 12);
+  if (!file.read(12, list.data(), list.size())) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const int64_t from = le32(&list[i * 12]), size = le32(&list[i * 12 + 4]);
+    uint8_t sign[4];
+    if (size > 0x1000 && from + size <= file.size() && file.read(from, sign, 4) && std::memcmp(sign, "OggS", 4) == 0) inside.push_back({path + "/Song " + std::to_string(i + 1) + ".ogg", from, size});
+  }
+}
+
+// Acclaim Austin's "supertree" (Turok: Evolution): how many, then 16 bytes each: where, how big, the name as a check number (in order), a sum. All sounds are in a tree
+// of their own inside it; the long ones with Acclaim's stream head are its music.
+void addTree(Source& file, const std::string& path, int64_t base, int64_t size, int depth, std::vector<Entry>& inside) {
+  uint8_t h[4];
+  if (!file.read(base, h, 4)) return;
+  const int64_t count = be32(h);
+  if (count < 2 || count > 100000 || 4 + count * 16 > size) return;
+  std::vector<uint8_t> list(size_t(count) * 16);
+  if (!file.read(base + 4, list.data(), list.size())) return;
+  std::vector<std::pair<int64_t, int64_t>> places;
+  for (int64_t i = 0; i < count; ++i) {
+    const uint8_t* e = &list[size_t(i) * 16];
+    const int64_t from = be32(e), bytes = be32(e + 4);
+    if (from + bytes > size || (i && be32(e + 8) < be32(e - 8))) return;
+    if (bytes >= 0x8000) places.push_back({from, bytes});
+  }
+  std::sort(places.begin(), places.end());
+  for (const auto& [from, bytes] : places) {
+    if (!file.read(base + from, h, 4)) return;
+    if (!depth && bytes > (16 << 20)) addTree(file, path, base + from, bytes, 1, inside);
+    if (!std::memcmp(h, "AAAp", 4)) inside.push_back({path + "/music/Song " + std::to_string(inside.size() + 1) + ".dsp", base + from, bytes});
+  }
+}
+
+// Inevitable's archives (The Hobbit): "x.dfs" lists what is in "x.000": "SFDX", at 16 how many, at 32 where the list is, at 36 where the names are; 24 bytes each: two
+// parts of the name, folder, ending, place, size; low byte first. The songs are in packages of their own, "MUSIC_*.AUDIOPKG": "v1.5", at 0xA0 how many names (from
+// 0xEC on), at 0xC4 how many samples (two for each song, its sides), whose list has 40 bytes each: place, size, ..., at 16 the kind (2: MP3), samples, rate.
+void addDfs(Source& file, const std::string& path, Source& list, std::vector<Entry>& inside) {
+  std::vector<uint8_t> d(size_t(std::min<int64_t>(list.size(), 4 << 20)));
+  if (d.size() < 64 || !list.read(0, d.data(), d.size()) || std::memcmp(d.data(), "SFDX", 4) != 0) return;
+  const size_t count = le32(&d[16]), at = le32(&d[32]), names = le32(&d[36]);
+  auto text = [&](size_t i) { std::string s; for (size_t p = names + i; p < d.size() && d[p]; ++p) s += char(d[p]); return s; };
+  for (size_t i = 0; i < count && at + (i + 1) * 24 <= d.size(); ++i) {
+    const uint8_t* e = &d[at + i * 24];
+    const std::string stem = text(le32(e)) + text(le32(e + 4));
+    const int64_t from = le32(e + 16), size = le32(e + 20);
+    if (lowerCase(stem).rfind("music_", 0) != 0 || lowerCase(text(le32(e + 12))) != ".audiopkg" || size < 0x1000 || from + size > file.size()) continue;
+    std::vector<uint8_t> p(size_t(std::min<int64_t>(size, 0x10000)));
+    if (!file.read(from, p.data(), p.size()) || std::memcmp(p.data(), "v1.5", 4) != 0) continue;
+    const size_t called = be32(&p[0xA0]), samples = be32(&p[0xC4]);
+    std::vector<std::string> own;
+    size_t o = 0xEC;
+    for (size_t k = 0; k < called && k < 500 && o < p.size(); ++k, ++o) {
+      std::string s;
+      for (; o < p.size() && p[o]; ++o) s += char(p[o]);
+      own.push_back(s);
+    }
+    auto rate = [&](size_t q) { return q + 40 <= p.size() && be32(&p[q + 16]) == 2 && be32(&p[q + 24]) >= 8000 && be32(&p[q + 24]) <= 48000; };
+    for (o &= ~size_t(1); o + 80 < p.size() && !(rate(o) && rate(o + 40) && be32(&p[o]) % 0x800 == 0 && be32(&p[o]) && be32(&p[o]) == be32(&p[o + 40])); o += 2) {}
+    for (size_t k = 0; k + 1 < samples && rate(o + k * 40); k += 2) {
+      const int64_t there = be32(&p[o + k * 40]), bytes = be32(&p[o + k * 40 + 4]);
+      std::vector<uint8_t> first(0x800);
+      if (there + bytes > size || bytes < 0x1000 || !file.read(from + there, first.data(), first.size())) break;
+      size_t skip = 0;
+      while (skip + 1 < first.size() && !(first[skip] == 0xFF && (first[skip + 1] & 0xFE) == 0xFA)) ++skip;
+      if (skip + 1 >= first.size()) continue;
+      inside.push_back({path + "/" + (own.size() * 2 == samples ? own[k / 2] : stem + (samples > 2 ? " " + std::to_string(k / 2 + 1) : "")) + ".mp3", from + there + int64_t(skip), bytes - int64_t(skip)});
+    }
+  }
+}
+
+// Need for Speed: Underground (GameCube): whole songs one behind the other in one file, each a stream of its own. (Files of speech have hundreds.)
+void addAst(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[4];
+  if (file.size() < (4 << 20) || !file.read(0, head, 4) || std::memcmp(head, "SCHl", 4) != 0) return;
+  EaWalk walk;
+  eaWalk(file, 0, file.size(), walk, 201);
+  if (walk.pieces.size() < 2 || walk.pieces.size() > 200) return;
+  char name[16];
+  for (size_t i = 0; i < walk.pieces.size(); ++i) {
+    std::snprintf(name, sizeof name, "/%03zu.asf", i + 1);
+    inside.push_back({path + name, walk.pieces[i].offset, walk.pieces[i].size});
+  }
+}
+
+// "MPAK" (Terminator 3: The Redemption): at 8 how many files, from 16 for each its place, size and name (from 16); low byte first.
+void addMpak(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[16];
+  if (!file.read(0, head, sizeof head) || std::memcmp(head, "MPAK", 4) != 0) return;
+  const uint32_t count = le32(head + 8);
+  if (!count || count > 20000) return;
+  std::vector<uint8_t> list(size_t(count) * 12);
+  if (!file.read(16, list.data(), list.size())) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const int64_t from = le32(&list[i * 12]), size = le32(&list[i * 12 + 4]), named = 16 + int64_t(le32(&list[i * 12 + 8]));
+    char name[80] = {};
+    if (from + size > file.size() || named + 1 >= file.size() || !file.read(named, name, size_t(std::min<int64_t>(sizeof name - 1, file.size() - named)))) continue;
+    if (hasSuffix(lowerCase(name), ".mds")) inside.push_back({path + "/" + name, from, size});
+  }
+}
+
+// Krome's archives (Ty the Tasmanian Tiger 2, The Legend of Spyro: A New Beginning): "RKV2", how many files, how long their names are, ..., where the list is;
+// 20 bytes each: name, 0, size, place, sum. Only the songs are listed (".mus": the GameCube's and Wii's begin with their size, the
+// PlayStation 2's with "MUSC", which vgmstream knows).
+// The first ones (Ty the Tasmanian Tiger, Jimmy Neutron: Jet Fusion) have no mark; their list stands at the end: 64 bytes a file (name, its folder,
+// size, 0, place, ...), 256 a folder, and last how many there are of both.
+void addRkv(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  uint8_t head[32];
+  if (!file.read(0, head, sizeof head)) return;
+  if (std::memcmp(head, "RKV2", 4) != 0) {
+    if (!file.read(file.size() - 8, head, 8)) return;
+    const uint32_t count = le32(head), folders = le32(head + 4);
+    const int64_t at = file.size() - 8 - int64_t(folders) * 256 - int64_t(count) * 64;
+    if (!count || count > 100000 || !folders || folders > 5000 || at <= 0) return;
+    std::vector<uint8_t> list(size_t(file.size() - 8 - at));
+    if (!file.read(at, list.data(), list.size())) return;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t* e = &list[size_t(i) * 64];
+      const std::string name(reinterpret_cast<const char*>(e), strnlen(reinterpret_cast<const char*>(e), 32));
+      const int64_t size = le32(e + 36), from = le32(e + 44);
+      uint8_t h[12];
+      if (size < 0x10000 || !hasSuffix(lowerCase(name), ".mus") || le32(e + 32) >= folders || from + size > at || !file.read(from, h, sizeof h)) continue;
+      if (std::memcmp(h, "MUSC", 4) != 0 && (be32(h + 4) != 0x8000 || be32(h + 8) != 0x80)) continue;
+      const char* f = reinterpret_cast<const char*>(&list[size_t(count) * 64 + le32(e + 32) * 256]);
+      std::string folder(f, strnlen(f, 256));
+      std::replace(folder.begin(), folder.end(), '\\', '/');
+      inside.push_back({path + "/" + folder + name, from, size});
+    }
+    return;
+  }
+  const uint32_t count = le32(head + 4), letters = le32(head + 8);
+  const int64_t at = le32(head + 20);
+  if (!count || count > 100000 || letters > (4 << 20) || at + int64_t(count) * 20 + letters > file.size()) return;
+  std::vector<uint8_t> list(size_t(count) * 20 + letters + 1);
+  if (!file.read(at, list.data(), list.size() - 1)) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint8_t* e = &list[i * 20];
+    if (le32(e) >= letters) continue;
+    const std::string name = reinterpret_cast<const char*>(&list[count * 20 + le32(e)]);
+    const int64_t size = le32(e + 8), from = le32(e + 12);
+    uint8_t h[12];
+    if (size < 0x10000 || !hasSuffix(lowerCase(name), ".mus") || from + size > file.size() || !file.read(from, h, sizeof h)) continue;
+    if (std::memcmp(h, "MUSC", 4) != 0 && (be32(h + 4) != 0x8000 || be32(h + 8) != 0x80)) continue;
+    inside.push_back({path + "/" + name, from, size});
+  }
+}
+
+// Namco's songs one after the other ("Cstr", R-Racing Evolution), each at a sector's beginning. Both sides' heads are at 0x20 and 0x80.
+void addCstr(Source& file, const std::string& path, std::vector<Entry>& inside) {
+  int number = 0;
+  for (int64_t at = 0; at + 0x800 < file.size() && number < 5000;) {
+    uint8_t h[0x30];
+    if (!file.read(at, h, sizeof h) || std::memcmp(h, "Cstr", 4) != 0) return;
+    ++number;
+    int64_t size = (0x100 + int64_t(be32(h + 0x24)) + 0x7FF) & ~int64_t(0x7FF);
+    // (There is sometimes one sector more; a song in one channel is half as long.)
+    uint8_t sign[4];
+    int64_t next = at + 0x800;
+    for (const int64_t to : {at + size, at + size + 0x800, at + size + 0x1000, at + size + 0x1800}) if (to == file.size() || (file.read(to, sign, 4) && !std::memcmp(sign, "Cstr", 4))) { next = to; break; }
+    while (next < file.size() && (!file.read(next, sign, 4) || std::memcmp(sign, "Cstr", 4) != 0)) next += 0x800;
+    char name[24];
+    std::snprintf(name, sizeof name, "%03d.dsp", number);
+    if (next - at > (200 << 10)) inside.push_back({path + "/" + name, at, std::min(next, file.size()) - at});
+    at = next;
+  }
+}
+
+// Eurocom's archives (Sphinx and the Cursed Mummy, Buffy, Batman Begins, Spyro: A Hero's Tail; GoldenEye 007, Dead Space: Extraction and others on the Wii): all
+// files in "Filelist.000", what they are in "Filelist.bin": 7 (or 5, 6), its size, how many, 0x10000, where the names begin (from 0x10); then for each file size,
+// number, version, flags, how many places and the places (offset, which volume). The names are made unreadable: character k of name i is 0xEA + i + k more than it
+// was. (On the PlayStation 2 and the Xbox these numbers are the other way round.) Before that a "Filelist.txt" says them, with the numbers. Songs are ".sfx" files ("MUSX"). Only they are listed.
+void addFilelist(Source& file, const std::string& path, Source& list, Source* text, std::vector<Entry>& inside) {
+  if (list.size() < 0x40 || list.size() > (16 << 20)) return;
+  std::vector<uint8_t> b(static_cast<size_t>(list.size()));
+  if (!list.read(0, b.data(), b.size())) return;
+  const bool big = b[0] == 0;
+  const auto number = [big](const uint8_t* p) { return big ? be32(p) : le32(p); };
+  const uint32_t version = number(&b[0]);
+  if (version < 5 || version > 7) return;
+  const uint32_t count = number(&b[8]), volume = uint32_t(std::atoi(path.c_str() + path.size() - 3));
+  if (!count || count > 100000) return;
+  struct File { std::string name; uint32_t number, size; int64_t at; };
+  std::vector<File> all;
+  size_t o = 0x14;
+  const size_t names = 0x10 + size_t(number(&b[16]));
+  for (uint32_t i = 0; i < count && o + 20 <= b.size(); ++i) {
+    File f{{}, number(&b[o + 4]), number(&b[o]), -1};
+    const uint32_t places = number(&b[o + 16]);
+    o += 20;
+    for (uint32_t k = 0; k < places && o + 8 <= b.size(); ++k, o += 8) if (f.at < 0 && number(&b[o + 4]) == volume) f.at = number(&b[o]);
+    if (version >= 6 && names + i * 4 + 4 <= b.size()) {
+      for (size_t p = names + i * 4 + number(&b[names + i * 4]), k = 0; p + k < b.size() && k < 300; ++k) {
+        const char c = char(uint8_t(b[p + k] - 0xEA - i - k));
+        if (!c) break;
+        f.name += c;
+      }
+    }
+    all.push_back(std::move(f));
+  }
+  if (text && text->size() < (16 << 20)) {
+    std::string t(static_cast<size_t>(text->size()), 0);
+    std::map<uint32_t, std::string> said;
+    if (text->read(0, t.data(), t.size())) {
+      for (size_t line = 0; line < t.size();) {
+        const size_t end = std::min(t.find('\n', line), t.size()), len = t.find(" : Len", line), hash = t.find("Hash 0x", line);
+        if (len < end && hash < end) {
+          size_t stop = len;
+          while (stop > line && t[stop - 1] == ' ') --stop;
+          said[uint32_t(std::strtoul(t.c_str() + hash + 7, nullptr, 16))] = t.substr(line, stop - line);
+        }
+        line = end + 1;
+      }
+    }
+    for (File& f : all) if (const auto n = said.find(f.number); n != said.end() && f.name.empty()) f.name = n->second;
+  }
+  // (Sphinx: what its songs are called, "#define MFX_Aby_Main 0x1BE00003" for "hce00003.sfx".)
+  std::map<uint32_t, std::string> called;
+  for (const File& f : all) {
+    if (f.at < 0 || f.size > (1 << 20) || !hasSuffix(lowerCase(f.name), "mfx_defines.h")) continue;
+    std::string t(f.size, 0);
+    if (!file.read(f.at, t.data(), t.size())) continue;
+    for (size_t at = t.find("#define MFX_"); at != std::string::npos; at = t.find("#define MFX_", at + 1)) {
+      const size_t from = at + 12, end = t.find_first_of(" \t", from), number = t.find("0x", from);
+      if (end != std::string::npos && number != std::string::npos && number < from + 120) called[uint32_t(std::strtoul(t.c_str() + number + 2, nullptr, 16)) & 0xFFFF] = t.substr(from, end - from);
+    }
+  }
+  const auto song = [](const std::string& name) { return name.find("\\music\\") != std::string::npos || name.find("_mus_") != std::string::npos; };
+  const bool some = std::any_of(all.begin(), all.end(), [&](const File& f) { return f.at >= 0 && song(lowerCase(f.name)) && hasSuffix(lowerCase(f.name), ".sfx"); });
+  for (const File& f : all) {
+    const std::string lower = lowerCase(f.name);
+    if (f.at < 0 || f.size < 0x8000 || !liesIn(f.at, f.size, file.size()) || (!lower.empty() && !hasSuffix(lower, ".sfx"))) continue;
+    if (some ? !song(lower) : f.size < (400 << 10) || lower.find("streamdata") != std::string::npos || lower.find("ffff.sfx") != std::string::npos) continue;
+    uint8_t magic[4];
+    if (!file.read(f.at, magic, sizeof magic) || std::memcmp(magic, "MUSX", 4) != 0) continue;
+    std::string name = f.name.substr(f.name.find_last_of('\\') + 1);
+    for (const char* lead : {"_mus_", "mfx_", "mus_"}) if (lowerCase(name).rfind(lead, 0) == 0) name = name.substr(std::strlen(lead));
+    if (lower.size() > 12 && lower.compare(lower.size() - 12, 4, "hce0") == 0) {
+      if (const auto n = called.find(uint32_t(std::strtoul(lower.c_str() + lower.size() - 8, nullptr, 16))); n != called.end()) name = n->second + ".sfx";
+    }
+    if (name.empty()) {
+      char number[24];
+      std::snprintf(number, sizeof number, "%08x.sfx", f.number);
+      name = number;
+    }
+    inside.push_back({path + (some ? "/music/" : "/") + name, f.at, f.size});
+  }
+}
+
 // The archives of the same Japanese adventures ("SARC"): the list of files is packed, the files lie behind it, each at a sector's
 // beginning. Their voices, thousands of them, stay where they are.
 void addSarc(Source& file, const std::string& path, std::vector<Entry>& inside) {
@@ -1158,12 +1494,35 @@ std::shared_ptr<Source> mendedOgg(const std::shared_ptr<Source>& file, const std
 
 class Archives : public Container {
 public:
-  explicit Archives(std::unique_ptr<Container> base) : base_(std::move(base)), files_(base_->files()) {
+  explicit Archives(std::shared_ptr<Container> base) : base_(std::move(base)), files_(base_->files()) {
     if (const auto sign = base_->notes.find("amiga"); sign != base_->notes.end()) notes["amiga"] = sign->second;  // (what the disk is known by)
     if (amigaCd(*base_)) notes["amigacd"] = std::make_shared<bool>(true);
   }
   const char* format() const override { return base_->format(); }
-  const std::vector<Entry>& files() const override { return files_; }
+  // A disc (GameCube, Wii, Wii U) whose archives stay closed until something in them is asked for: each then is opened alone. Whoever wants the
+  // whole list gets it as it always was, from a second reading with everything open.
+  struct Closed {};
+  Archives(std::shared_ptr<Container> base, Closed) : base_(std::move(base)), files_(base_->files()), closed_(true) {}
+  Archives(Archives& disc, const Entry& holder) : base_(std::shared_ptr<Container>(), &disc), files_(disc.files_), inside_(holder.path + "/") { files_.push_back(holder); }
+  const std::vector<Entry>& files() const override { return waiting_.empty() ? files_ : whole().files_; }
+  const std::vector<Entry>& listed() const override { return files_; }
+  std::vector<Entry> under(const std::string& folder) const override {
+    if (waiting_.empty()) return Container::under(folder);
+    std::vector<Entry> out;
+    for (const Entry& e : files_) if (e.path.compare(0, folder.size(), folder) == 0) out.push_back(e);
+    for (const auto& [name, holder] : waiting_) {
+      const std::string within = holder.path + "/";
+      if (within.compare(0, folder.size(), folder) != 0 && folder.compare(0, within.size(), within) != 0) continue;
+      const Archives& inside = part(name, holder);
+      for (size_t i = files_.size() + 1; i < inside.files_.size(); ++i) if (const Entry& e = inside.files_[i]; e.path.compare(0, folder.size(), folder) == 0) out.push_back(e);
+    }
+    return out;
+  }
+  // (Everything open, in the order it always had.)
+  void lookAll() {
+    const size_t before = base_->files().size();
+    if (look(0)) look(before);
+  }
   std::shared_ptr<Source> image() override { return base_->image(); }
   std::shared_ptr<Source> open(const Entry& entry) override {
     auto source = openAsItIs(entry);
@@ -1183,8 +1542,21 @@ public:
     return out;
   }
   std::shared_ptr<Source> openAsItIs(const Entry& entry) {
+    if (!waiting_.empty()) {
+      {
+        std::lock_guard lock(lateMutex_);
+        if (whole_) {
+          // (A song found by its place is known to whoever found it: the whole list has to find it as well, or it has no file to read it from.)
+          if (madeUp(entry.path) != std::string::npos) whole_->find(entry.path);
+          return whole_->openAsItIs(entry);
+        }
+      }
+      // (A song found by its place in a file is made here, from that file.)
+      if (const auto at = madeUp(entry.path) == std::string::npos ? holderOf(lowerCase(entry.path)) : waiting_.end(); at != waiting_.end()) return part(at->first, at->second).openAsItIs(entry);
+    }
     Entry holder;
     if (entry.path == kWholeDisc) return base_->image();
+    if (entry.path.find(kBothSides) != std::string::npos) return nullptr;  // (two songs, not a file: the player opens each)
     if (entry.path.rfind(kAmigaCd, 0) == 0 && madeUp(entry.path) == std::string::npos) return amigaFile(entry.path);
     if (chipSongPath(entry.path)) {
       const Entry* parent = find(entry.path.substr(0, madeUp(entry.path)));
@@ -1210,7 +1582,8 @@ public:
       if (parent) {
         auto file = open(*parent);
         std::shared_ptr<Source> right;
-        if (sound.codec == 'y' || sound.codec == 't') if (const Entry* other = find(rightSide(parent->path))) right = open(*other);
+        if (sound.codec == 'y' || sound.codec == 't' || sound.codec == 'i') if (const Entry* other = find(rightSide(parent->path))) right = open(*other);
+        if (!sound.beside.empty() && sound.beside[0] != '=') if (const Entry* other = find(parent->path.substr(0, parent->path.rfind('.') + 1) + sound.beside)) right = open(*other);
         if (sound.codec == 'g' || sound.codec == 'j') return openParts(*this, parent->path, sound);
         return !file ? nullptr : pieces.empty() ? openRaw(file, sound, right) : openJoined(file, pieces);
       }
@@ -1234,6 +1607,7 @@ public:
     {
       std::lock_guard lock(mutex_);
       const auto found = parents_.find(entry.path);
+      if (found == parents_.end() && !inside_.empty() && entry.path.compare(0, inside_.size(), inside_) == 0) return nullptr;
       if (found == parents_.end()) return hasSuffix(lowerCase(entry.path), ".mogg") ? openMogg(base_->open(entry)) : base_->open(entry);
       // (A Harmonix archive's stream files are always listed with their archive part, so .pss.vgs never gets here.)
       holder = found->second;
@@ -1283,6 +1657,9 @@ public:
       std::lock_guard lock(mutex_);
       return &made_.emplace(path, Entry{path, 0, bytes->size()}).first->second;
     }
+    if (mark == std::string::npos && !waiting_.empty()) {
+      if (const auto at = holderOf(path); at != waiting_.end()) return part(at->first, at->second).findFolded(path);
+    }
     if (mark == std::string::npos) {
       std::lock_guard lock(mutex_);
       if (indexed_ != files_.size()) {
@@ -1308,7 +1685,7 @@ public:
     }
     const Entry* parent = find(path.substr(0, mark));
     long long at = 0, size = 0;
-    if (parent && (chipSongPath(path) || path.compare(mark, 8, "/@score~") == 0 || hasSuffix(path, ".eapieces"))) {
+    if (parent && (chipSongPath(path) || path.compare(mark, 8, "/@score~") == 0 || path.compare(mark, 7, kBothSides) == 0 || hasSuffix(path, ".eapieces"))) {
       std::lock_guard lock(mutex_);
       return &made_.emplace(path, Entry{path, 0, parent->size}).first->second;
     }
@@ -1358,6 +1735,12 @@ public:
     for (size_t i = from; i < until; ++i) {
       const Entry entry = files_[i];
       const std::string kind = extensionOf(entry.path);
+      if (closed_ && entry.size >= 0x40 && (kind == "szs" || kind == "arc" || kind == "carc" || kind == "rarc" || kind == "u8")) {
+        std::string name = lowerCase(entry.path);
+        std::replace(name.begin(), name.end(), '\\', '/');
+        waiting_.emplace(name.substr(std::min(name.size(), name.find_first_not_of('/'))), entry);
+        continue;
+      }
       // Harmonix's archives: a list (main_xbox.hdr, MAIN.HDR) of the files in its parts (_0.ark, _1.ark …).
       if (kind == "hdr" && entry.size >= 16 && entry.size <= (32 << 20)) {
         auto source = open(entry);
@@ -1434,6 +1817,83 @@ public:
         for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
         continue;
       }
+      if (kind.size() == 3 && kind[0] == '0' && kind[1] == '0' && std::isdigit(static_cast<unsigned char>(kind[2])) && lowerCase(entry.path.substr(entry.path.rfind('/') + 1)).rfind("file", 0) == 0) {
+        const std::string stem = entry.path.substr(0, entry.path.size() - 3);
+        const Entry *list = find(stem + "bin"), *text = find(stem + "txt");
+        std::vector<Entry> inside;
+        auto source = list ? open(entry) : nullptr;
+        auto bin = source ? open(*list) : nullptr;
+        auto txt = bin && text ? open(*text) : nullptr;
+        if (bin) addFilelist(*source, entry.path, *bin, txt.get(), inside);
+        // (Athens 2004 on the PlayStation 2: a commentator's lines; its few songs lie among the other files and are searched for.)
+        uint8_t first = 0;
+        if (inside.size() < 3 && bin && bin->read(0, &first, 1) && first) inside.clear();
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        continue;
+      }
+      if (kind == "tre" && entry.size > (1 << 20)) {
+        std::vector<Entry> inside;
+        if (auto source = open(entry)) addTree(*source, entry.path, 0, entry.size, 0, inside);
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        if (!inside.empty()) continue;
+      }
+      if (kind == "000" && lowerCase(entry.path.substr(entry.path.rfind('/') + 1)) == "audio.000") {
+        const std::string stem = entry.path.substr(0, entry.path.size() - 3);
+        const Entry* list = find(stem + "dfs");
+        std::vector<Entry> inside;
+        auto source = list ? open(entry) : nullptr;
+        auto names = source ? open(*list) : nullptr;
+        if (names) addDfs(*source, entry.path, *names, inside);
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        if (!inside.empty()) continue;
+      }
+      if (kind == "bin" && entry.size > 0x1000 && lowerCase(entry.path).find("/s") != std::string::npos && lowerCase(entry.path).find("_bgm.bin") != std::string::npos) {
+        std::vector<Entry> inside;
+        if (auto source = open(entry)) addOggPack(*source, entry.path, inside);
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        if (!inside.empty()) continue;
+      }
+      if (kind == "zsd" && entry.size > 0x100000) {
+        std::vector<Entry> inside;
+        if (auto source = open(entry)) addZsnd(*source, entry.path, inside);
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        if (!inside.empty()) continue;
+      }
+      if (kind == "blt" || (kind == "adp" && entry.size > (2 << 20))) {
+        std::vector<Entry> inside;
+        if (auto source = open(entry)) {
+          int number = 0;
+          for (const BoltItem& i : boltItems(*source)) if (++number; discSound(*source, i.at + i.size / 64 * 32)) inside.push_back({entry.path + "/Song " + std::to_string(number) + ".adp", i.at, i.size});
+        }
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        if (!inside.empty()) continue;
+      }
+      // (Cel Damage's songs are the GameCube's own kind, ".adp", under another ending: of 32 bytes the third and fourth are the first and second again.)
+      if (kind == "xma" && entry.size > 0x10000) {
+        auto source = open(entry);
+        if (source && discSound(*source, 0x8000)) {
+          const size_t from = entry.path.rfind('/') + 1;
+          Entry e{entry.path + "/" + entry.path.substr(from, entry.path.size() - from - 3) + "adp", 0, entry.size};
+          if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+          continue;
+        }
+      }
+      if ((kind == "fsys" && entry.path.find("stm_") != std::string::npos) || (kind == "mpk" && entry.size > 0x100000) || (kind == "ast" && entry.size > 0x400000)) {
+        std::vector<Entry> inside;
+        if (auto source = open(entry)) kind == "fsys" ? addFsys(*source, entry.path, inside) : kind == "ast" ? addAst(*source, entry.path, inside) : addMpak(*source, entry.path, inside);
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        if (!inside.empty()) continue;
+      }
+      if (uint8_t sign[4]; (kind == "rkv" || kind == "dat") && entry.size > 0x100000) {
+        auto source = open(entry);
+        std::vector<Entry> inside;
+        if (source && source->read(0, sign, sizeof sign)) {
+          if (kind == "rkv") addRkv(*source, entry.path, inside);
+          else if (!std::memcmp(sign, "Cstr", 4)) addCstr(*source, entry.path, inside);
+        }
+        for (Entry& e : inside) if (parents_.emplace(e.path, entry).second) files_.push_back(std::move(e));
+        if (!inside.empty()) continue;
+      }
       if (uint8_t sign[6]; kind == "arc" && entry.size > 0x1000) {
         auto source = open(entry);
         if (source && source->read(0, sign, sizeof sign) && !std::memcmp(sign, "SARC\1", 6)) {
@@ -1499,7 +1959,7 @@ public:
       std::vector<Entry> inside;
       if (std::memcmp(head, "AFS\0", 4) == 0 || std::memcmp(head, "AFS ", 4) == 0) addAfs(*source, entry.path, inside);
       else if (std::memcmp(head, "CPK ", 4) == 0) addCpk(*source, entry.path, inside);
-      else if (std::memcmp(head, "RADCORE ", 8) == 0) addRcf(*source, entry.path, inside);
+      else if (std::memcmp(head, "RADCORE ", 8) == 0 || std::memcmp(head, "ATG CORE", 8) == 0) addRcf(*source, entry.path, inside);
       else if (kind == "gcp" || kind == "rev") addBlitz(*source, entry.path, inside);
       else if (kind == "jbc") addGcubs(*source, entry.path, inside);
       else if (std::memcmp(head, "MPQ\0", 4) == 0) addYukes(*source, entry.path, inside);
@@ -1540,7 +2000,40 @@ public:
   }
 
 private:
-  std::unique_ptr<Container> base_;
+  using Waiting = std::map<std::string, Entry>;
+  // Which closed archive a path leads into.
+  Waiting::const_iterator holderOf(const std::string& path) const {
+    for (size_t slash = path.find('/'); slash != std::string::npos; slash = path.find('/', slash + 1)) {
+      if (const auto at = waiting_.find(path.substr(0, slash)); at != waiting_.end()) return at;
+    }
+    return waiting_.end();
+  }
+  Archives& part(const std::string& name, const Entry& holder) const {
+    std::lock_guard lock(lateMutex_);
+    auto& kept = parts_[name];
+    if (!kept) {
+      kept = std::make_unique<Archives>(const_cast<Archives&>(*this), holder);
+      const size_t from = kept->files_.size();
+      if (kept->look(from - 1)) kept->look(from);
+    }
+    return *kept;
+  }
+  Archives& whole() const {
+    std::lock_guard lock(lateMutex_);
+    if (!whole_) {
+      whole_ = std::make_unique<Archives>(base_);
+      whole_->lookAll();
+    }
+    return *whole_;
+  }
+
+  bool closed_ = false;
+  Waiting waiting_;
+  mutable std::recursive_mutex lateMutex_;
+  mutable std::map<std::string, std::unique_ptr<Archives>> parts_;
+  mutable std::unique_ptr<Archives> whole_;
+  std::string inside_;  // the one archive this is about, when it is a part of another
+  std::shared_ptr<Container> base_;
   std::vector<Entry> files_;
   std::map<std::string, std::pair<Entry, ZipEntry>> zipped_;
   std::map<std::string, FusePair> pairs_;
@@ -1559,11 +2052,15 @@ private:
 
 } // namespace
 
+std::vector<uint8_t> unpackedYaz0(Source& file, size_t most) { return unYaz0(file, most); }
+
 std::unique_ptr<Container> withArchives(std::unique_ptr<Container> base) {
   if (!base) return nullptr;
-  const size_t before = base->files().size();
-  auto all = std::make_unique<Archives>(std::move(base));
-  if (all->look(0)) all->look(before);
+  const std::string format = base->format();
+  std::shared_ptr<Container> disc = std::move(base);
+  const bool closed = format == "GameCube" || format == "Wii" || format == "Wii U";
+  auto all = closed ? std::make_unique<Archives>(disc, Archives::Closed{}) : std::make_unique<Archives>(disc);
+  all->lookAll();
   return all;
 }
 

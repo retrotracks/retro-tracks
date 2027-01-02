@@ -387,7 +387,12 @@ object SoundTracker {
         if (marks.isEmpty() && lists.isEmpty()) return@synchronized
         val moved = Soundtracks.db(context).takeBack(album.id, marks, lists)
         // (Their old places are of no use any more: the new ones are written down with the next round.)
-        for (m in moved) for (t in listOf("marks", "listed")) db.delete(t, "key = ? AND part = ? AND file = ? AND sub = ? AND cut_from = CAST(? AS REAL) AND cut_to = CAST(? AS REAL)", arrayOf(m.key, m.part, m.file, "${m.sub}", "${m.from}", "${m.to}"))
+        if (moved.isEmpty()) return@synchronized
+        db.beginTransaction()
+        try {
+            for (m in moved) for (t in listOf("marks", "listed")) db.delete(t, "key = ? AND part = ? AND file = ? AND sub = ? AND cut_from = CAST(? AS REAL) AND cut_to = CAST(? AS REAL)", arrayOf(m.key, m.part, m.file, "${m.sub}", "${m.from}", "${m.to}"))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     /**
@@ -548,7 +553,7 @@ object SoundTracker {
     private fun line(s: Song): String {
         fun safe(t: String) = if (t.none { it == '%' || it.isISOControl() }) t else t.toByteArray().joinToString("") { b -> val v = b.toInt() and 255; if (v in 32..126 && v != 37) v.toChar().toString() else "%%%02X".format(v) }
         return listOf("${s.sub}", if (!s.music) "0" else if (s.jingle) "2" else "1", "%.3f".format(java.util.Locale.US, s.seconds), if (s.loops) "1" else "0", "0", "0", "%.4f".format(java.util.Locale.US, s.gain),
-            "0", "0", "${s.number}", s.file, safe(s.title), safe(s.artist), "", "").joinToString("\t")
+            "0", "0", "${s.number}", s.file, safe(s.title), safe(s.artist), if (s.sect.isEmpty()) "" else safe("§" + s.sect), "").joinToString("\t")
     }
 
     /** Writes the copy anew when there is something new. */

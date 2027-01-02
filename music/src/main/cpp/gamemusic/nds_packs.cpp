@@ -235,6 +235,89 @@ private:
   std::mutex busy_;
 };
 
+// A few bytes of ours, then a part of the game.
+class HeadedSource : public Source {
+public:
+  HeadedSource(std::vector<uint8_t> head, std::shared_ptr<Source> image, int64_t from, int64_t length) : head_(std::move(head)), image_(std::move(image)), from_(from), length_(length) {}
+  int64_t size() const override { return int64_t(head_.size()) + length_; }
+  bool read(int64_t offset, void* destination, size_t length) override {
+    if (offset < 0 || offset + int64_t(length) > size()) return false;
+    auto* out = static_cast<uint8_t*>(destination);
+    if (offset < int64_t(head_.size())) {
+      const size_t n = std::min(length, head_.size() - size_t(offset));
+      std::memcpy(out, head_.data() + offset, n);
+      out += n, offset += int64_t(n), length -= n;
+    }
+    return !length || image_->read(from_ + offset - int64_t(head_.size()), out, length);
+  }
+
+private:
+  std::vector<uint8_t> head_;
+  std::shared_ptr<Source> image_;
+  int64_t from_, length_;
+};
+
+// One voice as a stream of Nintendo's own ("STRM"). kind 2: the chip's 4-bit sound in blocks, each with where it begins; 0: 8 bits.
+MadeFile strmFile(const std::shared_ptr<Source>& image, std::string path, int64_t data, uint32_t blocks, uint32_t block, uint32_t rate, int kind, bool loop) {
+  std::vector<uint8_t> head(0x68);
+  auto put = [&](size_t k, uint32_t v, int bytes) { for (int b = 0; b < bytes; ++b) head[k + size_t(b)] = uint8_t(v >> 8 * b); };
+  const uint32_t each = kind == 2 ? (block - 4) * 2 : block, size = blocks * block;
+  std::memcpy(head.data(), "STRM\xFF\xFE\x00\x01", 8), put(8, 0x68 + size, 4), put(12, 16, 2), put(14, 2, 2);
+  std::memcpy(head.data() + 0x10, "HEAD", 4), put(0x14, 0x50, 4);
+  head[0x18] = uint8_t(kind), head[0x19] = loop, head[0x1A] = 1;
+  put(0x1C, rate, 2), put(0x1E, 16756991 / rate, 2), put(0x24, blocks * each, 4), put(0x28, 0x68, 4), put(0x2C, blocks, 4);
+  put(0x30, block, 4), put(0x34, each, 4), put(0x38, block, 4), put(0x3C, each, 4);
+  std::memcpy(head.data() + 0x60, "DATA", 4), put(0x64, 8 + size, 4);
+  return {std::move(path), 0x68 + int64_t(size), [image, head, data, size] { return std::make_shared<HeadedSource>(head, image, data, size); }};
+}
+
+// Grand Theft Auto - Chinatown Wars: "ROM.TOC" says where the lengths begin, then for every file of "ROM.WAD" a number made from its name (three bytes), its place
+// (in units of 256) and which length is its own, in the order of the numbers. All long sounds lie in one of them, one behind the other, without their heads; those are
+// in another: 40 bytes each, with what a ".wav" says, then the place, how long, how long with what fills it up, whether it is the chip's 4-bit sound in blocks of 2,052
+// bytes, 0, and how many of them. The radio plays five long mixes.
+void addStripped(const std::shared_ptr<Source>& image, const Entry& toc, const Entry& wad, std::vector<MadeFile>& made) {
+  if (toc.size < 0x100 || toc.size > (4 << 20)) return;
+  std::vector<uint8_t> t(static_cast<size_t>(toc.size));
+  if (!image->read(toc.offset, t.data(), t.size())) return;
+  const size_t lengths = le32(t.data());
+  if (lengths < 12 || lengths + 12 > t.size()) return;
+  auto find = [&](const char* name, int64_t& at, int64_t& size) {
+    uint32_t n = 0;
+    for (; *name; ++name) n += uint32_t(std::toupper(static_cast<unsigned char>(*name))), n += n << 10, n ^= n >> 6;
+    n += n << 3, n ^= n >> 11, n += n << 15;
+    for (size_t k = 4; k + 8 <= lengths; k += 8) {
+      if ((le32(t.data() + k) & 0xFFFFFF) != (n & 0xFFFFFF)) continue;
+      const size_t own = lengths + 8 + size_t(le16(t.data() + k + 6)) * 4;
+      if (own + 4 > t.size()) return false;
+      at = int64_t(le32(t.data() + k + 2) & 0xFFFFFF00), size = le32(t.data() + own);
+      return at + size <= wad.size;
+    }
+    return false;
+  };
+  int64_t heads = 0, sounds = 0, headsSize = 0, soundsSize = 0;
+  if (!find("strippedwavheader.bin", heads, headsSize) || !find("strippedwav.bin", sounds, soundsSize) || headsSize % 40 || headsSize > 40 * 1000) return;
+  std::vector<uint8_t> h(static_cast<size_t>(headsSize));
+  if (!image->read(wad.offset + heads, h.data(), h.size())) return;
+  std::vector<MadeFile> all;
+  int station = 0, song = 0, sound = 0;
+  for (size_t k = 0; k + 40 <= h.size(); k += 40) {
+    const uint8_t* const p = h.data() + k;
+    const uint32_t rate = le32(p + 4), place = le32(p + 16), size = le32(p + 20), packed = le32(p + 28), blocks = le32(p + 36);
+    if (le16(p) != 1 || le16(p + 2) != 1 || rate < 4000 || rate > 48000 || packed > 1 || int64_t(place) + size > soundsSize || (packed && int64_t(blocks) * 2052 > size)) return;
+    // (Three hold nothing but silence.)
+    bool heard = false;
+    std::vector<uint8_t> some(512);
+    for (uint32_t j = 1; j < 16 && !heard && size > 16384; ++j) {
+      if (image->read(wad.offset + sounds + place + size / 16 * j, some.data(), some.size())) heard = std::any_of(some.begin(), some.end(), [](uint8_t b) { return b != 0; });
+    }
+    if (!heard) continue;
+    const int64_t at = wad.offset + sounds + place, seconds = packed ? int64_t(blocks) * 4096 / rate : size / rate;
+    const std::string name = packed && seconds >= 300 ? "music/Radio Station " + std::to_string(++station) : seconds >= (packed ? 20 : 60) ? "music/Song " + std::to_string(++song) : "sounds/Sound " + std::to_string(++sound);
+    all.push_back(strmFile(image, wad.path + "/" + name + ".strm", at, packed ? blocks : 1, packed ? 2052 : size, rate, packed ? 2 : 0, packed && seconds >= 20 && seconds < 300));
+  }
+  made.insert(made.end(), all.begin(), all.end());
+}
+
 // "KTUN" (MySims SkyHeroes, Rango, Phineas and Ferb...): how many files, the groups, the languages (a number, where their list lies), and for every file of a
 // language a number made from its name, its size in words and its place in units of 32 bytes. The rate stands nowhere in it: 22,768 Hz (the console's clock by
 // 736) puts every song on a whole tempo and in tune, but for three games it is 32,728 (by 512), for one 21,025 (by 797).
@@ -355,6 +438,8 @@ std::vector<MadeFile> dsMadeFiles(const std::shared_ptr<Source>& image, const st
       addFuse(image, e.offset, e.size, e.path, 0, number, made);
     } else if (kind == "bin" && e.size > (1 << 20) && e.path.size() > 11 && e.path.compare(e.path.size() - 11, 11, "BGMDATA.BIN") == 0) {
       addRidge(image, e, made);
+    } else if (e.path == "ROM.TOC") {
+      for (const Entry& data : files) if (data.path == "ROM.WAD") addStripped(image, e, data, made);
     }
   }
   auto archive = [](const std::string& path) { return path.size() > 5 && path.compare(path.size() - 5, 5, ".sdat") == 0; };
